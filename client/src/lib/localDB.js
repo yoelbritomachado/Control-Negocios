@@ -88,6 +88,22 @@ export async function saveProductsLocal(products) {
   });
 }
 
+// Borra productos de la caché local por ids (reconciliación del Delta Sync:
+// elimina "fantasmas" que ya no existen en el server, ej. productos de QA).
+export async function deleteProductsLocal(ids) {
+  if (!Array.isArray(ids) || ids.length === 0) return;
+  const db = await openDB();
+  const tx = db.transaction('products', 'readwrite');
+  const store = tx.objectStore('products');
+  for (const id of ids) {
+    store.delete(id);
+  }
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
 export async function getProductsLocal(search = '', inventoryId = '') {
   const db = await openDB();
   return new Promise((resolve, reject) => {

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { saveProductsLocal, getProductsLocal, getMetaLocal, setMetaLocal } from './lib/localDB';
+import { saveProductsLocal, getProductsLocal, deleteProductsLocal, getMetaLocal, setMetaLocal } from './lib/localDB';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
 
@@ -173,6 +173,22 @@ export const fetchProducts = async (search = '', inventoryId = '') => {
           // Solo se modificaron algunos productos: fusionar en IndexedDB local sin re-descargar todo
           await saveProductsLocal(delta.products);
           console.log(`[DeltaSync] Sincronización incremental completada: ${delta.products.length} productos actualizados.`);
+        }
+        // RECONCILIACIÓN: borrar localmente los productos que ya NO existen en el server
+        // (evita "fantasmas" tipo tmp_qa_* del QA que quedan para siempre en la caché).
+        try {
+          const localIds = new Set(localCatalog.map(p => String(p.id)));
+          const fullRes = await api.get(`/products${inventoryId ? `?inventoryId=${encodeURIComponent(inventoryId)}` : ''}`, { timeout: 10000 });
+          if (Array.isArray(fullRes.data)) {
+            const serverIds = new Set(fullRes.data.map(p => String(p.id)));
+            const ghostIds = [...localIds].filter(id => !serverIds.has(id));
+            if (ghostIds.length > 0) {
+              await deleteProductsLocal(ghostIds);
+              console.log(`[DeltaSync] Reconciliación: ${ghostIds.length} productos eliminados de la caché local (ya no existen en el server).`);
+            }
+          }
+        } catch (reconErr) {
+          console.warn('[DeltaSync] Reconciliación fallida (no bloquea el flujo):', reconErr?.message);
         }
         if (delta.server_time) {
           await setMetaLocal('last_catalog_sync', delta.server_time);
