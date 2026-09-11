@@ -346,9 +346,56 @@ function SummaryCard({ title, value, sub, icon: Icon, color, bg }) {
 
 // --- CONTROL DEFINITIVO: bolsas MN / USD / EUR / Transferencias + efectivo real ---
 function DefinitiveControl({ data, bags, scope, period, isAdmin, onCountSaved, salaryAmount }) {
+    const { isOwner } = useRole();
     const [counts, setCounts] = useState({ mn: '', usd: '', eur: '', transfers: '' });
     const [saving, setSaving] = useState(false);
     const [countMsg, setCountMsg] = useState(null);
+
+    // --- Ajuste del saldo anterior (SOLO Dueño) ---
+    const BAG_KEY_MAP = { mn: 'mn', usd: 'usd', eur: 'eur', transfers: 'transfer' };
+    const [overrides, setOverrides] = useState({ mn: 0, transfer: 0, usd: 0, eur: 0 });
+    const [ovrInputs, setOvrInputs] = useState({});
+    const [ovrSaving, setOvrSaving] = useState(null);
+    const [ovrMsg, setOvrMsg] = useState(null);
+
+    useEffect(() => {
+        (async () => {
+            try {
+                const params = new URLSearchParams({ period });
+                if (scope) params.set('business', scope);
+                const res = await api.get(`/cash-control/bag-opening-override?${params.toString()}`, { timeout: 8000 });
+                setOverrides({
+                    mn: num(res.data?.overrides?.mn),
+                    transfer: num(res.data?.overrides?.transfer),
+                    usd: num(res.data?.overrides?.usd),
+                    eur: num(res.data?.overrides?.eur),
+                });
+            } catch (_) { /* endpoint opcional: si falla, quedan en 0 */ }
+        })();
+    }, [period, scope]);
+
+    const saveOverride = async (bag) => {
+        const raw = ovrInputs[bag];
+        if (raw === undefined || String(raw).trim() === '') { setOvrMsg({ ok: false, text: 'Ingresá el ajuste (puede ser negativo)' }); return; }
+        const delta = num(raw);
+        if (!Number.isFinite(delta)) { setOvrMsg({ ok: false, text: 'Valor numérico inválido' }); return; }
+        setOvrSaving(bag);
+        setOvrMsg(null);
+        try {
+            const res = await api.put('/cash-control/bag-opening-override', {
+                period, business: scope || null, bag: BAG_KEY_MAP[bag], delta,
+            });
+            setOverrides(prev => ({ ...prev, [BAG_KEY_MAP[bag]]: num(res.data?.delta) }));
+            setOvrMsg({ ok: true, text: `Ajuste guardado para ${bag.toUpperCase()}: ${delta > 0 ? '+' : ''}${fmtMoney(delta)}` });
+            setOvrInputs(prev => ({ ...prev, [bag]: '' }));
+            if (onCountSaved) onCountSaved();
+        } catch (e) {
+            const status = e.response?.status;
+            setOvrMsg({ ok: false, text: e.response?.data?.error || (status === 403 ? 'Solo el Dueño puede ajustar el saldo anterior' : 'Error al guardar el ajuste') });
+        } finally {
+            setOvrSaving(null);
+        }
+    };
 
     const diffFor = (key) => {
         const c = num(counts[key]);
@@ -396,7 +443,8 @@ function DefinitiveControl({ data, bags, scope, period, isAdmin, onCountSaved, s
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
                     Saldo anterior auto-heredado del cierre del mes anterior (calculado) · período: {period}
-                    {scope ? ` · negocio ${BUSINESS_LABELS[scope]}` : ' · consolidado (todos los negocios)'}
+                                        {scope ? ` · negocio ${BUSINESS_LABELS[scope]}` : ' · consolidado (todos los negocios)'}
+                                        {isOwner && ' · Como Dueño podés ajustarlo (celda +/-)'}
                 </p>
             </div>
 
@@ -422,7 +470,31 @@ function DefinitiveControl({ data, bags, scope, period, isAdmin, onCountSaved, s
                                             <BagIcon className="w-4 h-4" /> {label}
                                         </span>
                                     </td>
-                                    <td className="py-3 px-2 text-right font-mono text-slate-300">{symbol} {fmtMoney(bag.opening)}</td>
+                                    <td className="py-3 px-2 text-right font-mono text-slate-300">
+                                        {symbol} {fmtMoney(bag.opening)}
+                                        {overrides[BAG_KEY_MAP[key]] !== 0 && (
+                                            <span className={`ml-1.5 text-[10px] px-1.5 py-0.5 rounded-full font-bold ${overrides[BAG_KEY_MAP[key]] > 0 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>
+                                                ajuste {overrides[BAG_KEY_MAP[key]] > 0 ? '+' : ''}{fmtMoney(overrides[BAG_KEY_MAP[key]])}
+                                            </span>
+                                        )}
+                                        {isOwner && (
+                                            <div className="flex items-center justify-end gap-1 mt-1">
+                                                <input
+                                                    type="number"
+                                                    step="0.01"
+                                                    placeholder="+/- ajuste"
+                                                    value={ovrInputs[key] ?? ''}
+                                                    onChange={e => setOvrInputs(prev => ({ ...prev, [key]: e.target.value }))}
+                                                    className="w-24 bg-secondary/50 border border-border rounded px-2 py-0.5 text-xs font-mono"
+                                                />
+                                                <button
+                                                    onClick={() => saveOverride(key)}
+                                                    disabled={ovrSaving === key}
+                                                    className="px-2 py-0.5 rounded bg-amber-600/70 hover:bg-amber-600 text-white text-[10px] font-bold disabled:opacity-50"
+                                                >{ovrSaving === key ? '…' : 'Ajustar'}</button>
+                                            </div>
+                                        )}
+                                    </td>
                                     <td className="py-3 px-2 text-right font-mono text-emerald-400">+{symbol} {fmtMoney(bag.income)}</td>
                                     <td className="py-3 px-2 text-right font-mono text-rose-400">−{symbol} {fmtMoney(bag.expenses)}</td>
                                     <td className={`py-3 px-2 text-right font-mono font-black text-lg ${color}`}>{symbol} {fmtMoney(bag.balance)}</td>

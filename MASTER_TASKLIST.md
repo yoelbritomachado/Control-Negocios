@@ -4,7 +4,7 @@
 > Yoe va dictando items; se agregan al final de "Pendientes". Al completar, se mueven a "Hecho (reciente)" con fecha.
 > Prioridad acordada con Yoe: la marcamos 🔥 cuando él la pide explícitamente para ya.
 
-**Última actualización:** 2026-09-08 (revisión exhaustiva de historial 06-30 → 09-08, 24 sesiones, 167 mensajes reales del usuario)
+**Última actualización:** 2026-09-11 (verificación contra código real: commits f91792b..b68c342; EXP-01/02 y DEV-06 confirmados implementados)
 
 ---
 
@@ -21,18 +21,18 @@
 - [x] **DEV-03 contención dropdown** — implementada en el componente
 - [x] **DEV-04 registro 100% offline + fotos** — `ReturnsModule.jsx` con captura de foto (`capture="environment"`) y evidencia fotográfica
 - [x] **DEV-05 devolución con producto sin existencia / antiguo** — presente en ReturnsModule (tipos new/damaged/used con efecto stock)
-- [ ] **DEV-06 auditoría** — el ticket pendiente en la sesión para aprobación Dueño/Admin en el arqueo **NO está** (pendiente real)
+- [x] **DEV-06 auditoría de devoluciones** — VERIFICADO 11/09 (merge b68c342): `PendingReturnsAudit` vive **dentro del CloseSessionModal (arqueo del cierre)**, no en pestaña separada. Componente `client/src/components/POSLayout.jsx:35-100` (carga `/returns/pending` + aprobar/rechazar), gate Dueño/Admin `POSLayout.jsx:516`, montado en el modal de cierre `POSLayout.jsx:774-782`. Store offline `pending_returns` en `client/src/lib/localDB.js:50-52` + sync `client/src/lib/autoSyncEngine.js:220-262`. QA: escenario 6 PASS en `qa/REPORT_session2_scenarios_5_12.md`.
 
-### 💰 Bloque C — Gastos & Divisas (PARCIAL)
-- [ ] **EXP-01 tipos de gasto offline** en IndexedDB — **NO verificado** (pendiente)
-- [ ] **EXP-02 gastos con pago híbrido** (efectivo/transferencia/mixto) — **NO** (pendiente; requiere columna payment_method en expenses y modal)
+### 💰 Bloque C — Gastos & Divisas (COMPLETO)
+- [x] **EXP-01 tipos de gasto offline (IndexedDB)** — VERIFICADO 11/09 (merge b68c342): stores `expense_types` (caché maestro, `client/src/lib/localDB.js:63-64`) y `pending_expenses` (cola offline, `localDB.js:56-57`, DB_VERSION=3). Caché en `saveExpenseTypesLocal`/`getExpenseTypesLocal` (`localDB.js:335-352`); fallback offline en el selector de tipos del ExpenseModal (`client/src/components/POSLayout.jsx:263-281`); gastos offline encolados con `savePendingExpense` (`localDB.js:270-290`) desde el catch del POST (`POSLayout.jsx:2555-2565`) y sincronizados por `autoSyncEngine.js:139-167` (sube con `payment_method`, `amount_cash/transfer`, `offlineId`). Precacheo de tipos en `autoSyncEngine.js:215`.
+- [x] **EXP-02 gastos con pago híbrido (efectivo/transferencia/mixto)** — VERIFICADO 11/09 (merge b68c342): selector efectivo/transferencia/mixto con desglose en el ExpenseModal (`client/src/components/POSLayout.jsx:395-450`; desglose mixto `:434-440`, payload con `amount_cash`/`amount_transfer` `:315-319`). Server: columnas `payment_method`, `amount_cash`, `amount_transfer` en expenses (migración idempotente `server/index.js:5203-5204`) e INSERT `server/index.js:3357`; el arqueo del cierre ya parte el gasto mixto: `WHEN e.payment_method = 'mixed' THEN COALESCE(e.amount_cash,0)` (`server/index.js:3923, 3978`). Config de tipos con método de pago en `client/src/components/ExpenseTypesConfig.jsx:219-283`.
 - [x] **FX-01 compra de divisas** — `CurrencyPurchaseModal.jsx` (USD/EUR/MXN, tasa default de settings, editable; ticket feed; descuenta MN de la caja en el momento); fix arqueo suma fondo inicial (`ba0de99`)
 
-### 📊 Bloque D — Cierre de Turno & Salarios (COMPLETO salvo SES-04 en curso)
+### 📊 Bloque D — Cierre de Turno & Salarios (COMPLETO)
 - [x] **SES-01 arqueo financiero matemático** — Ventas−Gastos±Devoluciones por método; total calculado NO editable (a pedido de Yoe)
 - [x] **SES-02 salario vendedor acumulado + checkbox cobro** — FUSIONADO (merge 01764ca): sección en CloseSessionModal con acumulado turno/histórico + checkbox
 - [x] **SES-03 liquidación salario desde efectivo del turno** — FUSIONADO: settled vs deferred verificado E2E (venta 400 → wage 20 → efectivo 480)
-- [ ] **SES-04 redondeo a centenas ±$100** — subagente trabajando en worktree E (feat/redondeo-cierre)
+- [x] **SES-04 redondeo a centenas ±$100** — FUSIONADO (15a41dd, merge SES-04); ver commit `b69caac`
 
 ### 📱 Bloque E — Interfaz Móvil, Header & Tickets (COMPLETO)
 - [x] **UI-03 rediseño tickets** — badge ONLINE/OFFLINE ausente → se usa "Venta contingencia" en stock ≤ 0 (pendiente decisión de Yoe sobre badge visible)
@@ -42,6 +42,7 @@
 - [x] **Aviso medianoche vendedor** — FUSIONADO: useMidnightWarning.js (banner desde 23:00)
 
 ### ⚙️ KANB-F/G/D + Fixes (verificados en vivo)
+- [x] **KANB-E panel de salarios** — ubicación verificada 11/09: `client/src/components/WageRequestsPanel.jsx`, modal montado en POSLayout (`POSLayout.jsx:2731-2735`, botón con badge de pendientes `:2484`); endpoints `/api/wages/request|pay|pending|diff|my-summary` (`server/index.js:2735-3050`); auditoría Diff de salarios en `CashControlPage.jsx:191,762`; salario de apertura admin en `server/index.js:3773-4568`.
 - [x] **KANB-F Parte 1** — fondo heredado + inyecciones en apertura/cierre; destino SOLO decisión (no editable)
 - [x] **KANB-F Parte 2** — página Control de Efectivo (`/control-efectivo`), 5/5 rangos OK con datos reales
 - [x] **KANB-G** — auto-cierre de sesiones a medianoche + stale-on-boot (verificado: sesión #2 auto-cerrada)
@@ -52,23 +53,22 @@
 
 ---
 
-## 📌 PENDIENTES REALES (actualizado post-fusión 08/09 20:55)
+## 📌 PENDIENTES REALES (actualizado 11/09/2026 noche — post QA E2E + UI-03)
 
-1. **SES-04 Redondeo a centenas (±$100)** — en curso (worktree E, subagente). 🔥
-2. **QA E2E integral con Playwright** — ventas, gastos, devoluciones+auditoría, salarios, bolsas de moneda, UI. Se lanza al fusionar SES-04. 🔥
-3. **UI-03 badge ONLINE/OFFLINE visible** — requiere decisión de Yoe (hoy: "Venta contingencia" solo en stock ≤ 0).
-4. **Origen de fecha configurable** — server local / internet / dispositivo. En espera de VPS.
-5. ~~DEV-06~~ ✅ fusionado (2ee05fa) · ~~SES-02/03~~ ✅ (01764ca) · ~~Control moneda + EXP-01/02~~ ✅ (b68c342) · ~~UI-01/02 + aviso medianoche~~ ✅ (c3dbad6)
+1. **Origen de fecha configurable** — server local / internet / dispositivo. En espera de VPS. (único pendiente técnico)
+2. ~~QA E2E integral~~ ✅ 11/09: 18/18 PASS, 0 FAIL, 0 pageerrors — `qa/REPORT_qa_final_20260911.md` + `qa/qa_verify_rerun.log` (25 HTTP 200, restock OK, redondeo SES-04 verificado: 660→700 +40)
+3. ~~UI-03 badge ONLINE/OFFLINE~~ ✅ commit `0f2d4b8` — badge derivado de `idempotency_key` (OFFLINE_REF), build + verify ok:true
+4. ~~DEV-06~~ ✅ en arqueo de cierre (b68c342) · ~~EXP-01~~ ✅ IndexedDB (b68c342) · ~~EXP-02~~ ✅ híbrido (b68c342) · ~~SES-04~~ ✅ fusionado (15a41dd) · ~~SES-02/03~~ ✅ (01764ca) · ~~Control moneda~~ ✅ (b68c342/77748af) · ~~FASE_EMPRESAS_SELECTOR~~ ✅ (cab32c7) · ~~FASE_RESET_MULTIEMPRESA~~ ✅ (f213fbf) · ~~inventario valorizado Fase B~~ ✅ (e95ccd6)
 
 ---
 
-## ❓ CONFLICTOS / DECISIONES PENDIENTES (preguntar a Yoe)
+## ❓ CONFLICTOS / DECISIONES PENDIENTES (actualizado 11/09/2026)
 
-1. **SES-02 vs Bloque D**: el panel de salarios existe pero **no está integrado al cierre de turno** — ¿lo integramos al modal de cierre (con checkbox "Solicitar cobro de salario") o lo dejamos como panel aparte?
-2. **UI-03 ticket**: ¿querés que el ticket muestre **badge ONLINE/OFFLINE visible** en la cabecera? (hoy el tipo interno "SALE" no se muestra; el spanglish ya no aparece)
-3. **DEV-06**: ¿la aprobación de devoluciones va en el **mismo arqueo** (pendientes a un lado del cierre) o en una pestaña separada de **auditoría**?
+1. ~~**SES-02 vs Bloque D**~~ — RESUELTO: integrado al cierre (SES-02/03, 01764ca) + panel aparte `WageRequestsPanel.jsx` para solicitudes KANB-E.
+2. ~~**UI-03 ticket**~~ — RESUELTO 11/09: badge ONLINE/OFFLINE visible en ticket (commit `0f2d4b8`).
+3. ~~**DEV-06**~~ — RESUELTO: la aprobación de devoluciones quedó **dentro del arqueo del cierre** (`PendingReturnsAudit` en CloseSessionModal, `POSLayout.jsx:774-782`), no en pestaña separada. Si Yoe quiere una pestaña de auditoría dedicada, es trabajo nuevo.
 4. **Control definitivo por moneda**: ¿los **saldos anteriores de mes** se cargan manualmente por Yoe al cambiar de mes, o se auto-heredan del cierre del mes previo?
-5. **Prioridad global**: de los 11 pendientes, ¿querés arrancar por **DEV-06 + cierre (SES-02/03/04)** o por el **Control definitivo por moneda**? (ambos marcados 🔥)
+5. **Prioridad global**: pendientes reales = QA E2E integral, badge UI-03, origen de fecha. ¿Arrancamos por QA E2E? 🔥
 
 ---
 

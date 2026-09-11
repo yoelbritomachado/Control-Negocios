@@ -4322,9 +4322,23 @@ app.get('/api/cash-control', (req, res) => {
         // FASE A: con business filtrado, las bolsas cubren TODAS las sedes del negocio en una sola
         // pasada (computeBags acepta un array de sedes y atribuye por origen sin doble conteo).
         const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
-        let bags;
-        if (businessFilter) {
-            bags = computeBags(db, startIso, endIso, bizInvIds);
+                // Override del saldo anterior (SOLO Dueño): delta sobre el saldo heredado de cada bolsa.
+                // Se aplica a ambos branches (por negocio y consolidado) ANTES de responder.
+                const openingOverrides = getBagOpeningOverrides(hasPeriodFilter ? period : `${startIso.slice(0, 7)}`, businessFilter);
+                const applyOpeningOverrides = (b) => {
+                    ['mn', 'transfer', 'usd', 'eur'].forEach((k) => {
+                        if (b[k] && Number.isFinite(openingOverrides[k]) && openingOverrides[k] !== 0) {
+                            b[k].saldo_anterior = r2v(b[k].saldo_anterior + openingOverrides[k]);
+                            b[k].saldo = r2v(b[k].saldo_anterior + b[k].ingresos - b[k].egresos);
+                            b[k].opening_override = openingOverrides[k];
+                        }
+                    });
+                    return b;
+                };
+                let bags;
+                if (businessFilter) {
+                    bags = computeBags(db, startIso, endIso, bizInvIds);
+                    applyOpeningOverrides(bags);
 
             // FASE A: bloques por negocio (formato del Excel de Yoe)
             const periodForBlocks = hasPeriodFilter ? period : `${startIso.slice(0, 7)}`;
@@ -4396,8 +4410,9 @@ app.get('/api/cash-control', (req, res) => {
                 real_time: !endIso
             });
         } else {
-            bags = computeBags(db, startIso, endIso, inventory_id);
-        }
+                    bags = computeBags(db, startIso, endIso, inventory_id);
+                    applyOpeningOverrides(bags);
+                }
 
         if (!businessFilter) res.json({
             period: {
@@ -4526,6 +4541,109 @@ app.post('/api/external-income', (req, res) => {
 
 // --- FASE A: SALARIO ADMIN DE APERTURA (settings por mes y negocio) ---
 // Clave: admin_salary_opening_<YYYY-MM>_<MCH|M&R> (valor numérico MN). Se REDONDEA a centenas.
+
+// --- OVERRIDE DEL SALDO ANTERIOR (SOLO DUEÑO) ---
+// Regla de negocio (Yoe, 11/09): el saldo anterior de cada bolsa se AUTO-HEREDE del histórico
+// (computeBags) pero el Dueño puede ajustarlo manualmente por período/negocio/bolsa.
+// Clave: bag_opening_override_<YYYY-MM>[_<MCH|M&R>]_<mn|transfer|usd|eur> (valor numérico).
+// El ajuste es un DELTA sobre el saldo heredado (positive/negative), NO un reemplazo: así la
+// trazabilidad queda "heredado + ajuste = saldo anterior efectivo" y no se pierde el cálculo.
+function getBagOpeningOverrides(periodMonth, biz) {
+    const keys = [
+        `bag_opening_override_${periodMonth}_${biz || 'all'}`,
+        `bag_opening_override_${periodMonth}`,
+    ].filter(k => k.endsWith('_') === false);
+    const out = { mn: 0, transfer: 0, usd: 0, eur: 0, note: null, set_by: null, set_at: null };
+    let metaKey = `bag_opening_override_${periodMonth}_${biz || 'all'}`;
+    const meta = db.prepare('SELECT value FROM settings WHERE key = ?').get(`bag_opening_override_meta_${periodMonth}_${biz || 'all'}`);
+    if (meta) {
+        try {
+            const m = JSON.parse(String(meta.value));
+            out.set_by = m.set_by || null;
+            out.set_at = m.set_at || null;
+            out.note = m.note || '';
+        } catch (_) {}
+    }
+    const wanted = biz ? biz : null;
+    const normBiz = wanted === 'M&R' ? 'M%26R' : wanted;
+    for (const bagKey of ['mn', 'transfer', 'usd', 'eur']) {
+        // Override específico del negocio primero, luego el global (período sin negocio)
+        const candidates = [];
+        if (normBiz) candidates.push(`bag_opening_override_${periodMonth}_${normBiz}_${bagKey}`);
+        candidates.push(`bag_opening_override_${periodMonth}_all_${bagKey}`);
+        candidates.push(`bag_opening_override_${periodMonth}_${bagKey}`);
+        for (const k of candidates) {
+            const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+            if (row && Number.isFinite(parseFloat(row.value))) {
+                out[bagKey] = Math.round(parseFloat(row.value) * 100) / 100;
+                if (!out.set_by) {
+                    const m2 = db.prepare('SELECT value FROM settings WHERE key = ?').get(`bag_opening_override_meta_${periodMonth}_${k.split(`bag_opening_override_${periodMonth}_`)[1].replace(`_${bagKey}`, '') || 'all'}`);
+                    if (m2) { try { const m = JSON.parse(String(m2.value)); out.set_by = m.set_by; out.set_at = m.set_at; out.note = m.note || ''; } catch (_) {} }
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+app.get('/api/cash-control/bag-opening-override', (req, res) => {
+    try {
+        const { period, business } = req.query;
+        if (!period || !/^\d{4}-\d{2}$/.test(period)) {
+            return res.status(400).json({ error: "period YYYY-MM obligatorio." });
+        }
+        let biz = business && String(business).trim() !== '' ? String(business).trim() : null;
+        if (biz && !isValidBusiness(biz)) return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R." });
+        const overrides = getBagOpeningOverrides(period, biz);
+        res.json({ success: true, period, business: biz || null, overrides });
+    } catch (e) {
+        logError("Get Bag Opening Override", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.put('/api/cash-control/bag-opening-override', (req, res) => {
+    try {
+        if ((req.user?.role || '') !== 'owner') {
+            return res.status(403).json({ error: "Solo el Dueño puede modificar el saldo anterior heredado." });
+        }
+        const { period, business, bag, delta, note } = req.body || {};
+        if (!period || !/^\d{4}-\d{2}$/.test(period)) {
+            return res.status(400).json({ error: "period YYYY-MM obligatorio." });
+        }
+        const BAGS = ['mn', 'transfer', 'usd', 'eur'];
+        if (!BAGS.includes(bag)) return res.status(400).json({ error: `bag inválido. Valores: ${BAGS.join(', ')}.` });
+        const d = parseFloat(delta);
+        if (!Number.isFinite(d)) return res.status(400).json({ error: "El ajuste (delta) debe ser numérico." });
+        const rounded = Math.round(d * 100) / 100;
+        let biz = business && String(business).trim() !== '' ? String(business).trim() : 'all';
+        if (biz !== 'all') {
+            if (!isValidBusiness(biz)) return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R." });
+            if (biz === 'M&R') biz = 'M%26R';
+        }
+        const key = `bag_opening_override_${period}_${biz}_${bag}`;
+        const existing = db.prepare('SELECT key FROM settings WHERE key = ?').get(key);
+        if (existing) {
+            db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(rounded, key);
+        } else {
+            db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(key, rounded);
+        }
+        const metaKey = `bag_opening_override_meta_${period}_${biz}`;
+        const meta = { set_by: req.user.username || 'owner', set_at: new Date().toISOString(), note: String(note || '').trim(), bag, delta: rounded };
+        const existingMeta = db.prepare('SELECT value FROM settings WHERE key = ?').get(metaKey);
+        let metaVal;
+        try { metaVal = existingMeta ? JSON.parse(String(existingMeta.value)) : {}; } catch (_) { metaVal = {}; }
+        metaVal[bag] = meta;
+        db.prepare(existingMeta ? 'UPDATE settings SET value = ? WHERE key = ?' : 'INSERT INTO settings (key, value) VALUES (?, ?)')
+            .run(JSON.stringify(metaVal), metaKey);
+        res.json({ success: true, period, business: biz, bag, delta: rounded });
+    } catch (e) {
+        logError("Save Bag Opening Override", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 app.get('/api/cash-control/admin-salary', (req, res) => {
     try {
         const { period, business } = req.query;

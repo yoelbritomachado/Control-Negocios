@@ -1,0 +1,24 @@
+{
+ "success": true,
+ "return": {
+  "id": 10,
+  "sale_id": null,
+  "product_id": 11,
+  "session_id": 7,
+  "user_id": 4,
+  "type": "new_product",
+  "amount_returned": 350,
+  "stock_restored": 1,
+  "evidence_url": "/uploads/returns/evidence-1789110271365-545188766.png",
+  "date": "2026-09-11T07:04:31.367Z",
+  "status": "approved",
+  "payment_method": "cash",
+  "items_json": "[{\"product_id\":11,\"quantity\":1,\"price\":350,\"inventory_id\":\"mch1\"}]",
+  "notes": "QA-DEV-3 new_product aprobar (restock)",
+  "evidence_urls": "[\"/uploads/returns/evidence-1789110271365-545188766.png\"]",
+  "approved_by": 4,
+  "approved_at": "2026-09-11T07:04:31.377Z"
+ },
+ "stock_restored": 1,
+ "amount_returned": 350
+}

@@ -1,0 +1,38 @@
+{
+ "session": {
+  "id": 7,
+  "start_time": "2026-09-11T07:04:19.072Z",
+  "initial_cash": 1000,
+  "injections_total": 0,
+  "inventory_id": "mch1"
+ },
+ "current": {
+  "sales": {
+   "total": 4200,
+   "cash": 650,
+   "transfer": 1450,
+   "other": 1050
+  },
+  "cost": {
+   "total": 1200
+  },
+  "expenses": {
+   "total": 900,
+   "cash": 240,
+   "transfer": 160
+  },
+  "profit": 3000,
+  "wage": 150
+ },
+ "final": {
+  "cash": 1410,
+  "transfer": 1290,
+  "total": 2700
+ },
+ "accumulated": {
+  "current_session_wage": 150,
+  "previous_sessions_wage": -150,
+  "total_pending_wage": 0,
+  "pending_sessions_count": 0
+ }
+}

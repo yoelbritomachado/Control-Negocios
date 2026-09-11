@@ -1,0 +1,18 @@
+{
+ "success": true,
+ "id": 6,
+ "purchase": {
+  "id": 6,
+  "session_id": 9,
+  "user_id": 4,
+  "currency": "EUR",
+  "amount_divisas": 1,
+  "cost_per_divisa": 590,
+  "amount_mn": 590,
+  "payment_method": "cash",
+  "date": "2026-09-11T07:04:47.952Z",
+  "status": "pending_review"
+ },
+ "total_mn": 590,
+ "available_after": 660
+}
