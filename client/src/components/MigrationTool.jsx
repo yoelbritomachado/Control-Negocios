@@ -3,7 +3,7 @@ import {
     Database, Upload, CheckCircle, AlertCircle, Loader2, FileArchive, 
     FolderOpen, RefreshCw, Layers, Store, ArrowRight, ShieldAlert,
     Check, X, ChevronRight, FileSpreadsheet, Package, ShoppingCart, 
-    ArrowLeftRight, Trash2, Sliders, Info
+    ArrowLeftRight, Trash2, Sliders, Info, Building2
 } from 'lucide-react';
 import api from '../api';
 
@@ -32,6 +32,17 @@ export default function MigrationTool() {
     const [importing, setImporting] = useState(false);
     const [importResult, setImportResult] = useState(null);
     const [importError, setImportError] = useState(null);
+    // Fase Empresas (Yoe 11-sep): elegir a qué empresa entra la importación
+    const [companies, setCompanies] = useState([]);
+    const [selectedCompanyId, setSelectedCompanyId] = useState('');
+
+    useEffect(() => {
+        api.get('/companies').then(r => {
+            const list = Array.isArray(r.data) ? r.data : (r.data?.companies || []);
+            setCompanies(list);
+            if (list.length === 1) setSelectedCompanyId(String(list[0].id));
+        }).catch(() => setCompanies([]));
+    }, []);
 
     // Initial check
     useEffect(() => {
@@ -187,6 +198,15 @@ export default function MigrationTool() {
             return;
         }
 
+        // Fase Empresas (Yoe 11-sep): sin empresa elegida no se puede importar —
+        // antes los datos se insertaban contra inventarios inexistentes sin error.
+        if (!selectedCompanyId) {
+            alert(companies.length === 0
+                ? '⚠️ No hay ninguna empresa creada.\n\nCreá primero una empresa (Nexus Node → Nueva Empresa, o Configuración → Empresas) y volvé a importar.'
+                : '⚠️ Seleccioná a qué empresa va a entrar esta importación (arriba).');
+            return;
+        }
+
         // Resumen de lo que se va a sobreescribir
         const lines = activeConfigs.map(c => {
                     const targetName = c.importMode === 'create'
@@ -216,6 +236,7 @@ export default function MigrationTool() {
         try {
             const res = await api.post('/admin/mnx/import-modular', {
                 mnxPath: mnxData?.path,
+                companyId: Number(selectedCompanyId),
                 configs: activeConfigs
             });
 
@@ -276,6 +297,34 @@ export default function MigrationTool() {
                         className="hidden"
                     />
                 </div>
+            </div>
+
+            {/* Fase Empresas (Yoe 11-sep): selector de empresa destino de la importación */}
+            <div className={`p-4 rounded-2xl border ${companies.length === 0 ? 'bg-red-500/10 border-red-500/40' : 'bg-slate-900/60 border-purple-500/30'} flex flex-col sm:flex-row sm:items-center gap-3`}>
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                    <Building2 className="w-5 h-5 flex-shrink-0 text-purple-300" />
+                    <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white">Empresa destino de la importación</div>
+                        <div className="text-xs text-slate-400 truncate">
+                            {companies.length === 0
+                                ? '⚠️ No hay empresas creadas — la importación está bloqueada hasta que crees una.'
+                                : 'Todos los inventarios creados/actualizados quedarán bajo esta empresa.'}
+                        </div>
+                    </div>
+                </div>
+                {companies.length > 0 && (
+                    <select
+                        value={selectedCompanyId}
+                        onChange={(e) => setSelectedCompanyId(e.target.value)}
+                        disabled={importing}
+                        className="px-3 py-2.5 rounded-xl bg-slate-800 border border-slate-600 text-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-w-0 sm:max-w-xs"
+                    >
+                        <option value="">— Seleccioná empresa —</option>
+                        {companies.map(c => (
+                            <option key={c.id} value={String(c.id)}>{c.name || `Empresa ${c.id}`}</option>
+                        ))}
+                    </select>
+                )}
             </div>
 
             {/* Error Message */}

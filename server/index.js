@@ -1241,7 +1241,29 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
         const adminUser = db.prepare('SELECT id FROM users LIMIT 1').get();
         const defaultUserId = adminUser ? adminUser.id : 1;
 
+        // Fase Empresas (Yoe 11-sep): la importación debe saber a qué empresa entra.
+        // Si el body trae companyId se valida; si no, se usa la empresa default existente.
+        // Sin empresas creadas → la importación NO procede (antes insertaba contra
+        // inventarios inexistentes y "no pasaba nada, no daba error").
+        let importCompanyId = null;
+        if (req.body?.companyId !== undefined && req.body?.companyId !== null && String(req.body.companyId) !== '') {
+            const c = db.prepare('SELECT id, name FROM companies WHERE id = ?').get(Number(req.body.companyId));
+            if (!c) {
+                db.exec('ROLLBACK');
+                return res.status(400).json({ error: `La empresa ${req.body.companyId} no existe. Creala primero en Nexus o Configuración.` });
+            }
+            importCompanyId = c.id;
+        } else {
+            const def = db.prepare('SELECT id, name FROM companies ORDER BY id LIMIT 1').get();
+            if (def) importCompanyId = def.id;
+        }
+        if (!importCompanyId) {
+            db.exec('ROLLBACK');
+            return res.status(400).json({ error: 'No hay ninguna empresa creada. Creá primero una empresa (Nexus Node → Nueva Empresa) y volvé a importar.' });
+        }
+
         const summary = {
+            company: importCompanyId,
             safetyBackup: path.basename(safetyBackupPath),
             processedInventories: [],
             totalProductsUpdated: 0,
@@ -1337,13 +1359,24 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                     targetInventoryId.toUpperCase().substring(0, 12),
                     sourceIsWarehouse ? 'ph-warehouse' : 'ph-storefront',
                     sourceIsWarehouse ? '#58a6ff' : '#a855f7',
-                    sourceIsWarehouse ? 'warehouse' : 'kiosk'
+                    sourceIsWarehouse ? 'warehouse' : 'kiosk',
+                    importCompanyId
                 );
                 if (sourceIsWarehouse) importSales = false;
             }
 
             if (!targetInventoryId) continue;
             if (!importInventory && !importSales && !importPurchases && !importLosses) continue;
+
+            // Fase Empresas (Yoe 11-sep): en replace/merge el destino DEBE existir.
+            // Tras un reset no hay inventarios: si dejábamos pasar, los datos iban a un
+            // inventario fantasma sin error visible. Ahora se rechaza con mensaje claro.
+            if (importMode !== 'create' && !getInventoryById.get(targetInventoryId)) {
+                db.exec('ROLLBACK');
+                return res.status(400).json({
+                    error: `El inventario destino "${targetInventoryId}" no existe (¿reiniciaste con Reset de Fábrica?). Elegí el modo "Crear inventario nuevo" o creá la sede primero.`
+                });
+            }
 
             // Extraer DB temporal de la sucursal origen
             const dbEntry = zip.getEntry(dbFile);
