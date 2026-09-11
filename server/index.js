@@ -1318,9 +1318,9 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
             VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
         const insertInventory = db.prepare(`
-            INSERT INTO inventories (id, name, code, icon, color, type)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `);
+                    INSERT INTO inventories (id, name, code, icon, color, type, company_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                `);
         const getInventoryById = db.prepare('SELECT id FROM inventories WHERE id = ?');
         const makeInventoryId = (baseName) => {
             const raw = String(baseName || 'inventario').toLowerCase()
