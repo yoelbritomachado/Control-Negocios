@@ -10604,7 +10604,10 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
                         'nexus_nodes', 'nexus_audit_log',
                         'product_images', 'product_inventory', 'products',
                         'inventories',
-                        'sales_sessions'
+                        'sales_sessions',
+                        // Yoe (11-sep): el reset TOTAL también borra las empresas —
+                        // quedan 0 empresas + 0 inventarios (la '1 empresa' no sobrevive).
+                        'companies'
                     ];
 
         const deleted = {};
