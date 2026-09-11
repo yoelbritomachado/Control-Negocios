@@ -205,9 +205,26 @@ export const fetchProducts = async (search = '', inventoryId = '') => {
     const res = await api.get(`/products${queryString}`, { timeout: 10000 });
     const products = res.data;
 
-    if (Array.isArray(products) && products.length > 0) {
-      saveProductsLocal(products).catch(() => {});
-      setMetaLocal('last_catalog_sync', new Date().toISOString()).catch(() => {});
+    if (Array.isArray(products)) {
+      // RECONCILIACIÓN en carga completa: purgar de la caché local cualquier producto
+      // que ya no exista en el server (fantasmas de QA o productos eliminados).
+      try {
+        const localCatalog2 = await getProductsLocal('', inventoryId);
+        if (localCatalog2 && localCatalog2.length > 0) {
+          const serverIds = new Set(products.map(p => String(p.id)));
+          const ghostIds = localCatalog2.map(p => String(p.id)).filter(id => !serverIds.has(id));
+          if (ghostIds.length > 0) {
+            await deleteProductsLocal(ghostIds);
+            console.log(`[CatalogSync] Reconciliación: ${ghostIds.length} productos fantasma eliminados de la caché local.`);
+          }
+        }
+      } catch (reconErr) {
+        console.warn('[CatalogSync] Reconciliación fallida (no bloquea):', reconErr?.message);
+      }
+      if (products.length > 0) {
+        saveProductsLocal(products).catch(() => {});
+        setMetaLocal('last_catalog_sync', new Date().toISOString()).catch(() => {});
+      }
     }
     return products;
   } catch (error) {
