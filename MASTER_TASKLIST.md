@@ -67,8 +67,8 @@
 1. ~~**SES-02 vs Bloque D**~~ — RESUELTO: integrado al cierre (SES-02/03, 01764ca) + panel aparte `WageRequestsPanel.jsx` para solicitudes KANB-E.
 2. ~~**UI-03 ticket**~~ — RESUELTO 11/09: badge ONLINE/OFFLINE visible en ticket (commit `0f2d4b8`).
 3. ~~**DEV-06**~~ — RESUELTO: la aprobación de devoluciones quedó **dentro del arqueo del cierre** (`PendingReturnsAudit` en CloseSessionModal, `POSLayout.jsx:774-782`), no en pestaña separada. Si Yoe quiere una pestaña de auditoría dedicada, es trabajo nuevo.
-4. **Control definitivo por moneda**: ¿los **saldos anteriores de mes** se cargan manualmente por Yoe al cambiar de mes, o se auto-heredan del cierre del mes previo?
-5. **Prioridad global**: pendientes reales = QA E2E integral, badge UI-03, origen de fecha. ¿Arrancamos por QA E2E? 🔥
+4. ~~**Control definitivo por moneda**~~ — RESUELTO 11/09 (commit cd1ec38): saldo anterior **auto-heredado** del histórico calculado, con **ajuste editable SOLO por el Dueño** (delta ± por bolsa/negocio/mes, endpoint `/api/cash-control/bag-opening-override` con guard owner + auditoría set_by/set_at/note; UI: badge "ajuste" + input +/- solo para isOwner).
+5. ~~**Prioridad global**~~ — CERRADO 11/09: QA E2E (18/18 PASS), UI-03 (0f2d4b8) y saldo heredado+override (cd1ec38) terminados. Pendiente único técnico: origen de fecha configurable (espera VPS).
 
 ---
 
