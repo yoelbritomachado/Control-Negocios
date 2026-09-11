@@ -7385,25 +7385,28 @@ const syncNexusFromCRM = () => {
     }
   };
 
-  // 3. Almacén Central (Hijo directo de Empresa)
-  const inventories = db.prepare('SELECT id, name, code, type FROM inventories ORDER BY id').all();
-  const warehouse = inventories.find(i => i.type === 'warehouse') || inventories.find(i => i.id === 'alm') || inventories[0];
-  const warehouseNodeId = warehouse ? `nexus_inventory_${warehouse.id}` : null;
+  // 3. Almacenes (Hijos directos de Empresa) — TODOS los inventarios type='warehouse'.
+    //    FIX: antes solo se reconocía UN almacén (el primero) y el resto de los almacenes
+    //    reales caían como 'punto_de_venta' (bug: Almacén 2 creado como POS).
+    const inventories = db.prepare('SELECT id, name, code, type FROM inventories ORDER BY id').all();
+    let warehouse = inventories.find(i => i.type === 'warehouse') || inventories.find(i => i.id === 'alm') || null;
+    const warehouseNodeId = warehouse ? `nexus_inventory_${warehouse.id}` : null;
 
-  if (warehouse) {
-    const metrics = calcMetrics(warehouse.id);
-    upsert.run(
-      warehouseNodeId,
-      'almacén',
-      warehouse.name,
-      `Almacén central (${warehouse.code || warehouse.id}). Suministro y stock central.`,
-      JSON.stringify(metrics),
-      companyId,
-      120,
-      450
-    );
-    ids.push(warehouseNodeId);
-  }
+    for (const wh of inventories.filter(i => i.type === 'warehouse')) {
+      const metrics = calcMetrics(wh.id);
+      const whId = `nexus_inventory_${wh.id}`;
+      upsert.run(
+        whId,
+        'almacén',
+        wh.name,
+        `Almacén (${wh.code || wh.id}). Suministro y stock central.`,
+        JSON.stringify(metrics),
+        companyId,
+        120,
+        450
+      );
+      ids.push(whId);
+    }
 
   // 4. Administradores (Hijos de Empresa, nivel 2 lateral derecho)
   for (const user of db.prepare('SELECT id, username, email, role, is_banned, is_archived, authorized_to_work, first_login_at, last_login_at FROM users WHERE is_archived = 0 AND role IN (\'admin\', \'administrator\', \'administrador\') ORDER BY id').all()) {
@@ -7429,30 +7432,43 @@ const syncNexusFromCRM = () => {
     ids.push(id);
   }
 
-  // 5. Puntos de Venta (MCH1, MCH2, etc.) - Hijos del Almacén Central (Nivel 3, Y=780)
-  let posIndex = 0;
-  const posNodeIds = [];
-  for (const inv of inventories) {
-    if (warehouse && inv.id === warehouse.id) continue;
-    const id = `nexus_inventory_${inv.id}`;
-    posNodeIds.push(id);
-    const metrics = calcMetrics(inv.id);
-    const posX = 80 + posIndex * 320;
-    upsert.run(
-      id,
-      'punto_de_venta',
-      inv.name,
-      `Punto de venta operativo (${inv.code || inv.id}).`,
-      JSON.stringify(metrics),
-      warehouseNodeId || companyId,
-      posX,
-      780
-    );
-    // Actualizar coordenadas fijas si ya existía en la DB
-    db.prepare('UPDATE nexus_nodes SET position_x = ?, position_y = ? WHERE id = ?').run(posX, 780, id);
-    ids.push(id);
-    posIndex++;
-  }
+  // 5. Puntos de Venta (MCH1, MCH2, etc.) - Hijos del Almacén principal (Nivel 3, Y=780)
+    //    FIX: SOLO los inventarios type='kiosk' (NO warehouse). Además, repara nodos de
+    //    inventarios warehouse previamente mal creados como 'punto_de_venta' (bug Almacén 2).
+    let posIndex = 0;
+    const posNodeIds = [];
+    for (const inv of inventories.filter(i => i.type !== 'warehouse')) {
+      const id = `nexus_inventory_${inv.id}`;
+      posNodeIds.push(id);
+      const metrics = calcMetrics(inv.id);
+      const posX = 80 + posIndex * 320;
+      upsert.run(
+        id,
+        'punto_de_venta',
+        inv.name,
+        `Punto de venta operativo (${inv.code || inv.id}).`,
+        JSON.stringify(metrics),
+        warehouseNodeId || companyId,
+        posX,
+        780
+      );
+      // Actualizar coordenadas fijas si ya existía en la DB
+          db.prepare('UPDATE nexus_nodes SET position_x = ?, position_y = ? WHERE id = ?').run(posX, 780, id);
+          ids.push(id);
+          posIndex++;
+        }
+
+        // 5b. REPARACIÓN: nodos de almacenes mal tipados como punto_de_venta (bug histórico)
+        //     y/o con parent incorrecto — todo almacén cuelga DIRECTO de la empresa.
+        for (const wh of inventories.filter(i => i.type === 'warehouse')) {
+          const whId = `nexus_inventory_${wh.id}`;
+          const node = db.prepare('SELECT id, type, parent_id FROM nexus_nodes WHERE id = ?').get(whId);
+          if (node && (node.type !== 'almacén' || node.parent_id !== companyId)) {
+            db.prepare("UPDATE nexus_nodes SET type = 'almacén', description = ?, parent_id = ? WHERE id = ?")
+              .run(`Almacén (${wh.code || wh.id}). Suministro y stock central.`, companyId, whId);
+            auditNexus(whId, 'retype_almacen_fix', { user: null }, { from: node.type, to: 'almacén', parent_to: companyId });
+          }
+        }
 
   // 6. Vendedores (Nivel 4, Y=1100 para ubicarse debajo de los puntos de venta)
   const defaultSellerParent = posNodeIds[0] || warehouseNodeId || companyId;

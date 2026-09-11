@@ -868,23 +868,27 @@ export const NexusManager = () => {
     const type = (node.type || '').toLowerCase();
     const nodeId = (node.id || '').toLowerCase();
 
-    // 1. Almacén Central -> Ir a Inventario de Almacén
-    if (type === 'almacén' || type === 'almacen' || nodeId.includes('inventory_alm')) {
-      setCurrentInventory('alm');
-      navigate('/inventario');
-      return;
-    }
+    // 1. Almacén -> Ir a Inventario de ese almacén (cualquier sede warehouse, no solo 'alm')
+        if (type === 'almacén' || type === 'almacen' || type === 'warehouse') {
+          const invId = node.id?.startsWith('nexus_inventory_') ? node.id.replace('nexus_inventory_', '') : '';
+          setCurrentInventory(invId || 'alm');
+          navigate('/inventario');
+          return;
+        }
 
-    // 2. Puntos de Venta (MCH1, MCH2, etc.) -> Ir a Inventario de esa sede
-    if (type === 'punto_de_venta' || type === 'pos' || nodeId.includes('inventory_mch')) {
-      if (nodeId.includes('mch1')) {
-        setCurrentInventory('mch1');
-      } else if (nodeId.includes('mch2')) {
-        setCurrentInventory('mch2');
-      }
-      navigate('/inventario');
-      return;
-    }
+        // 2. Puntos de Venta (MCH1, MCH2, etc.) -> Ir a Inventario de esa sede
+        if (type === 'punto_de_venta' || type === 'pos') {
+          if (nodeId.includes('mch1')) {
+            setCurrentInventory('mch1');
+          } else if (nodeId.includes('mch2')) {
+            setCurrentInventory('mch2');
+          } else {
+            const invId = node.id?.startsWith('nexus_inventory_') ? node.id.replace('nexus_inventory_', '') : '';
+            if (invId) setCurrentInventory(invId);
+          }
+          navigate('/inventario');
+          return;
+        }
 
     // 3. Dueño -> Ir a configurar usuario Dueño
     if (type === 'dueño' || type === 'dueno' || type === 'owner') {
