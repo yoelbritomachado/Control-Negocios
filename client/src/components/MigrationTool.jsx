@@ -80,6 +80,7 @@ export default function MigrationTool() {
                 sourceName: src.name,
                 sourceCompany: src.company,
                 isWarehouse: isWarehouse,
+                targetIsWarehouse: isWarehouse, // Yoe (11-sep): tipo editable del inventario destino
                 importMode: 'replace',
                 createInventoryName: buildDefaultNewInventoryName(src),
                 targetInventoryId: src.suggestedTarget, // 'alm', 'mch1', 'mch2'
@@ -169,6 +170,19 @@ export default function MigrationTool() {
             [dbFile]: {
                 ...prev[dbFile],
                 createInventoryName: name
+            }
+        }));
+    };
+
+    // Yoe (11-sep): el dueño decide si el inventario importado es Almacén o Punto de Venta
+    const updateTargetIsWarehouse = (dbFile, isWarehouse) => {
+        setModularConfigs(prev => ({
+            ...prev,
+            [dbFile]: {
+                ...prev[dbFile],
+                targetIsWarehouse: isWarehouse,
+                // Almacén no puede recibir ventas desglosadas (regla existente)
+                ...(isWarehouse ? { importSales: false } : {})
             }
         }));
     };
@@ -470,29 +484,53 @@ export default function MigrationTool() {
                                                                                                             <option value="create">Crear inventario nuevo</option>
                                                                                                         </select>
                                                                                                         {(cfg.importMode || 'replace') === 'create' ? (
-                                                        <input
-                                                            type="text"
-                                                            value={cfg.createInventoryName || ''}
-                                                            onChange={(e) => updateCreateInventoryName(source.dbFile, e.target.value)}
-                                                            disabled={!isEnabled}
-                                                            placeholder="Nombre del inventario nuevo"
-                                                            className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 min-w-[180px]"
-                                                        />
-                                                    ) : (
-                                                        <select
-                                                            value={cfg.targetInventoryId || 'mch1'}
-                                                            onChange={(e) => updateTargetInventory(source.dbFile, e.target.value)}
-                                                            disabled={!isEnabled}
-                                                            className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 cursor-pointer"
-                                                        >
-                                                            {TARGET_INVENTORIES.map(t => (
-                                                                <option key={t.id} value={t.id}>
-                                                                    {t.name}
-                                                                </option>
-                                                            ))}
-                                                        </select>
-                                                    )}
-                                                </div>
+                                                                                                            <input
+                                                                                                                type="text"
+                                                                                                                value={cfg.createInventoryName || ''}
+                                                                                                                onChange={(e) => updateCreateInventoryName(source.dbFile, e.target.value)}
+                                                                                                                disabled={!isEnabled}
+                                                                                                                placeholder="Nombre del inventario nuevo"
+                                                                                                                className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 min-w-[180px]"
+                                                                                                            />
+                                                                                                        ) : (
+                                                                                                            <select
+                                                                                                                value={cfg.targetInventoryId || 'mch1'}
+                                                                                                                onChange={(e) => updateTargetInventory(source.dbFile, e.target.value)}
+                                                                                                                disabled={!isEnabled}
+                                                                                                                className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 cursor-pointer"
+                                                                                                            >
+                                                                                                                {TARGET_INVENTORIES.map(t => (
+                                                                                                                    <option key={t.id} value={t.id}>
+                                                                                                                        {t.name}
+                                                                                                                    </option>
+                                                                                                                ))}
+                                                                                                            </select>
+                                                                                                        )}
+
+                                                                                                        {/* Yoe (11-sep): tipo del inventario — Almacén o Punto de Venta */}
+                                                                                                        {(cfg.importMode || 'replace') === 'create' && (
+                                                                                                            <div className="flex items-center gap-1 bg-slate-900 rounded-lg p-0.5 border border-slate-700">
+                                                                                                                <button
+                                                                                                                    type="button"
+                                                                                                                    onClick={() => updateTargetIsWarehouse(source.dbFile, false)}
+                                                                                                                    disabled={!isEnabled}
+                                                                                                                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1 ${!(cfg.targetIsWarehouse ?? source.isWarehouse) ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                                                                                                    title="Punto de venta: recibe ventas en el POS"
+                                                                                                                >
+                                                                                                                    <Store className="w-3 h-3" /> Punto de venta
+                                                                                                                </button>
+                                                                                                                <button
+                                                                                                                    type="button"
+                                                                                                                    onClick={() => updateTargetIsWarehouse(source.dbFile, true)}
+                                                                                                                    disabled={!isEnabled}
+                                                                                                                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors flex items-center gap-1 ${(cfg.targetIsWarehouse ?? source.isWarehouse) ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+                                                                                                                    title="Almacén: solo stock, sin ventas"
+                                                                                                                >
+                                                                                                                    <Package className="w-3 h-3" /> Almacén
+                                                                                                                </button>
+                                                                                                            </div>
+                                                                                                        )}
+                                                                                                        </div>
                                             </div>
 
                                             {/* Opciones Modulares de Sobreescritura */}

@@ -1344,11 +1344,17 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                 createInventoryName,
                 sourceName,
                 isWarehouse: sourceIsWarehouse = false,
+                targetIsWarehouse, // Yoe (11-sep): el dueño decide el tipo al importar (almacén vs punto de venta)
                 importInventory = false,
                 importSales = false,
                 importPurchases = false,
                 importLosses = false
             } = cfg;
+
+            // Tipo del inventario destino: explícito del dueño > sugerencia del origen.
+            const finalIsWarehouse = targetIsWarehouse !== undefined && targetIsWarehouse !== null
+                ? Boolean(targetIsWarehouse)
+                : Boolean(sourceIsWarehouse);
 
             if (importMode === 'create') {
                 const invName = (createInventoryName || sourceName || dbFile || 'Inventario importado').trim();
@@ -1357,12 +1363,12 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                     targetInventoryId,
                     invName,
                     targetInventoryId.toUpperCase().substring(0, 12),
-                    sourceIsWarehouse ? 'ph-warehouse' : 'ph-storefront',
-                    sourceIsWarehouse ? '#58a6ff' : '#a855f7',
-                    sourceIsWarehouse ? 'warehouse' : 'kiosk',
+                    finalIsWarehouse ? 'ph-warehouse' : 'ph-storefront',
+                    finalIsWarehouse ? '#58a6ff' : '#a855f7',
+                    finalIsWarehouse ? 'warehouse' : 'kiosk',
                     importCompanyId
                 );
-                if (sourceIsWarehouse) importSales = false;
+                if (finalIsWarehouse) importSales = false;
             }
 
             if (!targetInventoryId) continue;
