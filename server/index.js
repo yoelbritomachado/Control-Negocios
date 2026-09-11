@@ -9391,6 +9391,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
         const orphanSales = db.prepare(`
             SELECT s.id, s.total, s.date, s.user_id, s.inventory_id, s.payment_method, s.session_id,
                    s.cash_amount, s.transfer_amount,
+                   CASE WHEN s.idempotency_key IS NOT NULL THEN 1 ELSE 0 END as is_offline,
                    COALESCE(u.username, 'Vendedor') as seller_name
             FROM sales s
             LEFT JOIN users u ON s.user_id = u.id
@@ -9405,6 +9406,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
             const placeholders = sessIds.map(() => '?').join(',');
             const ticketRows = db.prepare(`
                 SELECT s.id, s.session_id, s.total, s.date, s.payment_method, s.cash_amount, s.transfer_amount,
+                       CASE WHEN s.idempotency_key IS NOT NULL THEN 1 ELSE 0 END as is_offline,
                        json_group_array(
                            json_object(
                                'product_id', si.product_id,
@@ -9434,6 +9436,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
                     payment_method: t.payment_method || 'cash',
                     cash_amount: t.cash_amount,
                     transfer_amount: t.transfer_amount,
+                    is_offline: !!t.is_offline,
                     items: items.length > 0 ? items : [{ name: 'Venta General', quantity: 1, price: t.total }]
                 });
             }
@@ -9507,7 +9510,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
                 cash_amount: s.payment_method === 'cash' ? s.total : (s.cash_amount || 0),
                 transfer_amount: s.payment_method === 'transfer' ? s.total : (s.transfer_amount || 0),
                 tickets_count: 1,
-                tickets: [{ id: s.id, date: s.date, total: s.total, payment_method: s.payment_method || 'cash', cash_amount: s.cash_amount, transfer_amount: s.transfer_amount, items }],
+                tickets: [{ id: s.id, date: s.date, total: s.total, payment_method: s.payment_method || 'cash', cash_amount: s.cash_amount, transfer_amount: s.transfer_amount, is_offline: !!s.is_offline, items }],
                 items
             });
         }

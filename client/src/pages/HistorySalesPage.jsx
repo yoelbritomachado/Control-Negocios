@@ -615,6 +615,12 @@ export default function HistorySalesPage() {
                                                 <p className="text-xs text-muted-foreground flex items-center gap-1">
                                                     <Receipt className="w-3 h-3" />
                                                     Venta #{sale.id}
+                                                    {/* UI-03: badge OFFLINE si algún ticket de la sesión se registró en contingencia */}
+                                                    {(sale.tickets || []).some(t => t.is_offline) && (
+                                                        <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                                                            Contingencia
+                                                        </span>
+                                                    )}
                                                 </p>
                                             </div>
                                         </div>
@@ -778,8 +784,17 @@ export default function HistorySalesPage() {
                                                                     </div>
                                                                     {/* Total del ticket — pie discreto */}
                                                                     <div className="flex items-center justify-between px-3 py-1.5 bg-secondary/30 border-t border-border/30">
-                                                                        <span className="text-[11px] text-slate-400">
+                                                                        <span className="text-[11px] text-slate-400 flex items-center gap-2">
                                                                             {ticket.payment_method === 'cash' ? 'Efectivo' : ticket.payment_method === 'transfer' ? 'Transferencia' : 'Mixto'}
+                                                                            {/* UI-03: badge origen de la venta (sync offline→online) */}
+                                                                            <span className={cn(
+                                                                                "px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wide",
+                                                                                ticket.is_offline
+                                                                                    ? "bg-amber-500/10 text-amber-400 border border-amber-500/30"
+                                                                                    : "bg-emerald-500/10 text-emerald-400 border border-emerald-500/30"
+                                                                            )}>
+                                                                                {ticket.is_offline ? 'Contingencia' : 'ONLINE'}
+                                                                            </span>
                                                                         </span>
                                                                         <span className="text-sm font-bold font-mono text-cyan-400">${parseFloat(ticket.total || 0).toFixed(2)}</span>
                                                                     </div>

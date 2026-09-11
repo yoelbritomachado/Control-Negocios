@@ -2386,6 +2386,15 @@ export default function POSLayout() {
                                                         )}>
                                                             {sale.method === 'transfer' ? 'Transf' : 'Efectivo'}
                                                         </span>
+                                                        {/* UI-03: badge ONLINE/OFFLINE según cómo se registró la venta */}
+                                                        <span className={cn(
+                                                            "px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase",
+                                                            sale.is_offline
+                                                                ? "bg-amber-500/10 text-amber-400"
+                                                                : "bg-emerald-500/10 text-emerald-400"
+                                                        )}>
+                                                            {sale.is_offline ? 'OFFLINE' : 'ONLINE'}
+                                                        </span>
                                                     </div>
                                                 </div>
                                             </div>
