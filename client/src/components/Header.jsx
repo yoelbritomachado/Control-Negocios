@@ -38,8 +38,9 @@ import { useCart } from './CartProvider';
 import { useRole, ROLES } from '../hooks/useRole';
 import { useNotifications } from '../hooks/useNotifications';
 import { useConnectionStatus } from '../hooks/useConnectionStatus';
-import { OfflineStatusBar, SyncButton } from '../offline';
+import { OfflineStatusBar } from '../offline';
 import ConnectionIndicator from './ConnectionIndicator';
+import HeaderActionButton from './HeaderActionButton';
 import ProfileModal from './ProfileModal';
 import UnifiedSyncModal from './UnifiedSyncModal';
 import MichuAssistantModal from './MichuAssistantModal';
@@ -197,65 +198,64 @@ export function Header() {
       isNexus ? "mb-2 lg:mb-3" : "mb-6 lg:mb-8"
     )}>
       {/* Top Mobile Bar / Title Header */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0 pl-12 lg:pl-0">
+      <div className="flex items-center justify-between gap-2 min-w-0 max-w-full">
+        <div className="min-w-0 pl-12 lg:pl-0 flex-1">
           <div className="flex items-center gap-2 lg:gap-3 mb-1">
             <div className="w-1.5 h-1.5 lg:w-2 lg:h-2 rounded-full bg-cyan-400 flex-shrink-0" />
             <p className="text-[10px] lg:text-xs font-medium text-muted-foreground uppercase tracking-wider truncate">
               {currentPage.subtitle}
             </p>
           </div>
-          <h1 className="text-lg sm:text-xl lg:text-3xl font-bold tracking-tight flex items-center gap-1.5 lg:gap-3">
+          <h1 className="text-lg sm:text-xl lg:text-3xl font-bold tracking-tight flex items-center gap-1.5 lg:gap-3 min-w-0">
             <PageIcon className="w-5 h-5 lg:w-7 lg:h-7 text-cyan-400 flex-shrink-0" />
-            <span className="truncate">{currentPage.title}:</span>
-            <span className="gradient-text-cyan truncate">{inventoryLabel}</span>
+            <span className="truncate">{currentPage.title}</span>
+            <span className="gradient-text-cyan truncate hidden sm:inline">: {inventoryLabel}</span>
           </h1>
         </div>
 
         {/* Action icons en móvil alineados a la derecha del header */}
-        <div className="flex lg:hidden items-center gap-2">
+        <div className="flex lg:hidden items-center gap-2 flex-shrink-0">
           {/* UI-01: Indicador de conexión compacto (móviles) */}
           <ConnectionIndicator isOnline={isOnline} showLabel />
           {/* Botón Sincronizar Móvil */}
-          <button
+          <HeaderActionButton
+            icon={RefreshCw}
+            label="Sincronizar"
             onClick={() => setSyncModalOpen(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md shadow-blue-600/20 active:scale-95 transition-all"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Sincronizar</span>
-          </button>
+            className="bg-blue-600 hover:bg-blue-500 text-white shadow-md shadow-blue-600/20"
+          />
         </div>
       </div>
 
-      {/* Right Side - Actions & Dropdowns */}
-      <div className="flex items-center justify-end gap-2 lg:gap-3">
-        {/* Offline Status Bar (Desktop) */}
-        <div className="hidden lg:block">
+      {/* Right Side - Actions & Dropdowns — PATRÓN RESPONSIVO:
+          max-w-full + flex-wrap: si los botones no entran, saltan de línea
+          (nunca se recortan por el borde derecho). Cada botón es flex-shrink-0
+          y se auto-reduce (solo icono < sm) vía HeaderActionButton. */}
+      <div className="flex items-center justify-end gap-2 lg:gap-3 max-w-full flex-wrap lg:flex-nowrap">
+        {/* Offline Status Bar (Desktop) — píldora 'Conectado': solo cuando hay
+            ancho de sobra (2xl). Entre lg y 2xl se oculta para que Sincronizar
+            y MichuSourcing nunca se corten por el borde derecho. */}
+        <div className="hidden 2xl:block">
           <OfflineStatusBar />
         </div>
-        
-        {/* Botón Asistente MichuSourcing */}
-        <motion.button
-          onClick={() => setAssistantModalOpen(true)}
-          whileHover={{ scale: 1.05 }}
-          whileTap={{ scale: 0.95 }}
-          className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-pink-500/10 hover:bg-pink-500/20 border border-pink-500/30 text-pink-300 text-xs font-semibold transition-all shadow-sm"
-          title="Asistente de Abastecimiento y Soporte"
-        >
-          <Bot className="w-4 h-4 text-pink-400" />
-          <span className="hidden sm:inline">MichuSourcing</span>
-        </motion.button>
 
-        {/* Sync Button Unificado (Desktop) */}
-        <div className="hidden md:block">
-          <button
-            onClick={() => setSyncModalOpen(true)}
-            className="flex items-center gap-2 px-4 py-1.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold shadow-md shadow-blue-600/25 active:scale-95 transition-all"
-          >
-            <RefreshCw className="w-4 h-4" />
-            <span>Sincronizar</span>
-          </button>
-        </div>
+        {/* Botón Asistente MichuSourcing */}
+        <HeaderActionButton
+          icon={Bot}
+          label="MichuSourcing"
+          onClick={() => setAssistantModalOpen(true)}
+          title="Asistente de Abastecimiento y Soporte"
+          className="bg-pink-500/10 hover:bg-pink-500/20 border border-pink-500/30 text-pink-300 shadow-sm"
+          iconClassName="text-pink-400"
+        />
+
+        {/* Sync Button Unificado */}
+        <HeaderActionButton
+          icon={RefreshCw}
+          label="Sincronizar"
+          onClick={() => setSyncModalOpen(true)}
+          className="bg-blue-600 hover:bg-blue-500 text-white shadow-md shadow-blue-600/25"
+        />
         {/* Notifications - Solo para Admin/Dueno */}
         {(currentRole === ROLES.ADMIN.id || currentRole === ROLES.OWNER.id) && (
           <div className="relative">
