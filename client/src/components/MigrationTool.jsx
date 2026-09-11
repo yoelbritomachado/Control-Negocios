@@ -189,16 +189,17 @@ export default function MigrationTool() {
 
         // Resumen de lo que se va a sobreescribir
         const lines = activeConfigs.map(c => {
-            const targetName = c.importMode === 'create'
-                ? `Nuevo inventario: ${c.createInventoryName || c.sourceName}`
-                : (TARGET_INVENTORIES.find(t => t.id === c.targetInventoryId)?.name || c.targetInventoryId);
-            const modules = [];
-            if (c.importInventory) modules.push('Inventario');
-            if (c.importSales) modules.push('Ventas');
-            if (c.importPurchases) modules.push('Compras');
-            if (c.importLosses) modules.push('Mermas');
-            return `• "${c.sourceName}" ➡️ ${c.importMode === 'create' ? 'Crea' : 'Sobreescribe'} [${targetName}] (${modules.join(', ') || 'Ninguno'})`;
-        }).join('\n');
+                    const targetName = c.importMode === 'create'
+                        ? `Nuevo inventario: ${c.createInventoryName || c.sourceName}`
+                        : (TARGET_INVENTORIES.find(t => t.id === c.targetInventoryId)?.name || c.targetInventoryId);
+                    const actionLabel = c.importMode === 'create' ? 'Crea' : c.importMode === 'merge' ? 'Mezcla (suma stock)' : 'Sobreescribe';
+                    const modules = [];
+                    if (c.importInventory) modules.push('Inventario');
+                    if (c.importSales) modules.push('Ventas');
+                    if (c.importPurchases) modules.push('Compras');
+                    if (c.importLosses) modules.push('Mermas');
+                    return `• "${c.sourceName}" ➡️ ${actionLabel} [${targetName}] (${modules.join(', ') || 'Ninguno'})`;
+                }).join('\n');
 
         const confirmed = window.confirm(
             `⚠️ ATENCIÓN: IMPORTACIÓN MODULAR MNX\n\n` +
@@ -410,15 +411,16 @@ export default function MigrationTool() {
                                                         Acción:
                                                     </span>
                                                     <select
-                                                        value={cfg.importMode || 'replace'}
-                                                        onChange={(e) => updateImportMode(source.dbFile, e.target.value)}
-                                                        disabled={!isEnabled}
-                                                        className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 cursor-pointer"
-                                                    >
-                                                        <option value="replace">Sobreescribir existente</option>
-                                                        <option value="create">Crear inventario nuevo</option>
-                                                    </select>
-                                                    {(cfg.importMode || 'replace') === 'create' ? (
+                                                                                                            value={cfg.importMode || 'replace'}
+                                                                                                            onChange={(e) => updateImportMode(source.dbFile, e.target.value)}
+                                                                                                            disabled={!isEnabled}
+                                                                                                            className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 cursor-pointer"
+                                                                                                        >
+                                                                                                            <option value="replace">Sobreescribir existente</option>
+                                                                                                            <option value="merge">Mezclar con existente (sumar stock)</option>
+                                                                                                            <option value="create">Crear inventario nuevo</option>
+                                                                                                        </select>
+                                                                                                        {(cfg.importMode || 'replace') === 'create' ? (
                                                         <input
                                                             type="text"
                                                             value={cfg.createInventoryName || ''}

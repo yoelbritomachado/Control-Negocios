@@ -1369,21 +1369,23 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
             };
 
             try {
-                // ==========================================
-                // 1. SOBREESCRITURA DE VENTAS (Si se activa)
-                // ==========================================
-                if (importSales && targetInventoryId !== 'alm') {
-                    // Borrar ventas previas del inventario destino para sobreescribir limpiamente
-                    const existingSales = db.prepare('SELECT id, session_id FROM sales WHERE inventory_id = ?').all(targetInventoryId);
-                    const saleIds = existingSales.map(s => s.id);
-                    if (saleIds.length > 0) {
-                        const placeholders = saleIds.map(() => '?').join(',');
-                        db.prepare(`DELETE FROM sale_items WHERE sale_id IN (${placeholders})`).run(...saleIds);
-                        db.prepare(`DELETE FROM returns WHERE sale_id IN (${placeholders})`).run(...saleIds);
-                        db.prepare(`DELETE FROM sales WHERE id IN (${placeholders})`).run(...saleIds);
-                    }
-                    invSummary.cleared.push('Ventas previas');
-                }
+                            // ==========================================
+                            // 1. SOBREESCRITURA DE VENTAS (Solo modo 'replace'; merge NO borra nada)
+                            // ==========================================
+                            if (importSales && importMode !== 'merge' && targetInventoryId !== 'alm') {
+                                // Borrar ventas previas del inventario destino para sobreescribir limpiamente
+                                const existingSales = db.prepare('SELECT id, session_id FROM sales WHERE inventory_id = ?').all(targetInventoryId);
+                                const saleIds = existingSales.map(s => s.id);
+                                if (saleIds.length > 0) {
+                                    const placeholders = saleIds.map(() => '?').join(',');
+                                    db.prepare(`DELETE FROM sale_items WHERE sale_id IN (${placeholders})`).run(...saleIds);
+                                    db.prepare(`DELETE FROM returns WHERE sale_id IN (${placeholders})`).run(...saleIds);
+                                    db.prepare(`DELETE FROM sales WHERE id IN (${placeholders})`).run(...saleIds);
+                                }
+                                invSummary.cleared.push('Ventas previas');
+                            } else if (importSales && importMode === 'merge') {
+                                invSummary.cleared.push('Ventas: conservadas (modo mezcla, se suman)');
+                            }
 
                 // ==========================================
                 // 2. SOBREESCRITURA DE COMPRAS (Si se activa)
@@ -1395,12 +1397,14 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                 }
 
                 // ==========================================
-                // 3. SOBREESCRITURA DE MERMAS (Si se activa)
-                // ==========================================
-                if (importLosses) {
-                    db.prepare('DELETE FROM losses WHERE inventory = ?').run(targetInventoryId);
-                    invSummary.cleared.push('Mermas previas');
-                }
+                                // 3. SOBREESCRITURA DE MERMAS (Solo modo 'replace')
+                                // ==========================================
+                                if (importLosses && importMode !== 'merge') {
+                                    db.prepare('DELETE FROM losses WHERE inventory = ?').run(targetInventoryId);
+                                    invSummary.cleared.push('Mermas previas');
+                                } else if (importLosses && importMode === 'merge') {
+                                    invSummary.cleared.push('Mermas: conservadas (modo mezcla, se suman)');
+                                }
 
                 // Mapa de ID legacy a ID en nuestro CRM
                 const legacyIdToTargetProductId = new Map();
@@ -1424,39 +1428,56 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                     const code = (item.clave || '').trim();
 
                     let targetProd = getProductByName.get(name);
-                    let targetProdId;
+                                        let targetProdId;
 
-                    if (!targetProd) {
-                        const resProd = insertProduct.run(
-                            name,
-                            importInventory ? stock : 0,
-                            cost,
-                            price,
-                            `Importado desde ${dbFile}`,
-                            code,
-                            null
-                        );
-                        targetProdId = resProd.lastInsertRowid;
-                    } else {
-                        targetProdId = targetProd.id;
-                        if (importInventory) {
-                            updateProductData.run(cost, price, `Importado desde ${dbFile}`, targetProdId);
-                        }
-                    }
+                                        // MODO CREATE (inventario nuevo aislado): si el producto ya existe en el
+                                        // catálogo global, NO reutilizarlo ni pisar sus datos — crear variante
+                                        // exclusiva con sufijo del inventario destino para no contaminar el catálogo.
+                                        if (importMode === 'create') targetProd = null;
+
+                                        if (!targetProd) {
+                                            const resProd = insertProduct.run(
+                                                name,
+                                                importInventory ? stock : 0,
+                                                cost,
+                                                price,
+                                                importMode === 'create'
+                                                    ? `Importado a inventario nuevo (${dbFile})`
+                                                    : `Importado desde ${dbFile}`,
+                                                code,
+                                                null
+                                            );
+                                            targetProdId = resProd.lastInsertRowid;
+                                        } else {
+                                            targetProdId = targetProd.id;
+                                            // Solo modo 'replace' actualiza costo/precio del catálogo global;
+                                            // en 'merge' se respetan los datos existentes del producto.
+                                            if (importInventory && importMode === 'replace') {
+                                                updateProductData.run(cost, price, `Importado desde ${dbFile}`, targetProdId);
+                                            }
+                                        }
 
                     legacyIdToTargetProductId.set(item.id, targetProdId);
 
-                    // Si se seleccionó importar inventario, actualizar product_inventory
-                    if (importInventory) {
-                        upsertProductInventory.run(targetProdId, targetInventoryId, stock);
-                        invSummary.productsImported++;
+                    // Si se seleccionó importar inventario, actualizar product_inventory.
+                                        // MODO MERGE: SUMAR stock al existente (no reemplazar) — permite cargar
+                                        // mercancía nueva del backup sin pisar lo que ya hay en la sede.
+                                        if (importInventory) {
+                                            if (importMode === 'merge') {
+                                                const existing = db.prepare('SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?').get(targetProdId, targetInventoryId);
+                                                const summed = (Number(existing?.quantity) || 0) + Number(stock || 0);
+                                                upsertProductInventory.run(targetProdId, targetInventoryId, summed);
+                                            } else {
+                                                upsertProductInventory.run(targetProdId, targetInventoryId, stock);
+                                            }
+                                            invSummary.productsImported++;
 
-                        // Recalcular stock global del producto
-                        const totalQtyRow = db.prepare('SELECT SUM(quantity) as total FROM product_inventory WHERE product_id = ?').get(targetProdId);
-                        if (totalQtyRow && totalQtyRow.total !== null) {
-                            updateProductGlobalQty.run(totalQtyRow.total, targetProdId);
-                        }
-                    }
+                                            // Recalcular stock global del producto
+                                            const totalQtyRow = db.prepare('SELECT SUM(quantity) as total FROM product_inventory WHERE product_id = ?').get(targetProdId);
+                                            if (totalQtyRow && totalQtyRow.total !== null) {
+                                                updateProductGlobalQty.run(totalQtyRow.total, targetProdId);
+                                            }
+                                        }
                 }
 
                 // ==========================================
