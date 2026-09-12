@@ -644,80 +644,90 @@ export const NexusManager = () => {
   }, [nodes.length, handleFitView]);
 
   // Auto-layout vertical: Eje central con Dueño -> Empresa -> Almacén -> Puntos de Venta -> Vendedores
+  // Yoe (11-sep): los hijos se alinean DEBAJO DE SU PADRE (sub-árbol), no en filas globales
+  // por tipo — antes todos los POS iban a una fila compartida y las líneas se cruzaban
+  // cuando el almacén MR quedaba a la izquierda y sus POS a la derecha.
   const handleAutoLayoutVertical = useCallback(() => {
     if (nodes.length === 0) return;
 
-    // Clasificar nodos por niveles jerárquicos
-    const levels = {
-      owner: [],      // Nivel 0: Dueño
-      company: [],    // Nivel 1: Empresa
-      admin: [],      // Nivel 2: Admin (lateral izquierdo de Almacén)
-      warehouse: [],  // Nivel 2: Almacén (eje central)
-      pos: [],        // Nivel 3: Puntos de Venta (MCH1, MCH2)
-      seller: [],     // Nivel 4: Vendedores
-      other: []       // Otros
-    };
-
-    nodes.forEach(node => {
-      const type = (node.type || '').toLowerCase().replace(/_/g, ' ').replace(/-/g, ' ').trim();
-      if (type === 'dueño' || type === 'dueno' || type === 'owner') levels.owner.push(node);
-      else if (type === 'empresa' || type === 'company') levels.company.push(node);
-      else if (type === 'administrador' || type === 'admin') levels.admin.push(node);
-      else if (type === 'almacén' || type === 'almacen' || type === 'warehouse') levels.warehouse.push(node);
-      else if (type === 'punto de venta' || type === 'puntodeventa' || type === 'pos' || type === 'kiosco') levels.pos.push(node);
-      else if (type === 'vendedor' || type === 'seller') levels.seller.push(node);
-      else levels.other.push(node);
-    });
-
     const HORIZONTAL_GAP = 320;
     const VERTICAL_GAP = 240;
-    const centerX = 600;
-    let currentY = 100;
 
-    const arrangeRow = (nodeList, y, cX = centerX) => {
-      if (nodeList.length === 0) return;
-      const totalWidth = (nodeList.length - 1) * HORIZONTAL_GAP;
-      const startX = cX - totalWidth / 2;
-      const posMap = {};
-      nodeList.forEach((n, idx) => {
-        const newPos = { x: Math.round(startX + idx * HORIZONTAL_GAP), y: Math.round(y) };
-        posMap[n.id] = newPos;
-        updateNode(n.id, {
-          position: newPos
-        });
-      });
-      saveMultipleNodePositionsLocal(posMap);
+    // --- Construir árbol real por parentIds/parentId ---
+    const childrenOf = {};
+    const parentOf = {};
+    nodes.forEach(n => {
+      const parents = n.parentIds?.length ? n.parentIds : (n.parentId ? [n.parentId] : []);
+      parentOf[n.id] = parents[0] || null;
+      (childrenOf[parents[0] || 'ROOT'] = childrenOf[parents[0] || 'ROOT'] || []).push(n.id);
+    });
+
+    // Raíces: nodos sin padre, pero con orden por tipo (Dueño primero, luego Empresa, etc.)
+    const typeRank = (t) => {
+      const type = (t || '').toLowerCase().replace(/_/g, ' ').replace(/-/g, ' ').trim();
+      if (type === 'dueño' || type === 'dueno' || type === 'owner') return 0;
+      if (type === 'empresa' || type === 'company') return 1;
+      if (type === 'almacén' || type === 'almacen' || type === 'warehouse') return 2;
+      if (type === 'administrador' || type === 'admin') return 2;
+      if (type === 'punto de venta' || type === 'puntodeventa' || type === 'pos' || type === 'kiosco') return 3;
+      if (type === 'vendedor' || type === 'seller') return 4;
+      return 5;
     };
+    const roots = (childrenOf['ROOT'] || []).slice().sort((a, b) => {
+      const na = nodes.find(n => n.id === a), nb = nodes.find(n => n.id === b);
+      return typeRank(na?.type) - typeRank(nb?.type);
+    });
 
-    // 1. Dueño (Nivel 0)
-    const ownerHeight = levels.owner.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 160);
-    arrangeRow(levels.owner, currentY);
-    if (levels.owner.length > 0) currentY += ownerHeight + 80;
+    // Sub-árboles colgantes (nodos cuyo padre no existe en el canvas): tratarlos como raíz
+    nodes.forEach(n => {
+      const p = parentOf[n.id];
+      if (p && !nodes.some(x => x.id === p)) {
+        roots.push(n.id);
+        childrenOf['ROOT'] = childrenOf['ROOT'] || [];
+        if (!childrenOf['ROOT'].includes(n.id)) childrenOf['ROOT'].push(n.id);
+      }
+    });
 
-    // 2. Empresa (Nivel 1)
-    const companyHeight = levels.company.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 160);
-    arrangeRow(levels.company, currentY);
-    if (levels.company.length > 0) currentY += companyHeight + 80;
+    // Medir ancho de cada sub-árbol (en "slots" de HORIZONTAL_GAP) y asignar X en orden DFS
+    const subtreeSlots = {};
+    const measure = (id) => {
+      const kids = childrenOf[id] || [];
+      if (kids.length === 0) { subtreeSlots[id] = 1; return 1; }
+      let slots = 0;
+      kids.forEach(k => { slots += measure(k); });
+      subtreeSlots[id] = Math.max(slots, 1);
+      return subtreeSlots[id];
+    };
+    roots.forEach(r => measure(r));
 
-    // 3. Admin & Almacén (Nivel 2)
-    const level2 = [...levels.admin, ...levels.warehouse];
-    const level2Height = level2.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 220);
-    arrangeRow(level2, currentY);
-    if (level2.length > 0) currentY += level2Height + 90;
+    const positions = {};
+    let slotCursor = 0;
+    let maxDepthY = 100;
+    // DFS asignando slots solo a hojas
+    const placeTree = (id, depth) => {
+      const node = nodes.find(n => n.id === id);
+      if (!node) return;
+      const kids = childrenOf[id] || [];
+      if (kids.length === 0) {
+        positions[id] = { x: Math.round(100 + slotCursor * HORIZONTAL_GAP), y: Math.round(100 + depth * VERTICAL_GAP) };
+        maxDepthY = Math.max(maxDepthY, positions[id].y);
+        slotCursor += 1;
+        return;
+      }
+      const mySlotStart = slotCursor;
+      const childDepth = depth + 1;
+      kids.forEach(k => placeTree(k, childDepth));
+      // Padre centrado sobre el rango de slots que ocupan sus hijos
+      const mySlotEnd = slotCursor - 1;
+      const midSlot = (mySlotStart + mySlotEnd) / 2;
+      positions[id] = { x: Math.round(100 + midSlot * HORIZONTAL_GAP), y: Math.round(100 + depth * VERTICAL_GAP) };
+      maxDepthY = Math.max(maxDepthY, positions[id].y);
+    };
+    roots.forEach(r => placeTree(r, 0));
 
-    // 4. Puntos de Venta (Nivel 3: MCH 1, MCH 2)
-    const posHeight = levels.pos.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 200);
-    arrangeRow(levels.pos, currentY);
-    if (levels.pos.length > 0) currentY += posHeight + 90;
-
-    // 5. Vendedores (Nivel 4: Hijos de POS, ubicados al fondo)
-    const sellerHeight = levels.seller.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 160);
-    arrangeRow(levels.seller, currentY);
-    if (levels.seller.length > 0) currentY += sellerHeight + 80;
-
-    // 6. Otros
-    arrangeRow(levels.other, currentY);
-
+    // Persistir todas las posiciones
+    Object.entries(positions).forEach(([id, pos]) => updateNode(id, { position: pos }));
+    saveMultipleNodePositionsLocal(positions);
     setTimeout(() => handleFitView(), 150);
   }, [nodes, updateNode, handleFitView]);
 
