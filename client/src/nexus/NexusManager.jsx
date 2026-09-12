@@ -5,7 +5,7 @@ import { useCart } from '../components/CartProvider';
 import { 
   Plus, ZoomIn, ZoomOut, Maximize2, Minimize2, Grid3X3,
   Crown, Building2, Shield, Package, Store, Users,
-  Check, X, AlertCircle, Scan,
+  Check, X, AlertCircle, Scan, ShieldAlert,
   AlignVerticalJustifyCenter, AlignHorizontalJustifyCenter, GitBranch, Minus,
   Archive, RotateCcw, Trash2
 } from 'lucide-react';
@@ -531,6 +531,9 @@ export const NexusManager = () => {
   const [disconnectingFrom, setDisconnectingFrom] = useState(null); // { node, parentId }
   const [tempLine, setTempLine] = useState(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+  // Yoe (11-sep): confirmación antes de desconectar — un toque accidental en la
+  // línea/bolita no debe cortar la conexión sin avisar qué consecuencias tiene.
+  const [pendingDisconnect, setPendingDisconnect] = useState(null); // { node, parentId }
   
   const containerRef = useRef(null);
   const panStart = useRef({ x: 0, y: 0 });
@@ -1032,11 +1035,10 @@ export const NexusManager = () => {
 
       // Si no cayó sobre el mismo nodo padre ni el mismo hijo (soltó en el vacío o en otro)
       if (!targetNode || targetNode.id !== disconnectingFrom.node.id) {
-        disconnectNode(disconnectingFrom.node.id, disconnectingFrom.parentId);
-        if (targetNode && targetNode.id !== disconnectingFrom.parentId) {
-          // Si lo soltó directamente sobre otro nodo hijo válido, conectarlo a él
-          connectNodes(disconnectingFrom.parentId, targetNode.id);
-        }
+        // Yoe (11-sep): pedir confirmación en vez de desconectar al instante.
+        // Si soltó sobre otro nodo, eso es un RE-conexión (menos destructivo) — se confirma igual
+        // porque mueve la jerarquía, pero el mensaje aclara ambos efectos.
+        setPendingDisconnect({ node: disconnectingFrom.node, parentId: disconnectingFrom.parentId, reattachTo: targetNode?.id || null });
       }
     }
     
@@ -1465,6 +1467,72 @@ export const NexusManager = () => {
           Cancelar conexión
         </button>
       )}
+
+      {/* Yoe (11-sep): pop-up de confirmación de desconexión con resumen de consecuencias */}
+      {pendingDisconnect && (() => {
+        const child = pendingDisconnect.node;
+        const parent = nodes.find(n => n.id === pendingDisconnect.parentId);
+        const childType = (child.type || '').toLowerCase();
+        const isUserNode = ['vendedor', 'administrador', 'dueño', 'dueno', 'seller', 'admin', 'owner'].includes(childType);
+        const childName = child.name || child.id;
+        const parentName = nodes.find(n => n.id === pendingDisconnect.parentId)?.name || 'el nodo padre';
+        const reattachName = pendingDisconnect.reattachTo ? (nodes.find(n => n.id === pendingDisconnect.reattachTo)?.name || pendingDisconnect.reattachTo) : null;
+        const willUnlink = isUserNode && (child.parentIds?.length || (child.parentId ? 1 : 0)) <= 1;
+
+        const consequences = isUserNode
+          ? (willUnlink
+              ? `⚠️ Este usuario QUEDARÁ SIN AUTORIZACIÓN PARA TRABAJAR (no podrá iniciar sesión hasta que lo reconectes).`
+              : `El usuario mantiene otras conexiones — seguirá autorizado.`)
+          : (childType.includes('almac') || childType === 'warehouse'
+              ? `El almacén sigue operando normalmente — esto solo cambia su posición en el árbol de Nexus (efecto visual/jerárquico).`
+              : `El inventario sigue operando normalmente — esto solo cambia su posición en el árbol de Nexus.`);
+
+        return (
+          <div className="absolute inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className={`w-[92%] max-w-md rounded-2xl border shadow-2xl p-5 ${isDark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}>
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 flex items-center justify-center flex-shrink-0">
+                  <ShieldAlert className="w-5 h-5 text-amber-400" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className={`text-base font-bold ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                    {reattachName ? '¿Mover conexión?' : '¿Desconectar nodo?'}
+                  </h3>
+                  <p className={`text-sm mt-1 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                    {reattachName
+                      ? <>Se desconectará <b>{childName}</b> de <b>{parentName}</b> y se conectará a <b>{reattachName}</b>.</>
+                      : <>Se cortará la conexión entre <b>{childName}</b> y <b>{parentName}</b>.</>}
+                  </p>
+                  <div className={`mt-2 text-xs rounded-lg p-2.5 border ${isDark ? 'bg-slate-800/60 border-slate-700 text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    <div className="font-semibold mb-0.5">Qué pasa si lo desconectás:</div>
+                    {consequences}
+                    {!isUserNode && <div className="mt-1 opacity-80">Es reversible: podés volver a arrastrar la bolita de conexión para reconectarlo.</div>}
+                  </div>
+                </div>
+              </div>
+              <div className="flex gap-2 justify-end mt-4">
+                <button
+                  onClick={() => setPendingDisconnect(null)}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium border transition-colors ${isDark ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-600' : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'}`}
+                >
+                  Cancelar
+                </button>
+                <button
+                  onClick={() => {
+                    const { node, parentId, reattachTo } = pendingDisconnect;
+                    disconnectNode(node.id, parentId);
+                    if (reattachTo && reattachTo !== parentId) connectNodes(parentId, reattachTo);
+                    setPendingDisconnect(null);
+                  }}
+                  className="px-4 py-2 rounded-xl text-sm font-semibold bg-red-600 hover:bg-red-500 text-white shadow-lg transition-colors"
+                >
+                  {reattachName ? 'Sí, mover' : 'Sí, desconectar'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };
