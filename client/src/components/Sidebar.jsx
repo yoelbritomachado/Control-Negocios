@@ -29,6 +29,7 @@ import {
 import { cn } from '../lib/utils';
 import { useCart } from './CartProvider';
 import { useRole } from '../hooks/useRole';
+import { BarChart3 } from 'lucide-react';
 import { Database } from 'lucide-react';
 import { Grid3X3 } from 'lucide-react';
 import { Plus } from 'lucide-react';
@@ -55,7 +56,7 @@ const clearOfflineDB = () => {
 };
 
 const menuItems = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, path: '/', category: 'general' },
+    { id: 'analysis', label: 'Análisis', icon: BarChart3, path: '/', category: 'general' },
     { id: 'cash-control', label: 'Control de Efectivo', icon: Wallet, path: '/control-efectivo', category: 'general' },
     { id: 'inventory-value', label: 'Inventario Valorizado', icon: PackageSearch, path: '/inventario-valorizado', category: 'general' },
     { id: 'pos', label: 'Punto de Venta', icon: ShoppingCart, path: '/pos', category: 'operations' },
@@ -177,6 +178,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                         const mapped = data.map(i => ({
                             id: i.id,
                             label: i.name || i.code || String(i.id),
+                            type: i.type || null,
                             company_id: i.company_id ?? i.companyId ?? null
                         }));
                         setDynamicInventories(mapped);
@@ -194,6 +196,10 @@ export function Sidebar({ isDark, toggleTheme }) {
     // Lista de inventarios: si el backend/devolvió una lista, la usamos (post-reset viene []);
     // si nunca hubo respuesta (offline sin caché), usamos el fallback estático.
     const list = dynamicInventories || inventories;
+    // Tipo del inventario activo: 'warehouse' = almacén (entradas/traslados), 'kiosk' = punto de venta (ventas).
+    // Fallback legacy: id 'alm' era el almacén estático de la lista antigua.
+    const activeInventoryType = list.find(i => i.id === currentInventory)?.type || null;
+    const activeIsWarehouse = activeInventoryType ? activeInventoryType === 'warehouse' : currentInventory === 'alm';
     const listIsEmpty = Array.isArray(dynamicInventories) && dynamicInventories.length === 0;
 
     // --- Árbol de habilitación post-reset (docs/FASE_ARBOL_HABILITACION.md §3) ---
@@ -601,7 +607,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 Operaciones
                             </p>
                         )}
-                        {menuItems.filter(item => item.category === 'operations' && (item.id !== 'pos' || currentInventory !== 'alm')).map((item) => {
+                        {menuItems.filter(item => item.category === 'operations' && (item.id !== 'pos' || !activeIsWarehouse)).map((item) => {
                             // Árbol habilitación (D): POS/ventas requiere inventario activo.
                             const locked = item.id === 'pos' && !canSell;
                             return (
@@ -643,7 +649,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 Gestión
                             </p>
                         )}
-                        {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) && (!item.almacOnly || currentInventory === 'alm')).map((item) => {
+                        {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) && (!item.almacOnly || activeIsWarehouse)).map((item) => {
                             // Árbol habilitación (D): Inventario/Productos requiere inventario activo;
                             // Traslados requiere ≥2 inventarios. Usuarios SIEMPRE habilitado.
                             const locked = (item.id === 'inventory' && !canSell) || (item.id === 'traslados' && !canTransfer);
@@ -689,7 +695,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 Historiales
                             </p>
                         )}
-                        {historyMenuItems.filter(item => !item.kioskOnly || currentInventory !== 'alm').map((item) => (
+                        {historyMenuItems.filter(item => !item.kioskOnly || !activeIsWarehouse).map((item) => (
                             <NavLink
                                 key={item.id}
                                 to={item.path}
@@ -1077,7 +1083,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 <p className="px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
                                     Operaciones
                                 </p>
-                                {menuItems.filter(item => item.category === 'operations' && (item.id !== 'pos' || currentInventory !== 'alm')).map((item) => {
+                                {menuItems.filter(item => item.category === 'operations' && (item.id !== 'pos' || !activeIsWarehouse)).map((item) => {
                                     // Árbol habilitación (D): POS requiere inventario activo.
                                     const locked = item.id === 'pos' && !canSell;
                                     return (
@@ -1115,7 +1121,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 <p className="px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
                                     Gestión
                                 </p>
-                                {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) && (!item.almacOnly || currentInventory === 'alm')).map((item) => {
+                                {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) && (!item.almacOnly || activeIsWarehouse)).map((item) => {
                                     // Árbol habilitación (D): Inventario requiere activo; Traslados ≥2. Usuarios SIEMPRE habilitado.
                                     const locked = (item.id === 'inventory' && !canSell) || (item.id === 'traslados' && !canTransfer);
                                     const lockedMsg = item.id === 'traslados' ? 'Necesitás al menos 2 inventarios para trasladar' : 'Seleccioná un inventario primero';
@@ -1155,7 +1161,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 <p className="px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
                                     Historiales
                                 </p>
-                                {historyMenuItems.filter(item => !item.kioskOnly || currentInventory !== 'alm').map((item) => (
+                                {historyMenuItems.filter(item => !item.kioskOnly || !activeIsWarehouse).map((item) => (
                                     <NavLink
                                         key={item.id}
                                         to={item.path}

@@ -22,7 +22,7 @@ const CustomTooltip = ({ active, payload, label }) => {
                     <span>{label}</span>
                 </p>
                 <p className="text-base font-bold text-cyan-400">
-                    ${Number(payload[0].value || 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} CUP
+                    ${Number(payload[0].value || 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })} CUP
                 </p>
                 {data.count !== undefined && (
                     <p className="text-[11px] text-slate-400 mt-0.5">
@@ -85,7 +85,7 @@ export function SalesChart({ data = [], loading = false }) {
 
                 <div className="flex items-center gap-3 text-xs">
                     <div className="px-3 py-1.5 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-300">
-                        Pico máximo: <span className="font-bold text-cyan-400">${maxSales.toLocaleString('es-CU')}</span>
+                        Pico máximo: <span className="font-bold text-cyan-400">${maxSales.toLocaleString('es-CU', { useGrouping: false })}</span>
                     </div>
                 </div>
             </div>

@@ -13,7 +13,7 @@ const BUSINESS_LABELS = { MCH: 'MCH', 'M&R': 'M&R' };
 const fmtMoney = (v) => {
     const n = Number(v ?? 0);
     if (Number.isNaN(n)) return '0.00';
-    return n.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return n.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
 };
 
 const num = (v) => {

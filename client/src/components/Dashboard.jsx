@@ -26,7 +26,7 @@ const Widget = ({ title, value, subtext, icon: Icon, colorClass, trend }) => (
 );
 
 const Dashboard = ({ totals, currentInventory, settings }) => {
-  const formatMoney = (amount) => amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const formatMoney = (amount) => amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
 
   return (
     <div className="p-8 h-full overflow-y-auto bg-[#131517] text-white">

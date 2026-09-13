@@ -5,7 +5,7 @@ import {
     AlertTriangle, TrendingDown, TrendingUp, ClipboardCheck, Save,
 } from 'lucide-react';
 
-const BUSINESS_LABELS = { MCH: 'MCH', 'M&R': 'M&R' };
+const BUSINESS_LABELS = { MCH: 'Miss Chulerías', 'M&R': 'M&R' };
 
 // --- Helpers de formato ---
 const num = (v) => {
@@ -15,12 +15,12 @@ const num = (v) => {
 
 const fmtInt = (v) => {
     const n = num(v);
-    return n.toLocaleString('es-CU'); // separador de miles: 12.345
+    return n.toLocaleString('es-CU', { useGrouping: false }); // separador de miles: 12.345
 };
 
 const fmtMoney = (v) => {
     const n = num(v);
-    return n.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return n.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
 };
 
 const currentMonth = () => {
@@ -32,7 +32,7 @@ const fmtDate = (d) => {
     if (!d) return '—';
     const date = new Date(d);
     if (Number.isNaN(date.getTime())) return String(d);
-    return date.toLocaleString('es-ES', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    return date.toLocaleString('es-CU', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 };
 
 // Location id → label legible (mismo mapeo que usa el CRM)
@@ -246,8 +246,8 @@ export default function InventoryValuePage() {
             {/* Pestañas de negocio: mismo estilo que CashControlPage */}
             <div className="glass-card p-4 space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs uppercase tracking-wider text-slate-400 font-semibold mr-1">Negocio</span>
-                    {['MCH', 'M&R', ''].map((b) => (
+                    <span className="text-xs uppercase tracking-wider text-slate-400 font-semibold mr-1">Empresa</span>
+                    {['MCH', ''].map((b) => (
                         <button
                             key={b || 'todo'}
                             onClick={() => setBusiness(b)}
@@ -333,7 +333,7 @@ function InventoryValueCard({ inv, unavailable }) {
                     Endpoint <span className="font-mono text-slate-400">/api/inventory-value</span> aún no disponible (404). Mostrando vacío hasta que el backend lo habilite.
                 </p>
             ) : inv.empty ? (
-                <p className="text-xs text-slate-500">Sin datos de inventario para este negocio.</p>
+                <p className="text-xs text-slate-500">Sin datos de inventario para esta empresa.</p>
             ) : (
                 <>
                     {/* Total destacado en grande */}
@@ -468,7 +468,7 @@ function PhysicalCountCard({ business, inv, counts, countsUnavailable, onSaved }
             )}
 
             {locations.length === 0 && !countsUnavailable ? (
-                <p className="text-xs text-slate-500">Sin sedes cargadas para este negocio.</p>
+                <p className="text-xs text-slate-500">Sin sedes cargadas para esta empresa.</p>
             ) : (
                 <div className="overflow-x-auto">
                     <table className="w-full text-sm min-w-[720px]">
@@ -553,7 +553,7 @@ function PhysicalCountCard({ business, inv, counts, countsUnavailable, onSaved }
                         Endpoint <span className="font-mono text-slate-400">/api/inventory-counts</span> aún no disponible (404).
                     </p>
                 ) : counts.length === 0 ? (
-                    <p className="text-xs text-slate-500">Sin conteos registrados para este negocio.</p>
+                    <p className="text-xs text-slate-500">Sin conteos registrados para esta empresa.</p>
                 ) : (
                     <div className="space-y-1.5 text-xs font-mono text-slate-300 max-h-56 overflow-y-auto pr-1">
                         {counts.map((c, i) => {
@@ -599,7 +599,7 @@ function PriceChangesCard({ business, period, data, unavailable }) {
                     <Scale className="w-4 h-4" /> Rebajas y Aumentos · {period}
                 </h3>
                 <p className="text-xs text-slate-500 mt-1">
-                    Cambios de precio del período {business ? `(${BUSINESS_LABELS[business]})` : '(todos los negocios)'}
+                    Cambios de precio del período {business ? `(${BUSINESS_LABELS[business]})` : '(todas las empresas)'}
                 </p>
             </div>
 
@@ -669,7 +669,7 @@ function PriceChangesCard({ business, period, data, unavailable }) {
                     {totalRows.length > 0 && (
                         <div className="border-t border-border/50 pt-3">
                             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2 flex items-center gap-1.5">
-                                <AlertTriangle className="w-3.5 h-3.5" /> Totales por negocio
+                                <AlertTriangle className="w-3.5 h-3.5" /> Totales por empresa
                             </h4>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                 {totalRows.map((biz) => {

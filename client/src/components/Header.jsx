@@ -4,7 +4,7 @@ import {
   Bell,
   User,
   ChevronDown,
-  LayoutDashboard,
+  BarChart3,
   ShoppingCart,
   Package,
   ArrowLeftRight,
@@ -46,7 +46,7 @@ import UnifiedSyncModal from './UnifiedSyncModal';
 import MichuAssistantModal from './MichuAssistantModal';
 
 const pageTitles = {
-  '/': { title: 'Dashboard', subtitle: 'Monitoreo activo de flujos de caja', icon: LayoutDashboard },
+  '/': { title: 'Análisis', subtitle: 'Resumen y análisis del negocio', icon: BarChart3 },
   '/pos': { title: 'Punto de Venta', subtitle: 'Sistema de cobro y gestion de ventas', icon: ShoppingCart },
   '/inventario': { title: 'Inventario', subtitle: 'Control de stock y productos', icon: Package },
   '/entradas': { title: 'Entradas de Mercancía', subtitle: 'Recepción y registro de compras', icon: ArrowLeftRight },

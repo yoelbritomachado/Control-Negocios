@@ -11,7 +11,7 @@ const CURRENCIES = [
     { code: 'MXN', label: 'MXN', rateKey: 'RATE_MXN_MN', default: 17.30 },
 ];
 
-const fmtMN = (value) => `$${Number(value || 0).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MN`;
+const fmtMN = (value) => `$${Number(value || 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })} MN`;
 
 export default function CurrencyPurchaseModal({ open, onClose, onSaved }) {
     const [currency, setCurrency] = useState('USD');

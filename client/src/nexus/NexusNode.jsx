@@ -96,9 +96,9 @@ export const NexusNode = React.memo(({
         key.toLowerCase().includes('ingreso') ||
         key.toLowerCase().includes('patrimonio')
       ) {
-        return `$${value >= 1000 ? `${(value / 1000).toFixed(1)}K` : value.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+        return `$${value >= 1000 ? `${(value / 1000).toFixed(1)}K` : value.toLocaleString('es-CU', { minimumFractionDigits: 0, maximumFractionDigits: 2, useGrouping: false })}`;
       }
-      return value.toLocaleString('en-US');
+      return value.toLocaleString('es-CU', { useGrouping: false });
     }
     return value;
   };

@@ -15,19 +15,18 @@ export function PendingOperationsModal({ isOpen, onClose }) {
 
   const formatDate = (dateStr) => {
     if (!dateStr) return '-';
-    return new Date(dateStr).toLocaleString('es-ES', {
-      day: '2-digit',
+    return new Date(dateStr).toLocaleString('es-CU', { day: '2-digit',
       month: '2-digit',
       hour: '2-digit',
-      minute: '2-digit'
-    });
+      minute: '2-digit' });
   };
 
   const formatCurrency = (amount) => {
     return new Intl.NumberFormat('es-CO', {
       style: 'currency',
       currency: 'COP',
-      minimumFractionDigits: 0
+      minimumFractionDigits: 0,
+      useGrouping: false
     }).format(amount);
   };
 

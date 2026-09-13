@@ -2,6 +2,8 @@ import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { CartProvider } from './components/CartProvider';
 import { useCart } from './components/CartProvider';
+import { useState, useEffect } from 'react';
+import { apiGetInventories } from './lib/inventories';
 import MainLayout from './components/MainLayout';
 import POSPage from './pages/POSPage';
 import InventoryPage from './pages/InventoryPage';
@@ -20,6 +22,7 @@ import HistoryPurchasesPage from './pages/HistoryPurchasesPage';
 import HistoryMermasPage from './pages/HistoryMermasPage';
 import TrasladosPage from './pages/TrasladosPage';
 import CashControlPage from './pages/CashControlPage';
+import AnalysisPage from './pages/AnalysisPage';
 import InventoryValuePage from './pages/InventoryValuePage';
 import LoginPage from './pages/LoginPage';
 import { InventoryGate, TransferGate } from './components/EnablementGuard';
@@ -43,11 +46,31 @@ function AuthGuard({ children }) {
   return children;
 }
 
-// El almacén central recibe compras y despacha mercancía a los quioscos.
-// El POS solo está disponible dentro de MCH1/MCH2.
+// El almacén central recibe compras y despacha mercancia a los quioscos.
+// El POS solo esta disponible dentro de los puntos de venta (type 'kiosk').
+// El tipo viene del server (inventories.type); fallback legacy: id 'alm'.
+let _invTypeCache = null; // { id: type }
 function InventoryAwarePOS() {
   const { currentInventory } = useCart();
-  return currentInventory === 'alm' ? <Navigate to="/entradas" replace /> : <POSPage />;
+  const [typeKnown, setTypeKnown] = useState(_invTypeCache !== null);
+  useEffect(() => {
+    if (_invTypeCache !== null) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const data = await apiGetInventories();
+        if (cancelled || !Array.isArray(data)) return;
+        _invTypeCache = Object.fromEntries(data.map(i => [i.id, i.type || null]));
+        setTypeKnown(true);
+      } catch (_) { /* offline: fallback por id legacy */ _invTypeCache = {}; setTypeKnown(true); }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+  const isWarehouse = typeKnown
+    ? (_invTypeCache[currentInventory] === 'warehouse' || currentInventory === 'alm')
+    : false;
+  if (!typeKnown) return null;
+  return isWarehouse ? <Navigate to="/entradas" replace /> : <POSPage />;
 }
 
 // Árbol de habilitación (docs/FASE_ARBOL_HABILITACION.md §3):
@@ -91,7 +114,8 @@ function App() {
               <MainLayout />
             </AuthGuard>
           }>
-            <Route index element={<DashboardPage />} />
+            <Route index element={<AnalysisPage />} />
+            <Route path="dashboard" element={<Navigate to="/" replace />} />
             <Route path="pos" element={<GatedPOS />} />
             <Route path="entradas" element={<EntradasPage />} />
             <Route path="inventario" element={<GatedInventory />} />
@@ -112,6 +136,7 @@ function App() {
             <Route path="traslados" element={<GatedTransfers />} />
             <Route path="configuracion" element={<SettingsPage />} />
             <Route path="control-efectivo" element={<CashControlPage />} />
+            <Route path="analisis" element={<AnalysisPage />} />
             <Route path="inventario-valorizado" element={<InventoryValuePage />} />
             <Route path="nexus" element={<NexusManager />} />
           </Route>

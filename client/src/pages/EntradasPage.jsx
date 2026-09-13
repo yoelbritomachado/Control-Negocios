@@ -527,7 +527,7 @@ export default function EntradasPage() {
           <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2">Costo Total MN</span>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-black text-foreground">
-              ${totals.cost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ${totals.cost.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
             </span>
             <span className="text-xs font-medium text-muted-foreground">MN</span>
           </div>
@@ -538,7 +538,7 @@ export default function EntradasPage() {
           <span className="text-xs font-bold text-cyan-400 uppercase tracking-wider mb-2">Venta Estimada</span>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-black text-cyan-400">
-              ${totals.sales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ${totals.sales.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
             </span>
             <span className="text-xs font-medium text-muted-foreground">MN</span>
           </div>
@@ -549,7 +549,7 @@ export default function EntradasPage() {
           <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-2">Ganancia Bruta</span>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-black text-emerald-400">
-              ${totals.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ${totals.profit.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
             </span>
             <span className="text-xs font-medium text-muted-foreground">MN</span>
           </div>

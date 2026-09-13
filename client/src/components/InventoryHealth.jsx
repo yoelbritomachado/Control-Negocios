@@ -52,7 +52,7 @@ export function InventoryHealth({ health = {} }) {
                     <div>
                         <h3 className="text-base md:text-lg font-bold text-white">Salud del Inventario</h3>
                         <p className="text-xs text-slate-400">
-                            {totalUnits.toLocaleString('es-CU')} unidades físicas en stock
+                            {totalUnits.toLocaleString('es-CU', { useGrouping: false })} unidades físicas en stock
                         </p>
                     </div>
                 </div>
@@ -93,7 +93,7 @@ export function InventoryHealth({ health = {} }) {
                 </div>
                 <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800">
                     <span className="text-[11px] text-slate-400 block mb-0.5">Valorización PV</span>
-                    <span className="text-sm font-bold text-cyan-400">${Number(valuation).toLocaleString('es-CU')}</span>
+                    <span className="text-sm font-bold text-cyan-400">${Number(valuation).toLocaleString('es-CU', { useGrouping: false })}</span>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800">
                     <span className="text-[11px] text-slate-400 block mb-0.5">Stock Crítico (≤3)</span>

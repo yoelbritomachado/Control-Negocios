@@ -7317,12 +7317,88 @@ app.get('/api/dashboard/stats', authenticate, (req, res) => {
         }
         const stockHealth = db.prepare(invStockQuery).get(...invStockParams);
 
+        // Modo almacén: el almacén no vende, traslada. Si el inventario seleccionado
+        // es de tipo 'warehouse', devolvemos estadísticas de traslados en vez de ventas.
+        let inventoryType = 'kiosk';
+        let warehouseStats = null;
+        let topTransferred = [];
+        let transfersTrend = [];
+        if (inventory && inventory !== 'all') {
+            const invRow = db.prepare('SELECT type FROM inventories WHERE id = ?').get(inventory);
+            inventoryType = invRow?.type || 'kiosk';
+        }
+        if (inventoryType === 'warehouse') {
+            const twParams = [];
+            let twWhereDate = '';
+            if (start && end) {
+                twWhereDate = 'AND t.created_at >= ? AND t.created_at <= ?';
+                twParams.push(`${start} 00:00:00`, `${end} 23:59:59`);
+            }
+            const tTotals = db.prepare(`
+                SELECT
+                    COUNT(*) as transfers_count,
+                    COALESCE(SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END), 0) as pending_count,
+                    COALESCE(SUM(CASE WHEN t.status = 'received' THEN 1 ELSE 0 END), 0) as received_count,
+                    COALESCE(SUM(CASE WHEN ti.quantity IS NOT NULL THEN ti.quantity ELSE 0 END), 0) as units_moved
+                FROM transfers t
+                LEFT JOIN transfer_items ti ON ti.transfer_id = t.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+            `).get(inventory, inventory, ...twParams);
+
+            const tValue = db.prepare(`
+                SELECT COALESCE(SUM(ti.quantity * COALESCE(p.cost_mx, 0)), 0) as transferred_cost
+                FROM transfer_items ti
+                JOIN transfers t ON ti.transfer_id = t.id
+                JOIN products p ON ti.product_id = p.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+            `).get(inventory, inventory, ...twParams);
+
+            topTransferred = db.prepare(`
+                SELECT p.id, p.name,
+                       SUM(ti.quantity) as qty_moved
+                FROM transfer_items ti
+                JOIN transfers t ON ti.transfer_id = t.id
+                JOIN products p ON ti.product_id = p.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+                GROUP BY p.id
+                ORDER BY qty_moved DESC
+                LIMIT 5
+            `).all(inventory, inventory, ...twParams);
+
+            transfersTrend = db.prepare(`
+                SELECT substr(t.created_at, 1, 10) as day,
+                       COUNT(DISTINCT t.id) as transfers,
+                       COALESCE(SUM(ti.quantity), 0) as units
+                FROM transfers t
+                LEFT JOIN transfer_items ti ON ti.transfer_id = t.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+                GROUP BY substr(t.created_at, 1, 10)
+                ORDER BY day ASC
+            `).all(inventory, inventory, ...twParams);
+
+            warehouseStats = {
+                transfersCount: tTotals?.transfers_count || 0,
+                pendingCount: tTotals?.pending_count || 0,
+                receivedCount: tTotals?.received_count || 0,
+                unitsMoved: tTotals?.units_moved || 0,
+                transferredCost: tValue?.transferred_cost || 0
+            };
+        }
+
         res.json({
             success: true,
             inventory: inventory || 'all',
             period: period || 'all',
             startDate: start || null,
             endDate: end || null,
+            inventoryType,
+            warehouseStats,
+            topTransferred,
+            transfersTrend,
             stats: {
                 totalSales: salesTotals.total_sales || 0,
                 salesCount: salesTotals.sales_count || 0,
@@ -9349,6 +9425,234 @@ app.get('/api/inventory-value', authenticate, (req, res) => {
     }
 });
 
+// ============================================================================
+// ANÁLISIS / RESUMEN (P&L por período) — replica "Resumen y Análisis" del Excel
+// GET /api/analysis?from=YYYY-MM-DD&to=YYYY-MM-DD&business=MCH
+// Todo se calcula on-the-fly desde el histórico: SIN saldos arrastrados.
+// El usuario elige el período (semana/mes/año/personalizado) y la app analiza.
+// ============================================================================
+app.get('/api/analysis', authenticate, (req, res) => {
+    try {
+        const { from, to, business } = req.query;
+        if (!from || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !to || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+            return res.status(400).json({ error: "from y to son obligatorios (YYYY-MM-DD)." });
+        }
+        const biz = business && isValidBusiness(business) ? business : null;
+        const start = `${from} 00:00:00`;
+        const end = `${to} 23:59:59`;
+
+        // Sedes del negocio (o todas)
+        const invs = biz
+            ? db.prepare('SELECT id FROM inventories WHERE business = ? ORDER BY id').all(biz)
+            : db.prepare('SELECT id FROM inventories ORDER BY id').all();
+        const invIds = invs.map(i => String(i.id));
+        const invPh = invs.map(() => '?').join(',');
+        const invFilter = invIds.length ? `AND inventory_id IN (${invPh})` : '';
+        const invFilter2 = invIds.length ? `AND s.inventory_id IN (${invPh})` : '';
+
+        // --- VENTAS ---
+        const salesRows = db.prepare(`SELECT COALESCE(SUM(total),0) AS gross,
+            COALESCE(SUM(cash_amount),0) AS cash, COALESCE(SUM(transfer_amount),0) AS transfer
+            FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(start, end, ...invIds);
+        const salesGross = salesRows.gross || 0;
+
+        // --- DEVOLUCIONES aprobadas (restan) ---
+        let returnsTotal = 0;
+        try {
+            const rr = db.prepare(`SELECT COALESCE(SUM(r.amount_returned),0) AS t FROM returns r
+                JOIN sales s ON s.id = r.sale_id
+                WHERE r.status = 'approved' AND r.date >= ? AND r.date <= ? ${invFilter2}`).get(start, end, ...invIds);
+            returnsTotal = rr?.t || 0;
+        } catch (e) {}
+        const salesNet = Math.max(0, salesGross - returnsTotal);
+
+        // --- INVERSIÓN (entradas/compras recibidas a costo) ---
+        const inversion = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases
+            WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(start, end, ...invIds)?.t || 0;
+
+        // --- GASTOS (efectivo + transferencia) ---
+        // expenses no tienen inventory_id: derivar sede por sesión (session -> inventory) o por usuario
+        const expRows = db.prepare(`SELECT COALESCE(e.amount_cash, e.amount) AS cash, COALESCE(e.amount_transfer,0) AS transfer
+            FROM expenses e
+            LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}`).all(start, end, ...invIds);
+        const gastosCash = expRows.reduce((s, r) => s + (Number(r.cash) || 0), 0);
+        const gastosTransfer = expRows.reduce((s, r) => s + (Number(r.transfer) || 0), 0);
+        const gastos = gastosCash + gastosTransfer;
+
+        // --- SALARIOS pagados (formulados + manuales) ---
+        const salarios = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments
+            WHERE status IN ('paid','approved') AND COALESCE(paid_at, requested_at) >= ? AND COALESCE(paid_at, requested_at) <= ?`).get(start, end)?.t || 0;
+
+        // --- MERMAS (valor a precio de venta, como el Excel) ---
+        const mermas = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
+            FROM losses l JOIN products p ON p.id = l.product_id
+            WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : ''}`).get(start, end, ...invIds)?.t || 0;
+
+        // --- COMPRAS DE DIVISAS (salida de MN a cambio de divisas; referencia) ---
+        const cp = db.prepare(`SELECT COALESCE(SUM(amount_mn),0) AS mn, COALESCE(SUM(amount_divisas),0) AS div
+            FROM currency_purchases WHERE date >= ? AND date <= ?`).get(start, end);
+
+        // --- ENTREGAS DE EFECTIVO e INGRESOS EXTERNOS (información) ---
+        let entregas = { mn: 0, usd: 0, eur: 0 };
+        let ingresosExternos = 0;
+        try {
+            const bizParams = biz ? [biz, start, end] : [start, end];
+            const bizWhere = biz ? 'AND business = ?' : '';
+            db.prepare(`SELECT currency, COALESCE(SUM(amount),0) AS t FROM cash_deliveries
+                WHERE date >= ? AND date <= ? ${bizWhere} GROUP BY currency`).all(...bizParams)
+                .forEach(r => { const c = String(r.currency).toLowerCase(); if (entregas[c] !== undefined) entregas[c] = r.t; });
+            ingresosExternos = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM external_income
+                WHERE date >= ? AND date <= ? ${bizWhere}`).get(...bizParams)?.t || 0;
+        } catch (e) {}
+
+        // --- REBAJAS/AUMENTOS del período ---
+        let rebajas = 0, aumentos = 0;
+        try {
+            const pcParams = biz ? [biz, start, end] : [start, end];
+            const pcBiz = biz ? 'AND business = ?' : '';
+            db.prepare(`SELECT change_type, COALESCE(SUM(ABS(diff)),0) AS t FROM price_changes
+                WHERE date >= ? AND date <= ? ${pcBiz} GROUP BY change_type`).all(...pcParams)
+                .forEach(r => {
+                    const t = String(r.change_type || '').toLowerCase();
+                    if (t === 'rebaja') rebajas = r.t;
+                    if (t === 'aumento') aumentos = r.t;
+                });
+        } catch (e) {}
+
+        // --- COGS real (costo de la mercancía vendida) para ganancia ---
+        const cogsRow = db.prepare(`SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost, p.cost_mx, 0)),0) AS cogs,
+            COALESCE(SUM(si.quantity * si.price),0) AS sv
+            FROM sale_items si
+            JOIN sales s ON s.id = si.sale_id
+            JOIN products p ON p.id = si.product_id
+            WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(start, end, ...invIds);
+        const cogs = cogsRow?.cogs || 0;
+        const soldValue = cogsRow?.sv || 0;
+        const gananciasParciales = soldValue > 0 ? soldValue - cogs : 0;
+        const gananciasNetas = gananciasParciales - gastos - salarios;
+        const rentabilidad = salesNet > 0 ? (gananciasNetas / salesNet) * 100 : 0;
+
+        // --- Serie diaria ---
+        const daily = [];
+        // --- Gastos por tipo (distribución) ---
+        const gastosPorTipo = db.prepare(`SELECT e.type AS tipo,
+                COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+            FROM expenses e
+            LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}
+            GROUP BY e.type ORDER BY t DESC`).all(start, end, ...invIds);
+        // --- Histórico mensual (últimos 12 meses, mismas fórmulas que el período) ---
+        const monthly = [];
+        {
+            // 12 meses hacia atrás desde el mes de 'from'
+            const [y0, m0] = String(from).slice(0,7).split('-').map(Number);
+            const months = [];
+            for (let k = 11; k >= 0; k--) {
+                const d = new Date(Date.UTC(y0, m0 - 1 - k, 1));
+                months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+            }
+            for (const m of months) {
+                const ms = `${m}-01 00:00:00`;
+                const me = `${m}-31 23:59:59`;
+                const mv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(ms, me, ...invIds)?.t || 0;
+                const mc = db.prepare(`SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost, p.cost_mx, 0)),0) AS cogs,
+                        COALESCE(SUM(si.quantity * si.price),0) AS sv
+                    FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN products p ON p.id = si.product_id
+                    WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(ms, me, ...invIds);
+                const minv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(ms, me, ...invIds)?.t || 0;
+                const mg = db.prepare(`SELECT COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+                    FROM expenses e LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+                    WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}`).get(ms, me, ...invIds)?.t || 0;
+                const mw = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments WHERE status IN ('paid','approved') AND COALESCE(paid_at, requested_at) >= ? AND COALESCE(paid_at, requested_at) <= ?`).get(ms, me)?.t || 0;
+                const ml = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
+                    FROM losses l JOIN products p ON p.id = l.product_id
+                    WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : ''}`).get(ms, me, ...invIds)?.t || 0;
+                const gp = (mc?.sv || 0) - (mc?.cogs || 0);
+                monthly.push({
+                    month: m,
+                    ventas: mv,
+                    entradas: minv,
+                    costo_vendido: mc?.cogs || 0,
+                    ganancia_parcial: gp,
+                    gastos: mg,
+                    salarios: mw,
+                    ganancia_neta: gp - mg - mw,
+                    mermas: ml,
+                    margen_pct: mv > 0 ? Math.round(((gp - mg - mw) / mv) * 1000) / 10 : null
+                });
+            }
+        }
+        try {
+            const dSales = db.prepare(`SELECT substr(date,1,10) AS day, SUM(total) AS t FROM sales
+                WHERE date >= ? AND date <= ? ${invFilter} GROUP BY day ORDER BY day`).all(start, end, ...invIds);
+            const dExp = db.prepare(`SELECT substr(e.date,1,10) AS day,
+                COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+                FROM expenses e
+                LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+                WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}
+                GROUP BY day ORDER BY day`).all(start, end, ...invIds);
+            const map = {};
+            dSales.forEach(r => { (map[r.day] = map[r.day] || {}).ventas = r.t; });
+            dExp.forEach(r => { (map[r.day] = map[r.day] || {}).gastos = r.t; });
+            Object.keys(map).sort().forEach(day => daily.push({ day, ...(map[day]) }));
+        } catch (e) {}
+
+        // --- Top productos del período (por ingresos, mismo criterio que el dashboard) ---
+        const topProducts = db.prepare(`SELECT p.id, p.name,
+                SUM(si.quantity) AS qty_sold,
+                SUM(si.price * si.quantity) AS revenue,
+                SUM((si.price - COALESCE(si.cost,0)) * si.quantity) AS profit
+            FROM sale_items si
+            JOIN sales s ON si.sale_id = s.id
+            JOIN products p ON si.product_id = p.id
+            WHERE s.date >= ? AND s.date <= ? ${invFilter2}
+            GROUP BY p.id ORDER BY revenue DESC LIMIT 5`).all(start, end, ...invIds);
+
+        // --- Salud del stock del negocio (global, igual criterio que dashboard) ---
+        const stockHealth = db.prepare(`SELECT
+                COUNT(p.id) AS total_catalog,
+                COALESCE(SUM(CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END),0) AS total_units,
+                COALESCE(SUM((CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) * COALESCE(p.sale_price_manual,0)),0) AS inventory_valuation,
+                SUM(CASE WHEN (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) <= 0 THEN 1 ELSE 0 END) AS out_of_stock,
+                SUM(CASE WHEN (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) > 0 AND (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) <= 3 THEN 1 ELSE 0 END) AS low_stock,
+                SUM(CASE WHEN (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) > 3 THEN 1 ELSE 0 END) AS optimal_stock
+            FROM products p
+            LEFT JOIN (SELECT product_id, SUM(quantity) AS quantity FROM product_inventory GROUP BY product_id) pi ON p.id = pi.product_id`).get();
+
+        res.json({
+            period: { from, to },
+            business: biz,
+            ventas: { gross: salesGross, returns: returnsTotal, net: salesNet,
+                      cash: salesRows.cash || 0, transfer: salesRows.transfer || 0 },
+            inversion,
+            gastos: { total: gastos, cash: gastosCash, transfer: gastosTransfer },
+            salarios,
+            mermas,
+            rebajas, aumentos,
+            currency_purchases: { mn_out: cp?.mn || 0, divisas_in: cp?.divisas_in || 0 },
+            entregas,
+            ingresos_externos: ingresosExternos,
+            pl: {
+                ventas: salesNet,
+                costo_mercancia: cogs,
+                ganancias_parciales: gananciasParciales,
+                gastos,
+                salarios,
+                ganancias_netas: gananciasNetas,
+                rentabilidad_pct: Math.round((salesNet > 0 ? (gananciasNetas / salesNet) * 100 : 0) * 10) / 10
+            },
+            daily,
+            gastos_por_tipo: gastosPorTipo,
+            monthly,
+            top_products: topProducts,
+            stock_health: stockHealth || null
+        });
+    } catch (e) {
+        logError("GET /api/analysis", e);
+        res.status(500).json({ error: e.message });
+    }
+});
 app.post('/api/inventory-counts', authenticate, (req, res) => {
     try {
         const { business, location_id, counted_value, note, date } = req.body || {};

@@ -4,7 +4,7 @@
 > Yoe va dictando items; se agregan al final de "Pendientes". Al completar, se mueven a "Hecho (reciente)" con fecha.
 > Prioridad acordada con Yoe: la marcamos 🔥 cuando él la pide explícitamente para ya.
 
-**Última actualización:** 2026-09-11 (verificación contra código real: commits f91792b..b68c342; EXP-01/02 y DEV-06 confirmados implementados)
+**Última actualización:** 2026-09-13 (2) — 2º audio de Yoe: Hoja 2 (Control de Efectivo), cierre/pago de administrador, entrega de divisas a banquero, gamificación y bonos. Ver bloque EXCEL-07..14.
 
 ---
 
@@ -53,14 +53,47 @@
 
 ---
 
-## 📌 PENDIENTES REALES (actualizado 11/09/2026 noche — post QA E2E + UI-03)
+## 📌 PENDIENTES REALES (actualizado 13/09/2026)
 
 1. **Origen de fecha configurable** — server local / internet / dispositivo. En espera de VPS. (único pendiente técnico)
+2. ~~**Resumen y Análisis (G9/Fase C)**~~ ✅ 13/09: página `/analisis` (AnalysisPage.jsx) + endpoint `/api/analysis?from&to&business` — P&L on-the-fly por período (semana/mes/mes pasado/año/personalizado) SIN saldos arrastrados: ventas netas (−devoluciones), inversión (entradas), gastos efectivo/transf., salarios, mermas a precio venta, rebajas/aumentos, divisas, entregas, ganancias parciales (COGS real de sale_items), ganancias netas, rentabilidad % y serie diaria. Filtro por negocio MCH/M&R o consolidado. Verificado E2E con datos reales (2026: ventas 12.769.650, ganancia neta 11.795.828, rentabilidad 92.4%).
 2. ~~QA E2E integral~~ ✅ 11/09: 18/18 PASS, 0 FAIL, 0 pageerrors — `qa/REPORT_qa_final_20260911.md` + `qa/qa_verify_rerun.log` (25 HTTP 200, restock OK, redondeo SES-04 verificado: 660→700 +40)
 3. ~~UI-03 badge ONLINE/OFFLINE~~ ✅ commit `0f2d4b8` — badge derivado de `idempotency_key` (OFFLINE_REF), build + verify ok:true
 4. ~~DEV-06~~ ✅ en arqueo de cierre (b68c342) · ~~EXP-01~~ ✅ IndexedDB (b68c342) · ~~EXP-02~~ ✅ híbrido (b68c342) · ~~SES-04~~ ✅ fusionado (15a41dd) · ~~SES-02/03~~ ✅ (01764ca) · ~~Control moneda~~ ✅ (b68c342/77748af) · ~~FASE_EMPRESAS_SELECTOR~~ ✅ (cab32c7) · ~~FASE_RESET_MULTIEMPRESA~~ ✅ (f213fbf) · ~~inventario valorizado Fase B~~ ✅ (e95ccd6)
 
 ---
+
+
+### 🧾 Bloque EXCEL — funcionalidades del Excel de control al CRM (dictado por Yoe 13/09/2026, audio)
+
+> Contexto: Excel de control tiene 3 hojas — "Registros Diarios" (6 tablas: Ventas Diarias, Salarios MCH, Compra de Divisas MCH, Compra de Divisas M&R, Rebajas/Aumentos de precios, Totales por negocio), "Control de Efectivo" (2 tablas espejo por negocio: arqueo por moneda MN/USD/EUR/Transferencias + Efectivo Entregado en USA + Salario Admin mes anterior) y "Resumen y Análisis" (Resumen Mensual MCH + Ventas Posibles/Conciliación de inventario valorizado). Cubierto ya por CRM: ventas diarias (POS), compra de divisas (modal existente). Lo siguiente es lo NUEVO:
+
+- [ ] **EXCEL-01 🔥 Historial de Salarios** — pestaña dentro de Historiales: qué día se le pagó, a quién, cuánto. Estadística en Análisis: total de salarios pagados en el período (global por negocio). Revisar si el redondeo existente aplica a salarios (Yoe cree que no está); aplicarlo si falta.
+- [ ] **EXCEL-02 🔥 Historial de Compras de Divisas** — dentro de Historiales: día, quién compró, descripción/razón (campo libre), y si fue M&R o MCH. IMPORTANTE: en el CRM las compras de divisas son GLOBALES (un solo registro por empresa completa, no separadas como en el Excel MCH vs M&R). Los inventarios siguen separados; solo divisas se une.
+- [ ] **EXCEL-03 🔥 Aumentos y Rebajas de precios (masivo)** — nueva pestaña en Inventario: seleccionar productos con filtros combinables (etiqueta/categoría, rango de precio, productos en cero) → aplicar % de aumento o rebaja (ej. +10%, −50%) → aplicar fórmula de REDONDEO a 100 en 100 (nunca precios como 3.250 o 3.258; siempre 3.300, 3.400…). Modo individual también (1 producto). Al aplicar, registrar historial.
+- [ ] **EXCEL-04 Etiquetas de productos** — etiqueta por defecto "Misceláneas" para todos los productos existentes. En alta de producto (nuevo producto): selector de etiqueta + crear etiqueta nueva (reutilizable). Solo Dueño/Admin crean/gestionan. Sirve para filtrar en EXCEL-03 (ej. "bisutería").
+- [ ] **EXCEL-05 Historial de precios por producto** — cada cambio de precio queda registrado (quién, cuándo, precio anterior→nuevo, % aplicado, grupo afectado). En la pestaña de aumentos/rebajas: al seleccionar un producto, ver sus precios históricos. SOLO LECTURA estadística también en Análisis (ver histórico de cambios sin entrar al modo edición).
+- [ ] **EXCEL-06 Historial de Aumentos y Rebajas de precios** — como el de ventas: lista de eventos de cambio masivo/individual (fecha, usuario, % , cantidad de productos, negocios afectados).
+
+**Nota de Yoe**: NO implementar todavía — primero absorbe y organiza; viene otro audio con más detalle de Hoja 2 (Control de Efectivo) y Hoja 3 (Resumen y Análisis).
+
+
+### 💵 Bloque EXCEL-2 — Hoja 2 "Control de Efectivo" + pago admin + gamificación (dictado Yoe 13/09/2026, 2º audio)
+
+- [ ] **EXCEL-07 🔥 Cierre de período del Administrador** — pestaña exclusiva del admin: botón "Cerrar período" (él decide cuándo, como el vendedor solicita su pago). Genera informe automático del mes: cuánto se vendió, cuánto se ingresó, mercancía comprada, entradas al almacén — TODO el cierre del mes, coherente.
+- [ ] **EXCEL-08 🔥 Validación de períodos solapados** — al solicitar pago (admin o vendedor), el sistema verifica contra períodos ya cobrados: si hay días doble-pagados lo avisa ("del 25 al 31 ya te fue pagado; estás solicitando 1→15, te faltan por cobrar del 1 al 10" ajustado al caso); NO bloquea (el acuerdo puede ser no cobrar esos días — ej. lo cubrió otro), solo informa. El DUEÑO puede editar las fechas antes de pagar; el dueño decide si paga o no.
+- [ ] **EXCEL-09 🔥 Pago al administrador** — slide de pago (el mismo de deslizar ya existente). Dueño elige: efectivo o transferencia, y moneda (default: MN + efectivo; puede cambiar a USD). Si paga en USD: conversión matemática del monto a la tasa del día y se descuenta de la caja USD (no de MN). El pago se descuenta de Control de Efectivo en la moneda elegida.
+- [ ] **EXCEL-10 🔥 Entrega de Divisas a banquero (custodio)** — tabla crítica (existe en Hoja 1 del Excel, col. de "Entrega de divisas"): el admin entrega USD acumulados a un banquero/custodio que protege el dinero FUERA del país. Regla: al llegar a un umbral (ej. 500 o 1000 USD) se entrega. Pestaña del admin con historial de entregas (fecha, monto, a quién). El CRM debe trackear: USD en caja del admin + USD en custodia del banquero.
+- [ ] **EXCEL-11 Historial de Control de Efectivo** — en la pestaña Control de Efectivo: selector de período → saldo inicial, saldo final, y TODAS las transacciones/variaciones del camino (entró/salió dinero, inversión, mercancía, etc.) en estadística. Verificar qué tanto existe ya del arqueo actual y extender.
+- [ ] **EXCEL-12 🔥 Gamificación + Bonos** — sistema de hitos con sonido y notificación:
+  - Vendedor: al llegar a 30.000 CUP de ventas → +1.000 CUP de bonus a su salario (valores configurables en panel de admin: "Bonus de trabajador").
+  - Administrador: al llegar a 40.000 CUP de salario acumulado en el mes (fórmula del Excel Hoja 3 "Resumen y Análisis" — VERIFICAR fórmula exacta ahí) → +bonus configurable ("Bonus de administrador").
+  - Sonidito + notificación al alcanzar el hito (el sonido se define después — Yoe va a buscar sonidos). Partículas flotantes / estética de juego en la interfaz del vendedor (su salario más grande y vistoso al cerrar venta del día).
+- [ ] **EXCEL-13 Notificaciones mejoradas** — la campanita con punto rojo actual es muy floja; rediseñar (prioridad media, después del sonido).
+- [ ] **EXCEL-14 Rediseño visual de Análisis (boceto GPT)** — el diseño actual no coincide con la imagen/boceto aprobado (hecho por GPT). Trabajar MÁS ADELANTE: hacer las estadísticas más atractivas visualmente. Agregado como tarea pendiente explícita.
+- [ ] **PERMISOS**: todo lo del admin (cierre, entregas de divisas, solicitud de pago) es visible SOLO para admin y dueño; el vendedor no ve nada de esto. La ventana del vendedor ya está hecha y funcional — no tocar por ahora.
+
+**Nota Yoe**: el resumen mensual del Excel (Hoja 3) ya está cubierto por Análisis del CRM; si al comparar aparece algo del Excel que falte, agregarlo. NO implementar nada aún — este chat queda como registro; se continúa en chat nuevo.
 
 ## ❓ CONFLICTOS / DECISIONES PENDIENTES (actualizado 11/09/2026)
 
