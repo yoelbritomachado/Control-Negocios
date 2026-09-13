@@ -55,6 +55,14 @@
 
 ## 📌 PENDIENTES REALES (actualizado 13/09/2026)
 
+### 📦 ENTRADAS como documento histórico (dictado por Yoe 13/09 tarde) — ✅ COMPLETADO 13/09 (commit ad467fb + ff-merge a main)
+Fuente de referencia (NO tocado, solo lectura): `D:\J work\Inventarios\Entradas` (DB server/inventory.db). Implementado en el CRM:
+- [x] **ENTR-01** Tablas `entry_docs` + `entry_doc_items` (source: legacy=histórico sin stock / crm=suma stock) + API `/api/entry-docs` (server/entry_docs.js).
+- [x] **ENTR-02** Importación one-shot idempotente: 4 entradas / 246 ítems (Feb MEX 67, USA marzo 52, USA mayo 66, Mex Julio 61) + 410 imágenes a server/uploads. Sistema viejo intacto.
+- [x] **ENTR-03** Pestaña "Historial de entradas" en EntradasPage (EntradasHistorial.jsx): selector, detalle, edición inline, badge IMPORTADA/CRM.
+- [x] **ENTR-04** Edición validada contra ventas (sale_items): 400 con mensaje explicativo si baja de lo vendido; ajuste de stock solo en entradas crm, nunca negativo. E2E 12/12 PASS.
+- [x] **ENTR-05** Ubicaciones del CRM intactas (inventories=6); legacy no toca product_inventory. Informe: qa/INFORME_entradas_historico.md.
+
 1. **Origen de fecha configurable** — server local / internet / dispositivo. En espera de VPS. (único pendiente técnico)
 2. ~~**Resumen y Análisis (G9/Fase C)**~~ ✅ 13/09: página `/analisis` (AnalysisPage.jsx) + endpoint `/api/analysis?from&to&business` — P&L on-the-fly por período (semana/mes/mes pasado/año/personalizado) SIN saldos arrastrados: ventas netas (−devoluciones), inversión (entradas), gastos efectivo/transf., salarios, mermas a precio venta, rebajas/aumentos, divisas, entregas, ganancias parciales (COGS real de sale_items), ganancias netas, rentabilidad % y serie diaria. Filtro por negocio MCH/M&R o consolidado. Verificado E2E con datos reales (2026: ventas 12.769.650, ganancia neta 11.795.828, rentabilidad 92.4%).
 2. ~~QA E2E integral~~ ✅ 11/09: 18/18 PASS, 0 FAIL, 0 pageerrors — `qa/REPORT_qa_final_20260911.md` + `qa/qa_verify_rerun.log` (25 HTTP 200, restock OK, redondeo SES-04 verificado: 660→700 +40)
