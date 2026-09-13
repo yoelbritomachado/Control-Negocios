@@ -3152,6 +3152,67 @@ app.get('/api/wages/diff', (req, res) => {
     }
 });
 
+// EXCEL-01: Historial de Salarios — lista pagos (incluye liquidaciones SES-02/03 y pagos /api/wages/pay)
+// GET /api/wages/history?from=YYYY-MM-DD&to=YYYY-MM-DD&business=MCH&worker=nombre&status=paid
+app.get('/api/wages/history', checkAdmin, (req, res) => {
+    try {
+        const { from, to, business, worker, status } = req.query;
+        const conditions = [];
+        const params = [];
+        if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+            conditions.push("COALESCE(wp.paid_at, wp.requested_at) >= ?");
+            params.push(`${from} 00:00:00`);
+        }
+        if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+            conditions.push("COALESCE(wp.paid_at, wp.requested_at) <= ?");
+            params.push(`${to} 23:59:59`);
+        }
+        if (business && isValidBusiness(business)) {
+            conditions.push("COALESCE(wp.business, ?) = ?");
+            params.push(business, business);
+        }
+        if (worker && String(worker).trim() !== '') {
+            conditions.push("u.username LIKE ?");
+            params.push(`%${String(worker).trim()}%`);
+        }
+        if (status && status !== 'all') {
+            conditions.push("wp.status = ?");
+            params.push(status);
+        }
+        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const rows = db.prepare(`
+            SELECT wp.id, wp.user_id, wp.session_id, wp.amount, wp.payment_method,
+                   wp.status, wp.requested_at, wp.paid_at, wp.notes, wp.source,
+                   COALESCE(wp.currency, 'mn') AS currency,
+                   COALESCE(wp.business, (SELECT inv.business FROM inventories inv WHERE inv.id = u.inventory_id)) AS business,
+                   u.username AS worker_name,
+                   pa.username AS paid_by_name,
+                   ss.start_time AS session_date
+            FROM wage_payments wp
+            JOIN users u ON wp.user_id = u.id
+            LEFT JOIN users pa ON wp.paid_by = pa.id
+            LEFT JOIN sales_sessions ss ON wp.session_id = ss.id
+            ${where}
+            ORDER BY COALESCE(wp.paid_at, wp.requested_at) DESC
+            LIMIT 500
+        `).all(...params);
+        const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        const byBusiness = { 'MCH': 0, 'M&R': 0 };
+        let total = 0;
+        for (const r of rows) {
+            r.amount = r2v(r.amount);
+            if (r.status === 'paid') {
+                total = r2v(total + r.amount);
+                if (byBusiness[r.business] !== undefined) byBusiness[r.business] = r2v(byBusiness[r.business] + r.amount);
+            }
+        }
+        res.json({ success: true, count: rows.length, total_paid: total, by_business: byBusiness, payments: rows });
+    } catch (e) {
+        logError("Get Wages History", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 // --- NOTIFICATIONS ENDPOINTS ---
 
 // Get notifications for current user
@@ -9483,6 +9544,19 @@ app.get('/api/analysis', authenticate, (req, res) => {
         // --- SALARIOS pagados (formulados + manuales) ---
         const salarios = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments
             WHERE status IN ('paid','approved') AND COALESCE(paid_at, requested_at) >= ? AND COALESCE(paid_at, requested_at) <= ?`).get(start, end)?.t || 0;
+        // EXCEL-01: salarios pagados por negocio (pago sin business → negocio de la sede del usuario)
+        const salariosPorNegocioRows = db.prepare(`
+            SELECT COALESCE(wp.business, (SELECT inv.business FROM inventories inv WHERE inv.id = u.inventory_id)) AS business,
+                   COALESCE(SUM(wp.amount), 0) AS t
+            FROM wage_payments wp
+            JOIN users u ON wp.user_id = u.id
+            WHERE wp.status IN ('paid','approved')
+              AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) <= ?
+            GROUP BY business`).all(start, end);
+        const salariosPorNegocio = { 'MCH': 0, 'M&R': 0 };
+        for (const r of salariosPorNegocioRows) {
+            if (salariosPorNegocio[String(r.business)] !== undefined) salariosPorNegocio[String(r.business)] = r.t;
+        }
 
         // --- MERMAS (valor a precio de venta, como el Excel) ---
         const mermas = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
@@ -9628,8 +9702,9 @@ app.get('/api/analysis', authenticate, (req, res) => {
             inversion,
             gastos: { total: gastos, cash: gastosCash, transfer: gastosTransfer },
             salarios,
-            mermas,
-            rebajas, aumentos,
+                        salarios_por_negocio: salariosPorNegocio,
+                        mermas,
+                        rebajas, aumentos,
             currency_purchases: { mn_out: cp?.mn || 0, divisas_in: cp?.divisas_in || 0 },
             entregas,
             ingresos_externos: ingresosExternos,
