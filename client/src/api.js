@@ -394,6 +394,14 @@ export const unifyProducts = async (productIds, data) => {
 };
 
 // --- NEXUS ---
+// --- ENTRADAS HISTÓRICAS (entry docs) ---
+export const fetchEntryDocs = async () => (await api.get('/entry-docs')).data;
+export const fetchEntryDoc = async (id) => (await api.get(`/entry-docs/${id}`)).data;
+export const createEntryDoc = async (payload) => (await api.post('/entry-docs', payload)).data;
+export const updateEntryDocHeader = async (id, patch) => (await api.patch(`/entry-docs/${id}`, patch)).data;
+export const updateEntryDocItems = async (id, payload) => (await api.put(`/entry-docs/${id}/items`, payload)).data;
+export const deleteEntryDoc = async (id) => (await api.delete(`/entry-docs/${id}`)).data;
+
 export const fetchNexusNodes = async (archived = false) => (await api.get(`/nexus/nodes?${archived ? 'archived=true' : 'active=true'}`)).data;
 export const createNexusNode = async node => (await api.post('/nexus/nodes', node)).data;
 export const updateNexusNode = async (id, patch) => (await api.patch(`/nexus/nodes/${id}`, patch)).data;

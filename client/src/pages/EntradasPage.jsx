@@ -14,8 +14,9 @@ import { useCart } from '../components/CartProvider';
 import ProductTable from '../components/ProductTable';
 import ProductForm from '../components/ProductForm';
 import Gallery from '../components/Gallery';
+import EntradasHistorial from './EntradasHistorial';
 
-import { 
+import {
   Plus, 
   Search, 
   X, 
@@ -28,7 +29,8 @@ import {
   Sparkles,
   TrendingUp,
   DollarSign,
-  PackageCheck
+  PackageCheck,
+  History
 } from 'lucide-react';
 
 export default function EntradasPage() {
@@ -55,6 +57,10 @@ export default function EntradasPage() {
   const [isUnifyMode, setIsUnifyMode] = useState(false);
   const [selectedProductIds, setSelectedProductIds] = useState([]);
   const [unifyDraft, setUnifyDraft] = useState(null);
+
+  // Pestañas: Productos | Historial de entradas
+  const [activeTab, setActiveTab] = useState(() => localStorage.getItem('mch_entradas_tab') || 'productos');
+  useEffect(() => { localStorage.setItem('mch_entradas_tab', activeTab); }, [activeTab]);
 
   // Guardar configuración de filtros en localStorage
   useEffect(() => {
@@ -519,6 +525,28 @@ export default function EntradasPage() {
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6">
+      {/* 0. PESTAÑAS: PRODUCTOS | HISTORIAL DE ENTRADAS */}
+      <div className="flex items-center gap-2 bg-card/30 p-1.5 rounded-2xl border border-border/50 w-fit">
+        <button
+          onClick={() => setActiveTab('productos')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === 'productos' ? 'bg-cyan-500 text-white shadow-sm' : 'text-muted-foreground hover:bg-slate-700/50'}`}
+        >
+          Productos
+        </button>
+        <button
+          onClick={() => setActiveTab('historial')}
+          className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === 'historial' ? 'bg-cyan-500 text-white shadow-sm' : 'text-muted-foreground hover:bg-slate-700/50'}`}
+        >
+          <History className="w-3.5 h-3.5" />
+          Historial de entradas
+        </button>
+      </div>
+
+      {activeTab === 'historial' ? (
+        <EntradasHistorial />
+      ) : (
+      <>
+      {/* 1. DASHBOARD DE TOTALES */}
       
       {/* 1. DASHBOARD FINANCIERO SUPERIOR */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -753,6 +781,8 @@ export default function EntradasPage() {
         viewGallery={viewGallery}
         setViewGallery={setViewGallery}
       />
+      </>
+      )}
     </div>
   );
 }
