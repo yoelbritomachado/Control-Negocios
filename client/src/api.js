@@ -342,6 +342,17 @@ export const deleteProductsBulk = async (ids) => {
   return res.data;
 };
 
+// --- EXCEL-04: Etiquetas de productos ---
+export const fetchProductTags = async () => {
+  const res = await api.get('/product-tags');
+  return res.data;
+};
+
+export const createProductTag = async (name) => {
+  const res = await api.post('/product-tags', { name });
+  return res.data;
+};
+
 export const restoreBackup = async (backupData) => {
   const res = await api.post('/restore-json', backupData);
   return res.data;
