@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { FaTimes, FaUpload, FaClipboard, FaCalculator, FaCheckCircle, FaExclamationCircle, FaImage, FaCrop, FaPaste, FaCamera, FaTrash, FaTag } from 'react-icons/fa';
 import Cropper from 'react-easy-crop';
 import { getAdaptiveImageUrl } from '../lib/imageUtils';
+import { fetchProductTags, createProductTag } from '../api';
+import { useRole } from '../hooks/useRole';
 
 // Throttle utility
 const throttle = (fn, wait) => {
@@ -106,6 +108,15 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
     description: '',
     label_color: 'none',
   });
+
+  // EXCEL-04: etiquetas de productos
+  const { isAdmin, isOwner } = useRole();
+  const canManageTags = isAdmin || isOwner;
+  const [tags, setTags] = useState([]);
+  const [selectedTagId, setSelectedTagId] = useState('');
+  const [showNewTagInput, setShowNewTagInput] = useState(false);
+  const [newTagName, setNewTagName] = useState('');
+  const [savingTag, setSavingTag] = useState(false);
 
   // Image State Management
   const [imagePreviews, setImagePreviews] = useState([]);
@@ -290,6 +301,35 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
   // Draft Persistence Logic
   const draftKey = initialData ? `draft_edit_${initialData.id}` : 'draft_new';
 
+  // EXCEL-04: cargar etiquetas al abrir el formulario
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetchProductTags()
+      .then(list => { if (!cancelled) setTags(Array.isArray(list) ? list : []); })
+      .catch(e => console.error('Error cargando etiquetas:', e));
+    return () => { cancelled = true; };
+  }, [isOpen]);
+
+  const handleCreateTag = async () => {
+    const name = newTagName.trim();
+    if (!name || savingTag) return;
+    setSavingTag(true);
+    try {
+      const created = await createProductTag(name);
+      const list = await fetchProductTags();
+      setTags(Array.isArray(list) ? list : []);
+      if (created?.id) setSelectedTagId(String(created.id));
+      setNewTagName('');
+      setShowNewTagInput(false);
+    } catch (e) {
+      const msg = e?.response?.data?.error || 'No se pudo crear la etiqueta';
+      alert(msg);
+    } finally {
+      setSavingTag(false);
+    }
+  };
+
   useEffect(() => {
     // 1. Initialize from props (Standard behavior)
     let baseData = {
@@ -310,6 +350,8 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
         description: initialData.description || '',
         label_color: initialData.label_color || 'none',
       };
+      // EXCEL-04: etiqueta actual del producto ('' = sin etiqueta → Misceláneas)
+      setSelectedTagId(initialData.tag_id ? String(initialData.tag_id) : '');
 
       // Image handling logic
       const initialImages = [];
@@ -682,6 +724,9 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
       const data = new FormData();
       Object.keys(formData).forEach(key => data.append(key, formData[key]));
 
+      // EXCEL-04: etiqueta asignada (vacío = sin etiqueta → fallback Misceláneas)
+      data.append('tag_id', selectedTagId || '');
+
       // Append new files
       imagePreviews.forEach(img => {
         if (img.isFile && img.file) {
@@ -805,6 +850,67 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
                     placeholder="Ej. iPhone 15 Pro Max"
                     className="w-full p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-base font-medium text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
                   />
+                </div>
+
+                {/* EXCEL-04: Etiqueta de producto */}
+                <div className="bg-gray-50 dark:bg-gray-900/50 p-4 rounded-xl border border-gray-100 dark:border-gray-700">
+                  <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-2">
+                    Etiqueta <span className="normal-case font-normal text-gray-400">(por defecto: Misceláneas)</span>
+                  </label>
+                  <div className="flex gap-2 items-center flex-wrap">
+                    <select
+                      value={selectedTagId}
+                      onChange={(e) => setSelectedTagId(e.target.value)}
+                      className="flex-1 min-w-[160px] p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                    >
+                      <option value="">Sin etiqueta (Misceláneas)</option>
+                      {tags.map(t => (
+                        <option key={t.id} value={String(t.id)}>{t.name}</option>
+                      ))}
+                    </select>
+                    {canManageTags && !showNewTagInput && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNewTagInput(true)}
+                        className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-lg transition-colors"
+                        title="Crear etiqueta nueva"
+                      >
+                        + Nueva
+                      </button>
+                    )}
+                  </div>
+                  {canManageTags && showNewTagInput && (
+                    <div className="flex gap-2 items-center mt-2">
+                      <input
+                        type="text"
+                        value={newTagName}
+                        onChange={(e) => setNewTagName(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleCreateTag(); } }}
+                        placeholder="Nombre de la nueva etiqueta"
+                        maxLength={50}
+                        className="flex-1 p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                        autoFocus
+                      />
+                      <button
+                        type="button"
+                        onClick={handleCreateTag}
+                        disabled={savingTag || !newTagName.trim()}
+                        className="px-3 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded-lg transition-colors"
+                      >
+                        {savingTag ? 'Guardando…' : 'Crear'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowNewTagInput(false); setNewTagName(''); }}
+                        className="px-3 py-2 text-xs font-bold text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 transition-colors"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  )}
+                  {!canManageTags && (
+                    <p className="text-[10px] text-gray-400 mt-1">Solo Dueño/Admin pueden crear etiquetas.</p>
+                  )}
                 </div>
 
                 {/* Numeric Grid */}

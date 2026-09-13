@@ -160,6 +160,31 @@ try {
     console.log("Migración Fase B: tabla inventory_counts verificada/creada");
 } catch (e) { console.warn("Migración Fase B (inventory_counts):", e.message); }
 
+// --- EXCEL-04: Etiquetas de productos (tags) ---
+// Idempotente: mismo patrón que Fase A/B (PRAGMA + CREATE TABLE IF NOT EXISTS).
+try {
+    db.exec(`CREATE TABLE IF NOT EXISTS product_tags (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        business TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS product_tag_map (
+        product_id INTEGER NOT NULL,
+        tag_id INTEGER NOT NULL,
+        PRIMARY KEY (product_id, tag_id),
+        FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+        FOREIGN KEY (tag_id) REFERENCES product_tags(id) ON DELETE CASCADE
+    )`);
+    // Etiqueta por defecto "Misceláneas": los productos sin etiqueta hacen fallback a esta.
+    const miscTag = db.prepare("SELECT id FROM product_tags WHERE name = ?").get('Misceláneas');
+    if (!miscTag) {
+        db.prepare("INSERT INTO product_tags (name, business) VALUES (?, NULL)").run('Misceláneas');
+        console.log("Migración EXCEL-04: etiqueta por defecto 'Misceláneas' creada");
+    }
+    console.log("Migración EXCEL-04: tablas product_tags / product_tag_map verificadas/creadas");
+} catch (e) { console.warn("Migración EXCEL-04 (product_tags):", e.message); }
+
 // Log automático de cambios de precio (Fase B). old_price = valor previo en DB.
 // Solo registra cuando old != new. change_type: 'rebaja' (new<old) | 'aumento' (new>old).
 const logPriceChange = (existing, newPrice, req) => {
@@ -3184,7 +3209,11 @@ app.get('/api/wages/history', checkAdmin, (req, res) => {
             SELECT wp.id, wp.user_id, wp.session_id, wp.amount, wp.payment_method,
                    wp.status, wp.requested_at, wp.paid_at, wp.notes, wp.source,
                    COALESCE(wp.currency, 'mn') AS currency,
+<<<<<<< HEAD
                    COALESCE(wp.business, (SELECT inv.business FROM inventories inv WHERE inv.id = u.inventory_id)) AS business,
+=======
+                   COALESCE(wp.business, businessOfInv(u.inventory_id)) AS business,
+>>>>>>> excel-04-etiquetas
                    u.username AS worker_name,
                    pa.username AS paid_by_name,
                    ss.start_time AS session_date
@@ -5569,6 +5598,21 @@ try {
         }
     }
 } catch (e) { console.log("Migration check (wage_payments source/paid_from_session):", e.message); }
+
+// EXCEL-01 Migration: moneda y negocio de cada pago de salario (para el Historial de Salarios)
+// Idempotente: PRAGMA table_info + ALTER TABLE solo si falta la columna.
+try {
+    const wpColsX = db.prepare("PRAGMA table_info(wage_payments)").all();
+    const wpColsXToAdd = {
+        'currency': "TEXT DEFAULT 'mn'",              // 'mn' | 'usd' | 'eur' (los salarios se pagan en MN)
+        'business': "TEXT"                            // 'MCH' | 'M&R' (nullable: histórico se deriva del usuario/sede)
+    };
+    for (const [col, def] of Object.entries(wpColsXToAdd)) {
+        if (!wpColsX.some(c => c.name === col)) {
+            db.exec(`ALTER TABLE wage_payments ADD COLUMN ${col} ${def}`);
+        }
+    }
+} catch (e) { console.log("Migration check (wage_payments currency/business):", e.message); }
 
 // Migration: Add wage_payment_id to sales_sessions
 try {
@@ -8989,24 +9033,37 @@ try {
 // 2. Get Products (With Stock Aggregation)
 app.get('/api/products', authenticate, (req, res) => {
     try {
-        const { search, inventoryId } = req.query;
+        const { search, inventoryId, tagId } = req.query;
         const settingsRows = db.prepare("SELECT key, value FROM settings").all();
         const settingsMap = settingsRows.reduce((acc, row) => ({ ...acc, [row.key]: row.value }), {});
         let query = "SELECT * FROM products";
         const params = [];
 
+        // EXCEL-04: filtro por etiqueta. tagId = id numérico filtra por esa etiqueta;
+        // tagId = 'none' filtra productos sin etiqueta asignada.
+        if (tagId !== undefined && tagId !== '') {
+            if (String(tagId) === 'none') {
+                query += " WHERE id NOT IN (SELECT product_id FROM product_tag_map)";
+            } else {
+                query += " WHERE id IN (SELECT product_id FROM product_tag_map WHERE tag_id = ?)";
+                params.push(Number(tagId));
+            }
+        }
+
         if (search) {
             const cleanSearch = search.trim();
+            const searchHasWhere = /WHERE/i.test(query);
+            const joiner = searchHasWhere ? ' AND' : ' WHERE';
             // Si la búsqueda son solo números, buscar por precio
             const isNumberSearch = /^\d+$/.test(cleanSearch);
             
             if (isNumberSearch) {
                 // Buscar productos con precio que contenga esos números
-                query += " WHERE CAST(sale_price_manual AS TEXT) LIKE ? OR CAST(cost_mx AS TEXT) LIKE ?";
+                query += `${joiner} (CAST(sale_price_manual AS TEXT) LIKE ? OR CAST(cost_mx AS TEXT) LIKE ?)`;
                 params.push(`%${cleanSearch}%`, `%${cleanSearch}%`);
             } else {
                 // Búsqueda normal por nombre o código
-                query += " WHERE lower(name) LIKE ? OR lower(code) LIKE ?";
+                query += `${joiner} (lower(name) LIKE ? OR lower(code) LIKE ?)`;
                 params.push(`%${cleanSearch.toLowerCase()}%`, `%${cleanSearch.toLowerCase()}%`);
             }
         }
@@ -9019,7 +9076,18 @@ app.get('/api/products', authenticate, (req, res) => {
 
         // Get images for all products
         const getImages = db.prepare("SELECT url, size_type FROM product_images WHERE product_id = ?");
-        
+
+        // EXCEL-04: etiqueta de cada producto (fallback "Misceláneas" si no tiene)
+        const getTagMap = db.prepare(`
+            SELECT t.id AS tag_id, t.name AS tag_name
+            FROM product_tag_map m JOIN product_tags t ON t.id = m.tag_id
+            WHERE m.product_id = ?
+        `);
+        const miscTagRow = db.prepare("SELECT id FROM product_tags WHERE name = 'Misceláneas'").get();
+        const allTagRows = db.prepare("SELECT product_id, tag_id FROM product_tag_map").all();
+        const tagByProduct = {};
+        allTagRows.forEach(r => { tagByProduct[r.product_id] = r.tag_id; });
+
         const productsWithStock = productsList.map(p => {
             const stocks = getStocks.all(p.id);
             const inventoryMap = {};
@@ -9068,6 +9136,9 @@ app.get('/api/products', authenticate, (req, res) => {
                 quantity: currentQty,
                 images: allImages,
                 image_versions: imageVersions,
+                // EXCEL-04: etiqueta asignada o fallback "Misceláneas"
+                tag_id: tagByProduct[p.id] || (miscTagRow ? miscTagRow.id : null),
+                tag_name: tagByProduct[p.id] ? (getTagMap.get(p.id)?.tag_name || 'Misceláneas') : 'Misceláneas',
                 cost_usd: parseFloat(cost_usd.toFixed(2)),
                 cost_mn: parseFloat(cost_mn.toFixed(2)),
                 sale_unit_mn_suggested: parseFloat(sale_unit_mn_suggested.toFixed(2)),
@@ -9265,6 +9336,12 @@ app.post('/api/products', authenticate, requireEditor, productImageUpload.array(
         
         const productId = info.lastInsertRowid;
 
+        // EXCEL-04: etiqueta opcional al crear el producto
+        if (req.body.tag_id !== undefined && req.body.tag_id !== null && req.body.tag_id !== '') {
+            const tag = db.prepare("SELECT id FROM product_tags WHERE id = ?").get(req.body.tag_id);
+            if (tag) db.prepare("INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)").run(productId, tag.id);
+        }
+
         // Process and save images if any
         if (req.files && req.files.length > 0) {
             const insertImage = db.prepare('INSERT INTO product_images (product_id, url, size_type) VALUES (?, ?, ?)');
@@ -9323,6 +9400,15 @@ app.put('/api/products/:id', authenticate, requireEditor, productImageUpload.arr
             id
         );
 
+        // EXCEL-04: actualizar etiqueta del producto si viene en el body
+        if (req.body.tag_id !== undefined) {
+            db.prepare("DELETE FROM product_tag_map WHERE product_id = ?").run(id);
+            if (req.body.tag_id !== null && req.body.tag_id !== '') {
+                const tag = db.prepare("SELECT id FROM product_tags WHERE id = ?").get(req.body.tag_id);
+                if (tag) db.prepare("INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)").run(id, tag.id);
+            }
+        }
+
         // Handle deleted images
         if (deletedImages) {
             try {
@@ -9376,6 +9462,101 @@ app.put('/api/products/:id', authenticate, requireEditor, productImageUpload.arr
         res.json({ success: true, message: 'Producto actualizado correctamente' });
     } catch (e) {
         logError("PUT /api/products/:id", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// ============================================================
+// EXCEL-04: ETIQUETAS DE PRODUCTOS (tags)
+// ============================================================
+
+// Listar etiquetas (todos los usuarios autenticados: vendedor ve y filtra)
+app.get('/api/product-tags', authenticate, (req, res) => {
+    try {
+        const tags = db.prepare("SELECT * FROM product_tags ORDER BY name ASC").all();
+        const counts = db.prepare("SELECT tag_id, COUNT(*) AS n FROM product_tag_map GROUP BY tag_id").all();
+        const countMap = counts.reduce((a, c) => ({ ...a, [c.tag_id]: c.n }), {});
+        res.json(tags.map(t => ({ ...t, product_count: countMap[t.id] || 0 })));
+    } catch (e) {
+        logError("GET /api/product-tags", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Crear etiqueta — SOLO Dueño/Admin
+app.post('/api/product-tags', authenticate, requireAdmin, (req, res) => {
+    try {
+        const { name, business } = req.body;
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return res.status(400).json({ error: 'El nombre de la etiqueta es requerido' });
+        if (cleanName.length > 50) return res.status(400).json({ error: 'El nombre es demasiado largo (máx. 50)' });
+        const existing = db.prepare("SELECT id FROM product_tags WHERE LOWER(name) = LOWER(?)").get(cleanName);
+        if (existing) return res.status(409).json({ error: 'Ya existe una etiqueta con ese nombre', id: existing.id });
+        const info = db.prepare("INSERT INTO product_tags (name, business) VALUES (?, ?)")
+            .run(cleanName, isValidBusiness(business) ? business : null);
+        res.json({ success: true, id: info.lastInsertRowid, name: cleanName });
+    } catch (e) {
+        logError("POST /api/product-tags", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Renombrar / editar etiqueta — SOLO Dueño/Admin
+app.put('/api/product-tags/:id', authenticate, requireAdmin, (req, res) => {
+    try {
+        const { id } = req.params;
+        const { name, business } = req.body;
+        const existing = db.prepare("SELECT * FROM product_tags WHERE id = ?").get(id);
+        if (!existing) return res.status(404).json({ error: 'Etiqueta no encontrada' });
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return res.status(400).json({ error: 'El nombre de la etiqueta es requerido' });
+        const dup = db.prepare("SELECT id FROM product_tags WHERE LOWER(name) = LOWER(?) AND id != ?").get(cleanName, id);
+        if (dup) return res.status(409).json({ error: 'Ya existe una etiqueta con ese nombre' });
+        db.prepare("UPDATE product_tags SET name = ?, business = ? WHERE id = ?")
+            .run(cleanName, business !== undefined ? (isValidBusiness(business) ? business : null) : existing.business, id);
+        res.json({ success: true });
+    } catch (e) {
+        logError("PUT /api/product-tags/:id", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Eliminar etiqueta — SOLO Dueño/Admin. Los productos quedan sin etiqueta → fallback "Misceláneas".
+app.delete('/api/product-tags/:id', authenticate, requireAdmin, (req, res) => {
+    try {
+        const { id } = req.params;
+        const existing = db.prepare("SELECT * FROM product_tags WHERE id = ?").get(id);
+        if (!existing) return res.status(404).json({ error: 'Etiqueta no encontrada' });
+        if (existing.name === 'Misceláneas') return res.status(400).json({ error: 'No se puede eliminar la etiqueta por defecto "Misceláneas"' });
+        db.prepare("DELETE FROM product_tag_map WHERE tag_id = ?").run(id);
+        db.prepare("DELETE FROM product_tags WHERE id = ?").run(id);
+        res.json({ success: true });
+    } catch (e) {
+        logError("DELETE /api/product-tags/:id", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Asignar/actualizar etiqueta de un producto (PUT, idempotente).
+// tag_id null/'' → quitar etiqueta (queda en fallback "Misceláneas").
+// Solo Dueño/Admin editan productos; quien pueda editar producto puede asignar etiqueta.
+app.put('/api/products/:id/tag', authenticate, requireEditor, (req, res) => {
+    try {
+        const { id } = req.params;
+        const { tag_id } = req.body;
+        const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+        if (!existing) return res.status(404).json({ error: 'Producto no encontrado' });
+
+        db.prepare("DELETE FROM product_tag_map WHERE product_id = ?").run(id);
+        if (tag_id !== null && tag_id !== undefined && tag_id !== '') {
+            const tag = db.prepare("SELECT id FROM product_tags WHERE id = ?").get(tag_id);
+            if (!tag) return res.status(404).json({ error: 'Etiqueta no encontrada' });
+            db.prepare("INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)").run(id, tag.id);
+            try { db.prepare("UPDATE products SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id); } catch (e) {}
+        }
+        res.json({ success: true });
+    } catch (e) {
+        logError("PUT /api/products/:id/tag", e);
         res.status(500).json({ error: e.message });
     }
 });
@@ -11170,6 +11351,9 @@ app.get('/api/logs', authenticate, requireAdmin, (req, res) => {
         res.status(500).json({ error: e.message });
     }
 });
+
+// ENTRADAS como documento histórico (routes)
+require('./entry_docs')({ db, app, logError, authenticate, requireEditor });
 
 // Start Server
 app.listen(port, () => {

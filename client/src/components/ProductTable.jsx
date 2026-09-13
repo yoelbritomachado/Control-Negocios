@@ -154,6 +154,13 @@ const ProductTable = ({
                     <FaTag className="text-xs" />
                   </div>
                 )}
+
+                {/* EXCEL-04: badge de etiqueta */}
+                {product.tag_name && (
+                  <div className="absolute bottom-1 left-3 max-w-[calc(100%-1.5rem)] bg-black/60 text-white text-[10px] font-bold px-2 py-0.5 rounded-full shadow-md pointer-events-none truncate">
+                    {product.tag_name}
+                  </div>
+                )}
               </div>
 
               <div className="p-3 space-y-2">
