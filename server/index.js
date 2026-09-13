@@ -3209,11 +3209,7 @@ app.get('/api/wages/history', checkAdmin, (req, res) => {
             SELECT wp.id, wp.user_id, wp.session_id, wp.amount, wp.payment_method,
                    wp.status, wp.requested_at, wp.paid_at, wp.notes, wp.source,
                    COALESCE(wp.currency, 'mn') AS currency,
-<<<<<<< HEAD
-                   COALESCE(wp.business, (SELECT inv.business FROM inventories inv WHERE inv.id = u.inventory_id)) AS business,
-=======
-                   COALESCE(wp.business, businessOfInv(u.inventory_id)) AS business,
->>>>>>> excel-04-etiquetas
+                   COALESCE(wp.business, businessOfInventory(u.inventory_id)) AS business,
                    u.username AS worker_name,
                    pa.username AS paid_by_name,
                    ss.start_time AS session_date
