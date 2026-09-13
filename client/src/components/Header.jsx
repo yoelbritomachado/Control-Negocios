@@ -59,6 +59,7 @@ const pageTitles = {
   '/historial/ventas': { title: 'Historial de Ventas', subtitle: 'Auditoría de tickets y cobros', icon: Receipt },
   '/historial/traslados': { title: 'Historial de Traslados y Entradas', subtitle: 'Registro de transferencias y recepciones', icon: ArrowLeftRight },
   '/historial/mermas': { title: 'Historial de Mermas', subtitle: 'Auditoría de bajas y ajustes', icon: Trash2 },
+  '/historial/salarios': { title: 'Historial de Salarios', subtitle: 'Pagos y liquidaciones a trabajadores', icon: Wallet },
   '/configuracion': { title: 'Configuración', subtitle: 'Ajustes del sistema y preferencias', icon: Settings },
   '/control-efectivo': { title: 'Control de Efectivo', subtitle: 'Ingresos, egresos y saldos por moneda', icon: Wallet },
   '/inventario-valorizado': { title: 'Inventario Valorizado', subtitle: 'Ventas posibles, conteo físico y cambios de precio', icon: PackageSearch },

@@ -307,8 +307,30 @@ export default function AnalysisPage() {
                         <KpiCard icon={Scale} label="Ganancia neta" value={`$${fmtShort(pl.ganancias_netas)}`}
                             prev={prevData?.pl?.ganancias_netas} partial={isPartial} />
                         <KpiCard icon={Scale} label="Margen neto" value={`${pl.rentabilidad_pct}%`}
-                            prev={prevData?.pl?.rentabilidad_pct} partial={isPartial} />
-                    </div>
+                                                    prev={prevData?.pl?.rentabilidad_pct} partial={isPartial} />
+                                            </div>
+
+                                            {/* EXCEL-01: Salarios pagados en el período (global y por negocio) */}
+                                            <div className={`${CARD}`}>
+                                                <div className="flex items-center gap-2 text-slate-300 text-sm font-semibold mb-1">
+                                                    <Wallet className="w-4 h-4 text-violet-400" /> Salarios pagados en el período
+                                                </div>
+                                                <div className="text-xs text-slate-500 mb-3">Pagos de salario y liquidaciones (incluye cierres de sesión)</div>
+                                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                                    <div className="p-3 rounded-xl bg-violet-500/10 border border-violet-500/20">
+                                                        <div className="text-xs text-slate-400 mb-1">Total global</div>
+                                                        <div className="text-xl font-bold text-white font-mono">${fmtMoney(num(data?.salarios))}</div>
+                                                    </div>
+                                                    <div className="p-3 rounded-xl bg-cyan-500/10 border border-cyan-500/20">
+                                                        <div className="text-xs text-slate-400 mb-1">Negocio MCH</div>
+                                                        <div className="text-xl font-bold text-white font-mono">${fmtMoney(num(data?.salarios_por_negocio?.['MCH']))}</div>
+                                                    </div>
+                                                    <div className="p-3 rounded-xl bg-fuchsia-500/10 border border-fuchsia-500/20">
+                                                        <div className="text-xs text-slate-400 mb-1">Negocio M&R</div>
+                                                        <div className="text-xl font-bold text-white font-mono">${fmtMoney(num(data?.salarios_por_negocio?.['M&R']))}</div>
+                                                    </div>
+                                                </div>
+                                            </div>
 
                     {/* Evolución mensual: ventas vs ganancia neta */}
                     <div className={`${CARD}`}>

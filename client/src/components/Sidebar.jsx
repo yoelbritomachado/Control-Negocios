@@ -72,6 +72,7 @@ const historyMenuItems = [
     { id: 'history-sales', label: 'Historial de Ventas', icon: Receipt, path: '/historial/ventas', kioskOnly: true },
     { id: 'history-entradas', label: 'Historial de Traslados y Entradas', icon: ArrowLeftRight, path: '/historial/traslados' },
     { id: 'history-mermas', label: 'Historial de Mermas', icon: Trash2, path: '/historial/mermas' },
+    { id: 'history-wages', label: 'Historial de Salarios', icon: Wallet, path: '/historial/salarios', adminOnly: true },
 ];
 
 const adminMenuItems = [
@@ -695,7 +696,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 Historiales
                             </p>
                         )}
-                        {historyMenuItems.filter(item => !item.kioskOnly || !activeIsWarehouse).map((item) => (
+                        {historyMenuItems.filter(item => (!item.kioskOnly || !activeIsWarehouse) && (!item.adminOnly || isAdmin)).map((item) => (
                             <NavLink
                                 key={item.id}
                                 to={item.path}
@@ -1161,7 +1162,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 <p className="px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
                                     Historiales
                                 </p>
-                                {historyMenuItems.filter(item => !item.kioskOnly || !activeIsWarehouse).map((item) => (
+                                {historyMenuItems.filter(item => (!item.kioskOnly || !activeIsWarehouse) && (!item.adminOnly || isAdmin)).map((item) => (
                                     <NavLink
                                         key={item.id}
                                         to={item.path}
