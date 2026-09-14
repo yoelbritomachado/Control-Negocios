@@ -11487,6 +11487,9 @@ require('./routes_prices_bulk')({ db, app, logError, authenticate, requireAdmin 
 // EXCEL-07/08/09: Cierre de período y pago al administrador
 require('./routes_admin_period')({ db, app, logError, authenticate, requireAdmin });
 
+// EXCEL-10: Entrega de divisas a banquero (custodio)
+require('./routes_banker')({ db, app, logError, authenticate, requireAdmin });
+
 // Start Server
 app.listen(port, () => {
     console.log(`Server listening at http://localhost:${port}`);
