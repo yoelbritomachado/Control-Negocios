@@ -11435,3 +11435,34 @@ app.get('/api/logs', authenticate, requireAdmin, (req, res) => {
 
 // ENTRADAS como documento histórico (routes)
 require('./entry_docs')({ db, app, logError, authenticate, requireEditor });
+
+// --- MIGRACIÓN EXCEL-03: price_batches (cabecera de lote para idempotencia) ---
+try {
+    const pcCols = db.prepare("PRAGMA table_info(price_changes)").all().map(c => c.name);
+    if (!pcCols.includes('batch_id')) {
+        db.exec("ALTER TABLE price_changes ADD COLUMN batch_id TEXT");
+        console.log("Migración EXCEL-03: columna batch_id agregada a price_changes");
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS price_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT UNIQUE,
+        date TEXT,
+        user TEXT,
+        percent REAL,
+        mode TEXT,
+        group_desc TEXT,
+        affected INTEGER,
+        note TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log("Migración EXCEL-03: tabla price_batches verificada/creada");
+} catch (e) { console.warn("Migración EXCEL-03 (price_batches):", e.message); }
+
+// EXCEL-03: Aumentos y rebajas de precios MASIVOS (routes)
+require('./routes_prices_bulk')({ db, app, logError, authenticate, requireAdmin });
+
+// Start Server
+app.listen(port, () => {
+    console.log(`Server listening at http://localhost:${port}`);
+});
+
