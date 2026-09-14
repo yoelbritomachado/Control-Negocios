@@ -8,7 +8,6 @@ import Gallery from '../components/Gallery';
 import { useCart } from '../components/CartProvider';
 import { useRole } from '../hooks/useRole';
 import { fetchProducts, fetchSettings, updateProduct, createProduct, deleteProduct, deleteProductsBulk } from '../api';
-import PricesPage from './PricesPage';
 import { 
   Package, 
   AlertCircle, 
@@ -48,11 +47,6 @@ export default function InventoryPage() {
   const [labelFilter, setLabelFilter] = useState(() => localStorage.getItem('mch_inv_label_filter') || 'all');
   const [viewMode, setViewMode] = useState(() => localStorage.getItem('mch_inv_view_mode') || 'list');
   const [statsExpanded, setStatsExpanded] = useState(() => localStorage.getItem('mch_inv_stats_expanded') === 'true');
-
-  // EXCEL-03: pestañas de Inventario ('productos' | 'precios'). Solo Dueño/Admin ven "Precios".
-  const [invTab, setInvTab] = useState(() => localStorage.getItem('mch_inv_tab') || 'productos');
-  useEffect(() => { localStorage.setItem('mch_inv_tab', invTab); }, [invTab]);
-  const canManagePrices = isAdmin || isOwner;
 
   // Modo Selección y Selección masiva
   const [isSelectMode, setIsSelectMode] = useState(false);
@@ -521,27 +515,6 @@ export default function InventoryPage() {
 
   return (
     <div className="h-full overflow-y-auto p-3 sm:p-6 space-y-4">
-      {/* EXCEL-03: Pestañas de Inventario */}
-      {canManagePrices && (
-        <div className="flex gap-2">
-          <button
-            onClick={() => setInvTab('productos')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition ${invTab === 'productos' ? 'bg-cyan-500 text-white shadow' : 'bg-card/40 text-slate-400 hover:bg-slate-800 border border-border/50'}`}
-          >
-            📦 Productos
-          </button>
-          <button
-            onClick={() => setInvTab('precios')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold transition ${invTab === 'precios' ? 'bg-cyan-500 text-white shadow' : 'bg-card/40 text-slate-400 hover:bg-slate-800 border border-border/50'}`}
-          >
-            💲 Precios
-          </button>
-        </div>
-      )}
-
-      {canManagePrices && invTab === 'precios' ? (
-        <PricesPage products={products} onApplied={handleProductUpdated} />
-      ) : (<>
       {/* 1. Panel Plegable de Estadísticas */}
       <div className="bg-card/40 dark:bg-slate-900/60 rounded-2xl border border-slate-700/60 shadow-sm overflow-hidden transition-all">
         {/* Cabecera compacta de estadísticas con botón expandir/plegar */}
@@ -855,7 +828,6 @@ export default function InventoryPage() {
         viewGallery={viewGallery}
         setViewGallery={setViewGallery}
       />
-      </>)}
     </div>
   );
 }
