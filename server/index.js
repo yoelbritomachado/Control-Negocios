@@ -89,6 +89,10 @@ db.exec(`
 // --- MIGRACIÓN FASE A: Control de Efectivo REAL híbrido (por negocio MCH / M&R) ---
 // Idempotente: se ejecuta al arranque; si la columna/row ya existe, no hace nada.
 const BUSINESS_VALUES = ['MCH', 'M&R'];
+// PUENTE DETERMINISTA (Yoe 14/09): BUSINESS_VALUES se amplía dinámicamente
+// con un código por cada empresa real no-default (ej: "Leo" → LEO).
+const { getAllowedBusinesses, ensureCompanyForNode, normalizeBusinessCode, repairBacklog } = require('./company_bridge');
+const allowedBusinesses = () => { try { return getAllowedBusinesses(); } catch (_) { return BUSINESS_VALUES; } };
 
 // Mapa sede → negocio: sedes MCH históricas → MCH; M&R → M&R.
 // alm (Almacén MCH) → MCH, alm_mr (Almacén M&R) → M&R.
@@ -105,7 +109,7 @@ const businessOfInventory = (invId) => {
     if (key === '1.0') return 'MCH';                // sesiones sin sede (import histórico)
     return 'MCH';                                   // mch1/mch2/cualquier sede MCH → MCH
 };
-const isValidBusiness = (b) => BUSINESS_VALUES.includes(String(b));
+const isValidBusiness = (b) => allowedBusinesses().includes(String(b));
 
 try {
     const invCols = db.prepare("PRAGMA table_info(inventories)").all().map(c => c.name);
@@ -3233,7 +3237,7 @@ app.get('/api/wages/history', checkAdmin, (req, res) => {
             LIMIT 500
         `).all(...params);
         const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
-        const byBusiness = { 'MCH': 0, 'M&R': 0 };
+        const byBusiness = Object.fromEntries(allowedBusinesses().map(x => [x, 0]));
         let total = 0;
         for (const r of rows) {
             r.amount = r2v(r.amount);
@@ -4705,7 +4709,7 @@ app.post('/api/cash-deliveries', (req, res) => {
     try {
         const { business, currency, amount, note, date } = req.body || {};
         if (!business || !isValidBusiness(business)) {
-            return res.status(400).json({ error: "business inválido. Valores: 'MCH' o 'M&R'." });
+            return res.status(400).json({ error: `business inválido. Valores: ${allowedBusinesses().join(', ')}.` });
         }
         if (!currency || !['mn', 'usd'].includes(String(currency).toLowerCase())) {
             return res.status(400).json({ error: "currency inválida. Valores: 'mn' o 'usd'." });
@@ -4757,7 +4761,7 @@ app.post('/api/external-income', (req, res) => {
     try {
         const { business, currency, amount, description, date } = req.body || {};
         if (!business || !isValidBusiness(business)) {
-            return res.status(400).json({ error: "business inválido. Valores: 'MCH' o 'M&R'." });
+            return res.status(400).json({ error: `business inválido. Valores: ${allowedBusinesses().join(', ')}.` });
         }
         if (!currency || !['mn', 'usd'].includes(String(currency).toLowerCase())) {
             return res.status(400).json({ error: "currency inválida. Valores: 'mn' o 'usd'." });
@@ -7959,12 +7963,22 @@ app.post('/api/nexus/nodes', checkAdmin, (req, res) => {
 
     const metricsData = b.metrics || (linkedUserId ? { userId: linkedUserId, username: cleanName, role: cleanType } : {});
     
+    // PUENTE DETERMINISTA (Yoe 14/09): nodo tipo "empresa" → crea la empresa REAL
+    // en `companies` (si no existe ya con ese nombre) y reasigna company_id del nodo.
+    let effectiveCompanyId = Number(b.companyId || b.company_id || 1);
+    if (cleanType === 'empresa') {
+        try {
+            const realCompany = ensureCompanyForNode({ type: 'empresa', name: cleanName });
+            if (realCompany) effectiveCompanyId = realCompany.id;
+        } catch (eBridge) { logError('POST /api/nexus/nodes company-bridge', eBridge); }
+    }
+    
     db.prepare(`
       INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
-      Number(b.companyId || b.company_id || 1),
+      effectiveCompanyId,
       cleanType,
       cleanName,
       b.status || 'online',
@@ -8858,12 +8872,21 @@ app.post('/api/inventories', authenticate, requireEditor, (req, res) => {
         const code = raw.substring(0, 8).toUpperCase() || 'INV';
         const invType = (type === 'warehouse' || type === 'kiosk') ? type : 'kiosk';
 
-        db.prepare(`INSERT INTO inventories (id, name, code, icon, color, type, company_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        // PUENTE DETERMINISTA: business se deriva de la empresa dueña (default → MCH,
+        // empresas nuevas → código propio ej: Leo → LEO). Así sus ventas/salarios/cierres
+        // quedan separados por empresa sin pasos manuales.
+        let invBusiness = 'MCH';
+        if (companyId) {
+            const comp = db.prepare('SELECT is_default, name FROM companies WHERE id = ?').get(companyId);
+            if (comp && !comp.is_default) invBusiness = normalizeBusinessCode(comp.name);
+        }
+
+        db.prepare(`INSERT INTO inventories (id, name, code, icon, color, type, company_id, business)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(invId, cleanName, code,
                 invType === 'warehouse' ? 'ph-warehouse' : 'ph-storefront',
                 invType === 'warehouse' ? '#58a6ff' : '#3fb950',
-                invType, companyId);
+                invType, companyId, invBusiness);
 
         // TODO multi-empresa-nexus: nodo de sede creado aquí queda colgando de la empresa
         // default en Nexus (syncNexusFromCRM no filtra por company_id de inventories todavía).
@@ -9838,7 +9861,7 @@ app.get('/api/analysis', authenticate, (req, res) => {
             WHERE wp.status IN ('paid','approved')
               AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) <= ?
             GROUP BY business`).all(start, end);
-        const salariosPorNegocio = { 'MCH': 0, 'M&R': 0 };
+        const salariosPorNegocio = Object.fromEntries(allowedBusinesses().map(x => [x, 0]));
         for (const r of salariosPorNegocioRows) {
             if (salariosPorNegocio[String(r.business)] !== undefined) salariosPorNegocio[String(r.business)] = r.t;
         }
@@ -10028,7 +10051,7 @@ app.post('/api/inventory-counts', authenticate, (req, res) => {
     try {
         const { business, location_id, counted_value, note, date } = req.body || {};
         if (!business || !isValidBusiness(business)) {
-            return res.status(400).json({ error: "Campo 'business' requerido ('MCH' o 'M&R')." });
+            return res.status(400).json({ error: `Campo 'business' requerido (${allowedBusinesses().join(', ')}).` });
         }
         if (!location_id) {
             return res.status(400).json({ error: "Campo 'location_id' requerido." });
