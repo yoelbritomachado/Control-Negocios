@@ -19,7 +19,8 @@ import {
     Archive,
     RotateCcw,
     FileArchive,
-        HardDriveDownload
+        HardDriveDownload,
+    HandCoins
     } from 'lucide-react';
     import { cn } from '../lib/utils';
 import BonusSettingsPanel from '../components/BonusSettingsPanel'; // EXCEL-12
@@ -41,8 +42,9 @@ export default function SettingsPage() {
         RATE_MXN_USD: 19,
         RATE_EUR_MN: 590,
         RATE_MXN_MN: 17.30,
-        MARGIN_MULTIPLIER: 3.5
-    });
+        MARGIN_MULTIPLIER: 3.5,
+        BANKER_THRESHOLD: settingsData.BANKER_THRESHOLD ? (parseFloat(settingsData.BANKER_THRESHOLD) || 1000) : 1000
+        });
     const [savingRates, setSavingRates] = useState(false);
 
     // Backup states
@@ -517,6 +519,22 @@ export default function SettingsPage() {
                                 onChange={(e) => setCurrencyRates({ ...currencyRates, MARGIN_MULTIPLIER: parseFloat(e.target.value) || 0 })}
                                 className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
                                 step="0.1"
+                            />
+                        </div>
+                    </div>
+                    {/* EXCEL-10: Umbral de entrega al banquero */}
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium text-muted-foreground">
+                            Umbral Banquero (USD)
+                        </label>
+                        <div className="relative">
+                            <HandCoins className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+                            <input
+                                type="number"
+                                value={currencyRates.BANKER_THRESHOLD}
+                                onChange={(e) => setCurrencyRates({ ...currencyRates, BANKER_THRESHOLD: parseFloat(e.target.value) || 0 })}
+                                className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
+                                step="1"
                             />
                         </div>
                     </div>

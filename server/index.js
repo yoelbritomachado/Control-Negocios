@@ -11504,6 +11504,9 @@ require('./routes_cash_ledger')({ db, app, logError, authenticate });
 // EXCEL-12: Gamificación + Bonos por hitos (post-venta + status + settings)
 require('./routes_bonuses')({ db, app, logError, authenticate, checkAdmin });
 
+// EXCEL-10: Entrega de divisas a banquero (custodio)
+require('./routes_banker')({ db, app, logError, authenticate, requireAdmin });
+
 // Start Server
 app.listen(port, () => {
     console.log(`Server listening at http://localhost:${port}`);
