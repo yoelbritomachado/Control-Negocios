@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="es" class="scroll-smooth">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Atlas Maestro Interactivo — CRM MichuSourcing & Miss Chulerías</title>
+  
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Plus Jakarta Sans"', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'monospace'],
+          },
+          colors: {
+            brand: {
+              50: '#fdf2f8',
+              100: '#fce7f3',
+              200: '#fbcfe8',
+              500: '#ec4899',
+              600: '#db2777',
+              700: '#be185d',
+              800: '#9d174d',
+              900: '#831843',
+            },
+            nexus: {
+              500: '#6366f1',
+              600: '#4f46e5',
+            }
+          }
+        }
+      }
+    }
+  </script>
+
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <!-- Canvas Confetti -->
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
+
+  <style>
+    /* Custom Scrollbar */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.05); }
+    .dark ::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.6); }
+    ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+    .dark ::-webkit-scrollbar-thumb { background: #334155; }
+    ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+    .glass-card {
+      background: rgba(255, 255, 255, 0.85);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(226, 232, 240, 0.8);
+    }
+    .dark .glass-card {
+      background: rgba(15, 23, 42, 0.8);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(51, 65, 85, 0.6);
+    }
+
+    .screenshot-frame {
+      border: 1px solid #e2e8f0;
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 12px 30px -10px rgba(0,0,0,0.12);
+      transition: transform 0.3s ease, box-shadow 0.3s ease;
+      cursor: pointer;
+    }
+    .screenshot-frame:hover {
+      transform: translateY(-3px);
+      box-shadow: 0 20px 35px -10px rgba(0,0,0,0.2);
+    }
+    .dark .screenshot-frame {
+      border-color: #334155;
+      box-shadow: 0 12px 30px -10px rgba(0,0,0,0.5);
+    }
+
+    .badge-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 dark:bg-[#080c14] dark:text-slate-100 transition-colors duration-300 min-h-screen flex flex-col">
+
+  <!-- TOP HEADER -->
+  <header class="sticky top-0 z-50 glass-card border-b transition-colors duration-300">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <img src="./assets/logo_miss_chul.png" alt="Logo Miss Chulerías" class="h-9 w-auto object-contain rounded-lg shadow-sm border border-slate-200 dark:border-slate-700 p-0.5 bg-white">
+        <div>
+          <span class="font-extrabold text-base tracking-tight text-slate-900 dark:text-white flex items-center gap-1.5">
+            MichuSourcing CRM
+            <span class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-pink-100 text-pink-700 dark:bg-pink-950 dark:text-pink-300 border border-pink-200 dark:border-pink-800">Atlas Maestro v2.8</span>
+          </span>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:block">Especificación Exhaustiva, Módulos & Tutorial Botón por Botón</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 sm:gap-4">
+        <!-- Interactive Gamification Test -->
+        <button onclick="simulateMilestone()" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-pink-500 to-rose-600 hover:from-pink-600 hover:to-rose-700 text-white text-xs font-bold shadow-md shadow-pink-500/20 transition active:scale-95">
+          <i data-lucide="sparkles" class="w-4 h-4"></i>
+          <span class="hidden sm:inline">Simular Hito 30k (+1,000 CUP)</span>
+        </button>
+
+        <!-- Dark/Light Theme -->
+        <button id="themeToggle" class="p-2 rounded-xl text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition" title="Cambiar tema">
+          <i data-lucide="moon" id="moonIcon" class="w-5 h-5 hidden dark:block"></i>
+          <i data-lucide="sun" id="sunIcon" class="w-5 h-5 block dark:hidden"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- APP SHELL: SIDEBAR + MAIN CONTENT -->
+  <div class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col md:flex-row gap-8">
+    
+    <!-- STICKY NAVIGATION DRAWER -->
+    <aside class="md:w-64 flex-shrink-0">
+      <div class="sticky top-24 glass-card rounded-2xl p-4 border shadow-sm space-y-1">
+        <div class="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-3 py-1 mb-1">Módulos del Sistema</div>
+        
+        <button onclick="switchTab('branding')" class="nav-tab active w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="branding">
+          <i data-lucide="palette" class="w-4 h-4 text-pink-500"></i>
+          <span>1. Branding & Header</span>
+        </button>
+
+        <button onclick="switchTab('nexus')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="nexus">
+          <i data-lucide="network" class="w-4 h-4 text-indigo-500"></i>
+          <span>2. Nexus Node (3D)</span>
+        </button>
+
+        <button onclick="switchTab('pos')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="pos">
+          <i data-lucide="shopping-cart" class="w-4 h-4 text-emerald-500"></i>
+          <span>3. Punto de Venta (POS)</span>
+        </button>
+
+        <button onclick="switchTab('inventario')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="inventario">
+          <i data-lucide="boxes" class="w-4 h-4 text-amber-500"></i>
+          <span>4. Inventarios & Traslados</span>
+        </button>
+
+        <button onclick="switchTab('caja')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="caja">
+          <i data-lucide="wallet" class="w-4 h-4 text-cyan-500"></i>
+          <span>5. Control de Efectivo</span>
+        </button>
+
+        <button onclick="switchTab('salarios')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="salarios">
+          <i data-lucide="coins" class="w-4 h-4 text-teal-500"></i>
+          <span>6. Salarios & Gamificación</span>
+        </button>
+
+        <button onclick="switchTab('analisis')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="analisis">
+          <i data-lucide="pie-chart" class="w-4 h-4 text-purple-500"></i>
+          <span>7. Análisis P&L (Boceto GPT)</span>
+        </button>
+
+        <button onclick="switchTab('entradas')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="entradas">
+          <i data-lucide="history" class="w-4 h-4 text-blue-500"></i>
+          <span>8. Históricos & Entradas</span>
+        </button>
+
+        <button onclick="switchTab('backlog')" class="nav-tab w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left" data-tab="backlog">
+          <i data-lucide="check-circle-2" class="w-4 h-4 text-rose-500"></i>
+          <span>9. Backlog EXCEL-01..14</span>
+        </button>
+
+        <div class="pt-4 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-400 space-y-2">
+          <div class="font-bold text-slate-500 dark:text-slate-300 uppercase text-[9px]">Archivos Locales</div>
+          <button onclick="copyPath('D:\\mch_crm_full\\docs\\HISTORIAL_EVOLUCION_CRM.md')" class="w-full text-left truncate text-slate-600 dark:text-slate-400 hover:text-brand-600 text-[10px] font-mono flex items-center gap-1">
+            <i data-lucide="copy" class="w-3 h-3"></i> HISTORIAL_CRM.md
+          </button>
+          <button onclick="copyPath('D:\\mch_crm_full\\docs\\CRM_MichuSourcing_Evolucion_Ejecutiva.pdf')" class="w-full text-left truncate text-slate-600 dark:text-slate-400 hover:text-brand-600 text-[10px] font-mono flex items-center gap-1">
+            <i data-lucide="copy" class="w-3 h-3"></i> Presentación.pdf
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- TAB CONTENT CONTAINER -->
+    <main class="flex-1 min-w-0">
+
+      <!-- ============================================================= -->
+      <!-- TAB 1: BRANDING & HEADER BOTÓN POR BOTÓN -->
+      <!-- ============================================================= -->
+      <section id="tab-branding" class="tab-pane space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-pink-600 dark:text-pink-400 uppercase tracking-wider mb-2">
+            <i data-lucide="scan" class="w-4 h-4"></i> Escaneo de Cabecera & Identidad
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">1. Identidad Visual, Logo y Barra Superior (Header)</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Explicación exhaustiva del origen del logo, la paleta corporativa y el funcionamiento exacto de cada icono y botón en el encabezado de la aplicación.
+          </p>
+        </div>
+
+        <!-- 1.1 EL LOGO -->
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border space-y-4">
+          <div class="flex items-center gap-3">
+            <div class="w-12 h-12 rounded-xl bg-pink-100 dark:bg-pink-950 flex items-center justify-center p-1.5 border border-pink-200 dark:border-pink-800">
+              <img src="./assets/logo_miss_chul.png" alt="Logo Real" class="w-full h-full object-contain">
+            </div>
+            <div>
+              <h3 class="text-lg font-bold text-slate-900 dark:text-white">El Logo Real de Miss Chulerías</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400">Origen: <code>D:\J work\Documentos\logo miss chul.png</code></p>
+            </div>
+          </div>
+          
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-800 space-y-2">
+              <span class="font-bold text-slate-900 dark:text-white uppercase text-[10px] tracking-wider text-pink-600 dark:text-pink-400">¿Cuándo y por qué se colocó?</span>
+              <p>Durante la sesión de rediseño editorial de julio de 2026, Yoe exigió descartar logos genéricos o tipografías impersonales. Miss Chulerías es una boutique femenina de accesorios, cosméticos y moda; su identidad visual requería reflejar elegancia, curvas orgánicas y sofisticación con acentos magenta, rosa y fondo blanco puro.</p>
+            </div>
+            <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/50 border border-slate-100 dark:border-slate-800 space-y-2">
+              <span class="font-bold text-slate-900 dark:text-white uppercase text-[10px] tracking-wider text-pink-600 dark:text-pink-400">Regla de Maquetación Canónica</span>
+              <p>El logo debe integrarse sin deformaciones de aspect-ratio tanto en la cabecera web como en los contratos de trabajo oficiales (v7/v8) y en los encabezados de los tickets térmicos y reportes PDF de arqueo.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 1.2 ESCANEO BOTÓN POR BOTÓN DEL HEADER -->
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border space-y-6">
+          <h3 class="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+            <i data-lucide="mouse-pointer-click" class="w-5 h-5 text-brand-600"></i>
+            Escaneo Detallado: ¿Para qué sirve cada botoncito del Header?
+          </h3>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            
+            <!-- SyncButton (Dos flechas en círculo) -->
+            <div class="p-5 rounded-xl border border-brand-200 dark:border-brand-900/50 bg-gradient-to-br from-brand-50/50 to-white dark:from-slate-900 dark:to-slate-950 space-y-3">
+              <div class="flex items-center gap-2">
+                <div class="w-8 h-8 rounded-lg bg-pink-100 dark:bg-pink-900/50 text-pink-600 dark:text-pink-300 flex items-center justify-center">
+                  <i data-lucide="refresh-cw" class="w-4 h-4 animate-spin-slow"></i>
+                </div>
+                <div>
+                  <h4 class="font-bold text-sm text-slate-900 dark:text-white">Las Dos Flechitas en Círculo (`SyncButton.jsx`)</h4>
+                  <span class="text-[10px] font-mono text-slate-500">Componente: offline/components/SyncButton.jsx</span>
+                </div>
+              </div>
+              <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Es el <strong>disparador de sincronización manual offline</strong>. En Cuba, cuando la red parpadea, las vendedoras siguen vendiendo sin interrupción. Las operaciones quedan guardadas en la base de datos local del navegador (<strong>IndexedDB</strong>).
+              </p>
+              <ul class="text-xs text-slate-600 dark:text-slate-300 space-y-1.5 list-disc list-inside">
+                <li><strong>Online:</strong> Las flechas giran y suben los tickets, gastos y devoluciones encoladas. Muestra un check verde con mensaje de éxito.</li>
+                <li><strong>Offline:</strong> Muestra un badge naranja con el número exacto de operaciones pendientes (ej. <code>[3]</code>) indicando que están blindadas en disco local.</li>
+              </ul>
+            </div>
+
+            <!-- Connection Indicator -->
+            <div class="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-3">
+              <div class="flex items-center gap-2">
+                <div class="w-8 h-8 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 dark:text-emerald-300 flex items-center justify-center">
+                  <i data-lucide="wifi" class="w-4 h-4"></i>
+                </div>
+                <div>
+                  <h4 class="font-bold text-sm text-slate-900 dark:text-white">Píldora de Conexión (`ConnectionIndicator.jsx`)</h4>
+                  <span class="text-[10px] font-mono text-slate-500">Hook: hooks/useConnectionStatus.js</span>
+                </div>
+              </div>
+              <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Monitor en tiempo real del estado de red. No se limita a revisar <code>navigator.onLine</code> (que suele mentir en Cuba cuando hay Wi-Fi pero sin salida a internet); realiza pings periódicos al endpoint <code>/api/health</code> del servidor Express.
+              </p>
+              <ul class="text-xs text-slate-600 dark:text-slate-300 space-y-1.5 list-disc list-inside">
+                <li><span class="text-emerald-500 font-bold">Verde "Conectado":</span> Transmisión directa e inmediata con el servidor 3002.</li>
+                <li><span class="text-amber-500 font-bold">Naranja "Modo Local":</span> Conexión perdida; conmuta automáticamente a IndexedDB.</li>
+              </ul>
+            </div>
+
+            <!-- Selector de Inventario -->
+            <div class="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-3">
+              <div class="flex items-center gap-2">
+                <div class="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-300 flex items-center justify-center">
+                  <i data-lucide="store" class="w-4 h-4"></i>
+                </div>
+                <div>
+                  <h4 class="font-bold text-sm text-slate-900 dark:text-white">Selector de Sede / Inventario Activo</h4>
+                  <span class="text-[10px] font-mono text-slate-500">Componente: components/InventorySelector.jsx</span>
+                </div>
+              </div>
+              <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Permite alternar entre los puntos de venta físicos: <strong>MCH 1</strong> (Kiosco 1), <strong>MCH 2</strong> (Kiosco 2) y <strong>ALM</strong> (Almacén Central).
+              </p>
+              <div class="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
+                <strong>Regla de Oro de Yoe:</strong> Si seleccionas <strong>ALM</strong>, el Punto de Venta (POS) se <em>oculta automáticamente</em> porque el almacén central no atiende público; sólo muestra Traslados y Entradas.
+              </div>
+            </div>
+
+            <!-- Botón de Venta Rápida / Contingencia -->
+            <div class="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-3">
+              <div class="flex items-center gap-2">
+                <div class="w-8 h-8 rounded-lg bg-rose-100 dark:bg-rose-900/50 text-rose-600 dark:text-rose-300 flex items-center justify-center">
+                  <i data-lucide="zap-off" class="w-4 h-4"></i>
+                </div>
+                <div>
+                  <h4 class="font-bold text-sm text-slate-900 dark:text-white">¿Dónde quedó el botón "Venta Contingencia"?</h4>
+                  <span class="text-[10px] font-mono text-slate-500">Directiva del 05/09/2026</span>
+                </div>
+              </div>
+              <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Existía un botón prominente para forzar ventas de contingencia cuando un producto estaba en cero en el sistema pero físicamente en estantería.
+              </p>
+              <div class="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-800 dark:text-rose-200">
+                <strong>Decisión de Yoe:</strong> Se eliminó del encabezado para limpiar la vista en pantallas táctiles de tabletas. Ahora la venta en contingencia opera <em>en silencio</em> al añadir un producto sin stock disponible.
+              </div>
+            </div>
+
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 2: NEXUS NODE & GESTIÓN VISUAL 3D -->
+      <!-- ============================================================= -->
+      <section id="tab-nexus" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase tracking-wider mb-2">
+            <i data-lucide="network" class="w-4 h-4"></i> Canvas Nodal 3D
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">2. Nexus Node: Control de Arquitectura y Permisos</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Inspirado en el software de modelado 3D como <strong>3ds Max</strong>, Nexus Node representa visualmente la empresa, las sedes, los almacenes y el personal como nodos interconectados por cables de datos.
+          </p>
+        </div>
+
+        <!-- Screenshot real de Nexus -->
+        <div class="glass-card rounded-2xl p-4 border">
+          <div class="screenshot-frame" onclick="openLightbox('./assets/nexus_manager.png', 'Nexus Node Manager — Canvas Interactivo')">
+            <img src="./assets/nexus_manager.png" alt="Nexus Manager Screenshot" class="w-full h-auto object-cover rounded-xl">
+          </div>
+          <div class="text-center text-xs text-slate-400 mt-2">Haz clic sobre la imagen para ampliar el canvas real de Nexus Node</div>
+        </div>
+
+        <!-- Mecánica de Conexiones -->
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div class="glass-card rounded-xl p-5 border space-y-2">
+            <div class="text-xs font-bold text-indigo-600 dark:text-indigo-400 uppercase">Conexión de Cables</div>
+            <p class="text-xs text-slate-600 dark:text-slate-300">Arrastrar el conector de salida (<code>output</code>) de un usuario hacia el puerto de entrada (<code>input</code>) de una sede establece el enlace y otorga el permiso <code>authorized_to_work</code>.</p>
+          </div>
+          <div class="glass-card rounded-xl p-5 border space-y-2">
+            <div class="text-xs font-bold text-amber-600 dark:text-amber-400 uppercase">Desconexión al Vacío</div>
+            <p class="text-xs text-slate-600 dark:text-slate-300">Arrastrar un cable hacia un espacio vacío desconecta el vínculo de inmediato y desactiva la autorización de trabajo del empleado en ese quiosco.</p>
+          </div>
+          <div class="glass-card rounded-xl p-5 border space-y-2">
+            <div class="text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase">Escala de Grises vs Color</div>
+            <p class="text-xs text-slate-600 dark:text-slate-300">Los usuarios recién creados o en espera de primer acceso se muestran en <strong>blanco y negro</strong>. Al loguearse por primera vez pasan a <strong>color brillante</strong>.</p>
+          </div>
+        </div>
+
+        <!-- Estado: Qué debe hacer vs Qué hace hoy -->
+        <div class="glass-card rounded-2xl p-6 border space-y-4">
+          <h3 class="font-bold text-base text-slate-900 dark:text-white">Estado de Madurez de Nexus Node</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+            <div class="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-2">
+              <span class="font-bold text-emerald-700 dark:text-emerald-300 uppercase text-[10px]">✅ Lo que YA está funcionando</span>
+              <ul class="list-disc list-inside space-y-1 text-slate-600 dark:text-slate-300">
+                <li>Renderizado del canvas con zoom, paneo y líneas bezier de conexión.</li>
+                <li>Persistencia de coordenadas y enlaces en base de datos.</li>
+                <li>Soft-delete: eliminar un nodo lo envía a archivados sin borrarlo físicamente.</li>
+                <li>Canvas al 100% de altura sin huecos en blanco.</li>
+              </ul>
+            </div>
+            <div class="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-2">
+              <span class="font-bold text-amber-700 dark:text-amber-300 uppercase text-[10px]">⚠️ Lo que le falta (En Backlog)</span>
+              <ul class="list-disc list-inside space-y-1 text-slate-600 dark:text-slate-300">
+                <li>Asistente interactivo: al reactivar un usuario desde la tabla clásica de Usuarios, preguntar "¿A qué sede asignar?" y enlazar el nodo automáticamente sin abrir el canvas.</li>
+                <li>Hard-delete definitivo con clave de confirmación desde la papelera de archivados.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 3: POS AL DETALLE (TUTORIAL COMPLETO) -->
+      <!-- ============================================================= -->
+      <section id="tab-pos" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider mb-2">
+            <i data-lucide="shopping-bag" class="w-4 h-4"></i> Manual Operativo
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">3. Punto de Venta (POS): Tutorial de Pantalla Completa</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Guía paso a paso de la pantalla principal de facturación utilizada en los quioscos MCH 1 y MCH 2.
+          </p>
+        </div>
+
+        <!-- Screenshot real del POS -->
+        <div class="glass-card rounded-2xl p-4 border">
+          <div class="screenshot-frame" onclick="openLightbox('./assets/pos_kiosco.png', 'Punto de Venta POS — Kiosco MCH 1')">
+            <img src="./assets/pos_kiosco.png" alt="POS Screenshot" class="w-full h-auto object-cover rounded-xl">
+          </div>
+          <div class="text-center text-xs text-slate-400 mt-2">Haz clic para ver en detalle la grilla de productos, el carrito y el panel de cobro</div>
+        </div>
+
+        <!-- Zonas del POS -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div class="glass-card rounded-xl p-5 border space-y-3">
+            <h4 class="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-2">
+              <i data-lucide="layout-grid" class="w-4 h-4 text-emerald-500"></i>
+              Panel Izquierdo: Catálogo y Buscador Offline
+            </h4>
+            <ul class="text-xs text-slate-600 dark:text-slate-300 space-y-2">
+              <li><strong>Buscador Reactivo (`SearchDropdown.jsx`):</strong> Escribir nombre, SKU o escanear código de barras. Busca en memoria local sin depender de red.</li>
+              <li><strong>Tarjetas de Producto:</strong> Muestran fotografía, precio de venta redondeado a centenas (ej. $3,400 CUP), badge de existencias y etiqueta de categoría.</li>
+              <li><strong>Feedback de Agotado:</strong> Si el producto llega a 0 existencias, se resalta con aviso pero permite venta contingencia si la mercadería física está en mostrador.</li>
+            </ul>
+          </div>
+
+          <div class="glass-card rounded-xl p-5 border space-y-3">
+            <h4 class="font-bold text-slate-900 dark:text-white text-sm flex items-center gap-2">
+              <i data-lucide="receipt" class="w-4 h-4 text-emerald-500"></i>
+              Panel Derecho: Carrito y Tickets en Espera
+            </h4>
+            <ul class="text-xs text-slate-600 dark:text-slate-300 space-y-2">
+              <li><strong>Tickets Temporales en Pestañas:</strong> Si un cliente duda, la cajera abre una nueva pestaña de ticket para cobrarle a la siguiente persona sin perder los productos agregados del anterior.</li>
+              <li><strong>Descuentos y Ajustes:</strong> Permitido sólo si el usuario tiene permiso <code>pos_discounts</code> en su rol.</li>
+              <li><strong>Botón de Cobro Deslizable (`SwipeToConfirm.jsx`):</strong> Evita dobles pulsaciones involuntarias. Al completarse, lanza una ráfaga de 12 chispas (`BurstFeedback.jsx`).</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 4: INVENTARIOS & TRASLADOS -->
+      <!-- ============================================================= -->
+      <section id="tab-inventario" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-amber-600 dark:text-amber-400 uppercase tracking-wider mb-2">
+            <i data-lucide="truck" class="w-4 h-4"></i> Cadena de Suministro
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">4. Inventarios, Almacén Central y Traslados</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Cómo se gestiona el stock físico entre el Almacén central mayorista y los quioscos minoristas.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div class="glass-card rounded-xl p-4 border">
+            <div class="screenshot-frame" onclick="openLightbox('./assets/inventario.png', 'Módulo de Inventario de Productos')">
+              <img src="./assets/inventario.png" alt="Inventario Screenshot" class="w-full h-auto object-cover rounded-xl">
+            </div>
+            <div class="text-center text-xs text-slate-400 mt-2">Catálogo de Productos y Existencias</div>
+          </div>
+
+          <div class="glass-card rounded-xl p-4 border">
+            <div class="screenshot-frame" onclick="openLightbox('./assets/traslados.png', 'Historial de Traslados en Acordeón')">
+              <img src="./assets/traslados.png" alt="Traslados Screenshot" class="w-full h-auto object-cover rounded-xl">
+            </div>
+            <div class="text-center text-xs text-slate-400 mt-2">Acordeón Desplegable de Traslados</div>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-2xl p-6 border space-y-3">
+          <h3 class="font-bold text-base text-slate-900 dark:text-white">Reglas Críticas de Traslado</h3>
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 dark:text-slate-300">
+            <div class="p-3 bg-slate-50 dark:bg-slate-900/50 rounded-xl border">
+              <strong>1. Acordeón con Foto y SKU:</strong> Cada fila en `/historial/traslados` se despliega al clic mostrando la imagen del producto, SKU, unidades y precio de costo para cotejo visual.
+            </div>
+            <div class="p-3 bg-slate-50 dark:bg-slate-900/50 rounded-xl border">
+              <strong>2. Reversión Controlada:</strong> Si un traslado se envió por error, el Dueño o Administrador pueden revertirlo con `TransferReversalModal.jsx` reintegrando el stock al origen.
+            </div>
+            <div class="p-3 bg-slate-50 dark:bg-slate-900/50 rounded-xl border">
+              <strong>3. Separación MCH vs M&R:</strong> Los artículos de ambas firmas viajan juntos pero no mezclan sus números de SKU ni sus inventarios contables.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 5: CAJA & ARQUEO FINANCIERO -->
+      <!-- ============================================================= -->
+      <section id="tab-caja" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-cyan-600 dark:text-cyan-400 uppercase tracking-wider mb-2">
+            <i data-lucide="calculator" class="w-4 h-4"></i> Tesorería y Flujo de Fondos
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">5. Control de Efectivo y Cierre Matemático</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Arqueo financiero inmutable, pestañas duales MCH/M&R y custodia de divisas con el banquero en el exterior.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4 border">
+          <div class="screenshot-frame" onclick="openLightbox('./assets/control_efectivo.png', 'Control de Efectivo — Pestañas MCH y M&R')">
+            <img src="./assets/control_efectivo.png" alt="Control Efectivo Screenshot" class="w-full h-auto object-cover rounded-xl">
+          </div>
+          <div class="text-center text-xs text-slate-400 mt-2">Página `/control-efectivo` con pestañas separadas por empresa</div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs text-slate-600 dark:text-slate-300">
+          <div class="glass-card rounded-xl p-5 border space-y-3">
+            <h4 class="font-bold text-slate-900 dark:text-white text-sm">Fórmula Matemática del Arqueo</h4>
+            <p class="font-mono bg-slate-100 dark:bg-slate-900 p-2.5 rounded-lg text-[11px] text-brand-600 dark:text-brand-400">
+              Efectivo Teórico = Fondo Inicial + Inyecciones + Ventas Efectivo - Gastos Efectivo - Devoluciones Efectivo - Compras Divisas
+            </p>
+            <p><strong>Regla Innegociable:</strong> El total es calculado por el sistema; las cajeras jamás pueden sobreescribir este monto para ocultar sobrantes o faltantes.</p>
+          </div>
+
+          <div class="glass-card rounded-xl p-5 border space-y-3">
+            <h4 class="font-bold text-slate-900 dark:text-white text-sm">Entrega de Divisas a Banquero (EXCEL-10)</h4>
+            <p>Dictado hoy por Yoe: la administradora acumula los dólares comprados en efectivo. Al superar los $500 o $1,000 USD, se entregan a un banquero que traslada los fondos fuera de Cuba.</p>
+            <div class="flex gap-2">
+              <span class="px-2 py-1 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold text-[10px]">USD en Caja Admin</span>
+              <span class="px-2 py-1 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-bold text-[10px]">USD en Banquero Exterior</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 6: SALARIOS & GAMIFICACIÓN -->
+      <!-- ============================================================= -->
+      <section id="tab-salarios" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-teal-600 dark:text-teal-400 uppercase tracking-wider mb-2">
+            <i data-lucide="award" class="w-4 h-4"></i> Compensación y Gamificación
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">6. Salarios, Redondeo a 100 y Sistema de Bonos</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Comisiones sobre ganancia real, redondeo monetario obligatorio a centenas y estímulos visuales tipo videojuego.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4 border">
+          <div class="screenshot-frame" onclick="openLightbox('./assets/historial_salarios.png', 'Historial de Salarios Pagados')">
+            <img src="./assets/historial_salarios.png" alt="Historial Salarios" class="w-full h-auto object-cover rounded-xl">
+          </div>
+          <div class="text-center text-xs text-slate-400 mt-2">Pestaña recién completada hoy (branch excel-01-salarios)</div>
+        </div>
+
+        <!-- Gamificación Interactive Sandbox -->
+        <div class="glass-card rounded-2xl p-6 border bg-gradient-to-br from-pink-50/50 to-white dark:from-slate-900 dark:to-slate-950 space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="font-bold text-base text-slate-900 dark:text-white">Simulador de Gamificación (Audio 18:02:35)</h3>
+              <p class="text-xs text-slate-500">Haz clic en el botón para experimentar el efecto de partículas y estímulo dictado por Yoe.</p>
+            </div>
+            <button onclick="simulateMilestone()" class="px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 text-white font-bold text-xs shadow-md transition active:scale-95 flex items-center gap-2">
+              <i data-lucide="trophy" class="w-4 h-4"></i>
+              Disparar Hito de 30,000 CUP
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs text-slate-600 dark:text-slate-300">
+            <div class="p-4 bg-white dark:bg-slate-900 rounded-xl border">
+              <strong>Hito Vendedora:</strong> Al alcanzar $30,000 CUP en ventas durante el turno $ightarrow$ Bono automático de $+1,000$ CUP a su salario. Salario en texto más grande y vistoso al cerrar.
+            </div>
+            <div class="p-4 bg-white dark:bg-slate-900 rounded-xl border">
+              <strong>Hito Administradora:</strong> Al alcanzar $40,000 CUP acumulados en el mes $ightarrow$ Bono de administración con alerta sonora y campana mejorada.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 7: ANÁLISIS FINANCIERO (BOCETO GPT) -->
+      <!-- ============================================================= -->
+      <section id="tab-analisis" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-purple-600 dark:text-purple-400 uppercase tracking-wider mb-2">
+            <i data-lucide="line-chart" class="w-4 h-4"></i> Inteligencia de Negocios
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">7. Tablero de Análisis y P&L On-The-Fly</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Reemplazo de la vista insípida previa por un tablero estadístico visual de alto impacto basado en el boceto aprobado de ChatGPT.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4 border">
+          <div class="screenshot-frame" onclick="openLightbox('./assets/analisis.png', 'Pestaña de Análisis — Boceto GPT')">
+            <img src="./assets/analisis.png" alt="Análisis Screenshot" class="w-full h-auto object-cover rounded-xl">
+          </div>
+          <div class="text-center text-xs text-slate-400 mt-2">Página `/analisis` con datos reales calculados en tiempo real</div>
+        </div>
+
+        <!-- Interactive Charts Grid (Pasteles y Barras) -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div class="glass-card rounded-xl p-5 border space-y-3">
+            <h4 class="font-bold text-slate-900 dark:text-white text-xs uppercase tracking-wider text-purple-600 flex items-center gap-2">
+              <i data-lucide="pie-chart" class="w-4 h-4"></i> Distribución de Inventario Valorizado (~$12M CUP)
+            </h4>
+            <div class="h-56 w-full flex items-center justify-center">
+              <canvas id="inventoryPieChart"></canvas>
+            </div>
+          </div>
+
+          <div class="glass-card rounded-xl p-5 border space-y-3">
+            <h4 class="font-bold text-slate-900 dark:text-white text-xs uppercase tracking-wider text-purple-600 flex items-center gap-2">
+              <i data-lucide="pie-chart" class="w-4 h-4"></i> Métodos de Cobro en Mostrador
+            </h4>
+            <div class="h-56 w-full flex items-center justify-center">
+              <canvas id="paymentsPieChart"></canvas>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 8: HISTÓRICOS & ENTRADAS VIEJAS -->
+      <!-- ============================================================= -->
+      <section id="tab-entradas" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 dark:text-blue-400 uppercase tracking-wider mb-2">
+            <i data-lucide="archive" class="w-4 h-4"></i> Migración e Integración
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">8. Históricos y Sistema de Entradas Viejas</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Instrucción dictada hoy a las 18:29 para integrar el histórico de <code>entradas.bat</code> en el CRM sin alterar las existencias de almacén.
+          </p>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4 border">
+          <div class="screenshot-frame" onclick="openLightbox('./assets/historial_ventas.png', 'Historial de Ventas Completo')">
+            <img src="./assets/historial_ventas.png" alt="Historial Ventas" class="w-full h-auto object-cover rounded-xl">
+          </div>
+          <div class="text-center text-xs text-slate-400 mt-2">Historial de Ventas y Tickets emitidos</div>
+        </div>
+
+        <div class="glass-card rounded-2xl p-6 border space-y-4">
+          <h3 class="font-bold text-base text-slate-900 dark:text-white">Lógica de Migración Exigida por Yoe (18:29)</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <div class="p-4 bg-slate-50 dark:bg-slate-900/50 rounded-xl border space-y-2">
+              <span class="font-bold text-blue-600 dark:text-blue-400 uppercase text-[10px]">No duplicar existencias</span>
+              <p>El inventario físico del almacén ya se encuentra cuadrado. Importar las entradas anteriores debe hacerse como <strong>documentos históricos</strong> sin disparar aumentos en la columna <code>stock</code> de productos.</p>
+            </div>
+            <div class="p-4 bg-slate-50 dark:bg-slate-900/50 rounded-xl border space-y-2">
+              <span class="font-bold text-blue-600 dark:text-blue-400 uppercase text-[10px]">Protección contra stock negativo</span>
+              <p>Si se edita una entrada antigua (ej. cambiar 15 unidades por 14) habiéndose vendido ya las 15 unidades, el sistema debe alertar: <em>"Ya vendiste 15 de estos productos, no puedes poner que entraron 14"</em>.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================================================= -->
+      <!-- TAB 9: BACKLOG EXCEL-01..14 & KANBAN VIVO -->
+      <!-- ============================================================= -->
+      <section id="tab-backlog" class="tab-pane hidden space-y-8 animate-fade-in">
+        <div class="glass-card rounded-2xl p-6 sm:p-8 border shadow-sm">
+          <div class="inline-flex items-center gap-1.5 text-xs font-bold text-rose-600 dark:text-rose-400 uppercase tracking-wider mb-2">
+            <i data-lucide="check-square" class="w-4 h-4"></i> Hoja de Ruta Activa
+          </div>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">9. Estado del Backlog EXCEL-01 a EXCEL-14</h2>
+          <p class="text-sm text-slate-600 dark:text-slate-300 mt-2 leading-relaxed">
+            Seguimiento de las tareas dictadas hoy para completar la migración de las tres hojas de cálculo hacia el CRM.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+          
+          <!-- Columna 1: Terminado -->
+          <div class="space-y-4">
+            <div class="flex items-center justify-between pb-2 border-b-2 border-emerald-500">
+              <span class="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">✅ Completado en Branch</span>
+              <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700">2</span>
+            </div>
+            
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-01</span>
+                <span class="badge-pill bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">excel-01-salarios</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Historial de Salarios</h4>
+              <p class="text-[11px] text-slate-500">Pestaña en Historiales con fecha, trabajador, monto, método y redondeo a centenas.</p>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-04</span>
+                <span class="badge-pill bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">excel-04-etiquetas</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Etiquetas de Productos</h4>
+              <p class="text-[11px] text-slate-500">Tabla <code>product_tags</code>, etiqueta "Misceláneas" por defecto y selector en alta.</p>
+            </div>
+          </div>
+
+          <!-- Columna 2: Prioridad Inmediata -->
+          <div class="space-y-4">
+            <div class="flex items-center justify-between pb-2 border-b-2 border-amber-500">
+              <span class="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">🔥 Prioridad Inmediata</span>
+              <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-700">3</span>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-02</span>
+                <span class="badge-pill bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300">Prioridad Alta</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Historial Compra Divisas</h4>
+              <p class="text-[11px] text-slate-500">Unificar registro global de compras de divisas para toda la empresa.</p>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-03..06</span>
+                <span class="badge-pill bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300">Prioridad Alta</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Aumentos Masivos de Precios</h4>
+              <p class="text-[11px] text-slate-500">Modo de incremento/rebaja porcentual masiva con redondeo obligatorio a 100.</p>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-07..10</span>
+                <span class="badge-pill bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300">Prioridad Alta</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Cierre Admin & Banquero</h4>
+              <p class="text-[11px] text-slate-500">Cierre mensual de administración y registro de entrega de divisas a custodio.</p>
+            </div>
+          </div>
+
+          <!-- Columna 3: En Agenda -->
+          <div class="space-y-4">
+            <div class="flex items-center justify-between pb-2 border-b-2 border-slate-400">
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Planificado / UI</span>
+              <span class="text-xs font-bold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700">3</span>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-12</span>
+                <span class="badge-pill bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">Gamificación</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Sonido & Bonos (30k/40k)</h4>
+              <p class="text-[11px] text-slate-500">Integración de efectos de sonido y panel de configuración de bonos.</p>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">EXCEL-14</span>
+                <span class="badge-pill bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">Diseño</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Rediseño Fiel Boceto GPT</h4>
+              <p class="text-[11px] text-slate-500">Alinear tarjetas y tipografía de `/analisis` con la imagen aprobada.</p>
+            </div>
+
+            <div class="glass-card rounded-xl p-4 border space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-bold text-xs font-mono text-slate-900 dark:text-white">ENTRADAS</span>
+                <span class="badge-pill bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300">Nueva</span>
+              </div>
+              <h4 class="font-bold text-xs text-slate-900 dark:text-white">Migración Entradas Viejas</h4>
+              <p class="text-[11px] text-slate-500">Importar base de <code>entradas.bat</code> a histórico sin inflar existencias.</p>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- LIGHTBOX MODAL FOR SCREENSHOTS -->
+  <div id="imageLightbox" class="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md hidden items-center justify-center p-4" onclick="closeLightbox()">
+    <div class="max-w-6xl w-full bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-2xl relative" onclick="event.stopPropagation()">
+      <div class="p-4 border-b border-slate-800 flex items-center justify-between">
+        <h3 id="lightboxTitle" class="font-bold text-white text-sm"></h3>
+        <button onclick="closeLightbox()" class="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <div class="p-2 max-h-[80vh] overflow-auto flex items-center justify-center bg-black/40">
+        <img id="lightboxImg" src="" alt="Captura ampliada" class="max-w-full h-auto rounded-lg shadow-lg">
+      </div>
+    </div>
+  </div>
+
+  <!-- FLOATING TOAST -->
+  <div id="portalToast" class="fixed bottom-6 right-6 z-50 transform translate-y-20 opacity-0 transition-all duration-300 pointer-events-none bg-slate-900 text-white text-xs font-semibold px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2 border border-slate-700">
+    <i data-lucide="check-circle" class="w-4 h-4 text-pink-400"></i>
+    <span id="portalToastText">Notificación</span>
+  </div>
+
+  <!-- JAVASCRIPT LOGIC -->
+  <script>
+    lucide.createIcons();
+
+    // Dark Mode Toggle
+    const themeToggleBtn = document.getElementById('themeToggle');
+    const htmlEl = document.documentElement;
+
+    if (localStorage.theme === 'dark' || (!('theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+      htmlEl.classList.add('dark');
+    } else {
+      htmlEl.classList.remove('dark');
+    }
+
+    themeToggleBtn.addEventListener('click', () => {
+      htmlEl.classList.toggle('dark');
+      localStorage.theme = htmlEl.classList.contains('dark') ? 'dark' : 'light';
+    });
+
+    // Tab Navigation
+    function switchTab(tabId) {
+      document.querySelectorAll('.tab-pane').forEach(pane => pane.classList.add('hidden'));
+      document.querySelectorAll('.nav-tab').forEach(btn => {
+        btn.classList.remove('bg-pink-50', 'dark:bg-pink-950/40', 'text-pink-600', 'dark:text-pink-400', 'border-l-4', 'border-pink-500');
+      });
+
+      const targetPane = document.getElementById('tab-' + tabId);
+      if (targetPane) targetPane.classList.remove('hidden');
+
+      const activeBtn = document.querySelector(`[data-tab="${tabId}"]`);
+      if (activeBtn) {
+        activeBtn.classList.add('bg-pink-50', 'dark:bg-pink-950/40', 'text-pink-600', 'dark:text-pink-400', 'border-l-4', 'border-pink-500');
+      }
+
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    // Lightbox Modal
+    function openLightbox(src, title) {
+      document.getElementById('lightboxImg').src = src;
+      document.getElementById('lightboxTitle').textContent = title;
+      const modal = document.getElementById('imageLightbox');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeLightbox() {
+      const modal = document.getElementById('imageLightbox');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    // Gamification Simulator (Audio 18:02:35)
+    function simulateMilestone() {
+      confetti({
+        particleCount: 100,
+        spread: 80,
+        origin: { y: 0.6 },
+        colors: ['#ec4899', '#10b981', '#0ea5e9', '#f59e0b']
+      });
+
+      showToast("🎉 ¡HITO DE VENTAS ALCANZADO! 30,000 CUP &rarr; Bono de +1,000 CUP para la vendedora.");
+    }
+
+    function copyPath(text) {
+      navigator.clipboard.writeText(text).then(() => {
+        showToast("Ruta copiada al portapapeles: " + text);
+      });
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById('portalToast');
+      const text = document.getElementById('portalToastText');
+      text.innerHTML = msg;
+      toast.classList.remove('translate-y-20', 'opacity-0');
+      toast.classList.add('translate-y-0', 'opacity-100');
+
+      setTimeout(() => {
+        toast.classList.add('translate-y-20', 'opacity-0');
+        toast.classList.remove('translate-y-0', 'opacity-100');
+      }, 4000);
+    }
+
+    // Initialize Chart.js Pasteles
+    const pieCtx1 = document.getElementById('inventoryPieChart')?.getContext('2d');
+    if (pieCtx1) {
+      new Chart(pieCtx1, {
+        type: 'doughnut',
+        data: {
+          labels: ['MCH 1 (Kiosco)', 'MCH 2 (Kiosco)', 'Almacén Central (alm)'],
+          datasets: [{
+            data: [3800000, 4900000, 3300000],
+            backgroundColor: ['#ec4899', '#6366f1', '#10b981'],
+            borderWidth: 0
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { position: 'bottom', labels: { font: { family: 'Plus Jakarta Sans', size: 10 }, color: '#94a3b8' } }
+          }
+        }
+      });
+    }
+
+    const pieCtx2 = document.getElementById('paymentsPieChart')?.getContext('2d');
+    if (pieCtx2) {
+      new Chart(pieCtx2, {
+        type: 'pie',
+        data: {
+          labels: ['Efectivo (CUP)', 'Transferencia (EnZona/TM)', 'Compras Divisas (USD/EUR)'],
+          datasets: [{
+            data: [68, 24, 8],
+            backgroundColor: ['#10b981', '#0ea5e9', '#f59e0b'],
+            borderWidth: 0
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { position: 'bottom', labels: { font: { family: 'Plus Jakarta Sans', size: 10 }, color: '#94a3b8' } }
+          }
+        }
+      });
+    }
+  </script>
+</body>
+</html>
