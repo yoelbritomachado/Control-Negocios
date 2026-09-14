@@ -3238,6 +3238,73 @@ app.get('/api/wages/history', checkAdmin, (req, res) => {
     }
 });
 
+// EXCEL-02: GET /api/history/currency-purchases?from=&to=&currency=USD&user=nombre
+// Historial global de compras de divisas (regla de negocio: las divisas son GLOBALES,
+// un solo registro por empresa completa, NO separadas MCH vs M&R). Solo Dueño/Admin.
+app.get('/api/history/currency-purchases', checkAdmin, (req, res) => {
+    try {
+        const { from, to, currency, user, status } = req.query;
+        const conditions = [];
+        const params = [];
+        if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+            conditions.push("cp.date >= ?");
+            params.push(`${from} 00:00:00`);
+        }
+        if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+            conditions.push("cp.date <= ?");
+            params.push(`${to} 23:59:59`);
+        }
+        if (currency && String(currency).trim() !== '' && String(currency).toLowerCase() !== 'all') {
+            conditions.push("cp.currency = ?");
+            params.push(String(currency).trim().toUpperCase());
+        }
+        if (user && String(user).trim() !== '') {
+            conditions.push("u.username LIKE ?");
+            params.push(`%${String(user).trim()}%`);
+        }
+        if (status && String(status).trim() !== '' && String(status).toLowerCase() !== 'all') {
+            conditions.push("cp.status = ?");
+            params.push(String(status).trim());
+        }
+        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const rows = db.prepare(`
+            SELECT cp.id, cp.session_id, cp.user_id, cp.currency, cp.amount_divisas,
+                   cp.cost_per_divisa, cp.amount_mn, cp.payment_method, cp.date,
+                   cp.status, cp.reason,
+                   u.username AS purchased_by
+            FROM currency_purchases cp
+            LEFT JOIN users u ON u.id = cp.user_id
+            ${where}
+            ORDER BY cp.date DESC
+            LIMIT 1000
+        `).all(...params);
+        const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        const byCurrency = {};
+        let totalMn = 0;
+        for (const r of rows) {
+            r.amount_divisas = r2v(r.amount_divisas);
+            r.cost_per_divisa = r2v(r.cost_per_divisa);
+            r.amount_mn = r2v(r.amount_mn);
+            if (r.status !== 'rejected' && r.status !== 'deleted') {
+                totalMn = r2v(totalMn + r.amount_mn);
+                const c = r.currency || 'USD';
+                byCurrency[c] = r2v((byCurrency[c] || 0) + r.amount_divisas);
+            }
+        }
+        res.json({
+            success: true,
+            count: rows.length,
+            total_mn: totalMn,
+            by_currency: byCurrency,
+            business: 'Global',
+            purchases: rows
+        });
+    } catch (e) {
+        logError("Get Currency Purchases History", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 // --- NOTIFICATIONS ENDPOINTS ---
 
 // Get notifications for current user
@@ -3787,7 +3854,7 @@ app.get('/api/sessions/available-cash', authenticate, (req, res) => {
 // Register currency purchase (compra de divisas) - descuenta del efectivo del turno
 app.post('/api/currency-purchase', authenticate, (req, res) => {
     try {
-        const { amount_divisas, cost_per_divisa, currency, payment_method } = req.body;
+        const { amount_divisas, cost_per_divisa, currency, payment_method, reason } = req.body;
         const userId = req.user.id;
         const amountDivisas = parseFloat(amount_divisas) || 0;
         const unitCost = parseFloat(cost_per_divisa) || 0;
@@ -3813,9 +3880,9 @@ app.post('/api/currency-purchase', authenticate, (req, res) => {
 
         const nowIso = new Date().toISOString();
         const info = db.prepare(`
-            INSERT INTO currency_purchases (session_id, user_id, currency, amount_divisas, cost_per_divisa, amount_mn, payment_method, date, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review')
-        `).run(session.id, userId, currency || 'USD', amountDivisas, unitCost, totalMn, payment_method || 'cash', nowIso);
+            INSERT INTO currency_purchases (session_id, user_id, currency, amount_divisas, cost_per_divisa, amount_mn, payment_method, date, status, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
+        `).run(session.id, userId, currency || 'USD', amountDivisas, unitCost, totalMn, payment_method || 'cash', nowIso, (reason && String(reason).trim()) || null);
 
         // Notify admins
         const admins = db.prepare("SELECT id FROM users WHERE role = 'admin' OR role = 'owner'").all();
@@ -5375,7 +5442,14 @@ db.exec(`
   )
 `);
 
-// Cash Injections table (aportes de dinero al turno, separados de ventas)
+// EXCEL-02: migración idempotente — campo libre descripción/razón para compras de divisas
+{
+    const cpCols = db.prepare("PRAGMA table_info(currency_purchases)").all().map(c => c.name);
+    if (!cpCols.includes('reason')) {
+        db.exec("ALTER TABLE currency_purchases ADD COLUMN reason TEXT");
+        console.log("Migrated currency_purchases: added 'reason' column.");
+    }
+}
 console.log("Creating cash_injections table...");
 db.exec(`
   CREATE TABLE IF NOT EXISTS cash_injections (
@@ -9743,6 +9817,17 @@ app.get('/api/analysis', authenticate, (req, res) => {
         // --- COMPRAS DE DIVISAS (salida de MN a cambio de divisas; referencia) ---
         const cp = db.prepare(`SELECT COALESCE(SUM(amount_mn),0) AS mn, COALESCE(SUM(amount_divisas),0) AS div
             FROM currency_purchases WHERE date >= ? AND date <= ?`).get(start, end);
+        // EXCEL-02: desglose por moneda comprada (USD/EUR/MXN) en el período
+        const cpByCurrency = {};
+        db.prepare(`SELECT currency, COALESCE(SUM(amount_mn),0) AS mn, COALESCE(SUM(amount_divisas),0) AS divisas
+            FROM currency_purchases WHERE date >= ? AND date <= ? GROUP BY currency`).all(start, end)
+            .forEach(r => {
+                const c = String(r.currency || 'USD').toUpperCase();
+                cpByCurrency[c] = {
+                    mn: Math.round((Number(r.mn) || 0) * 100) / 100,
+                    divisas: Math.round((Number(r.divisas) || 0) * 100) / 100
+                };
+            });
 
         // --- ENTREGAS DE EFECTIVO e INGRESOS EXTERNOS (información) ---
         let entregas = { mn: 0, usd: 0, eur: 0 };
@@ -9882,7 +9967,7 @@ app.get('/api/analysis', authenticate, (req, res) => {
                         salarios_por_negocio: salariosPorNegocio,
                         mermas,
                         rebajas, aumentos,
-            currency_purchases: { mn_out: cp?.mn || 0, divisas_in: cp?.divisas_in || 0 },
+            currency_purchases: { mn_out: cp?.mn || 0, divisas_in: cp?.divisas || 0, by_currency: cpByCurrency, business: 'Global' },
             entregas,
             ingresos_externos: ingresosExternos,
             pl: {
@@ -11350,6 +11435,31 @@ app.get('/api/logs', authenticate, requireAdmin, (req, res) => {
 
 // ENTRADAS como documento histórico (routes)
 require('./entry_docs')({ db, app, logError, authenticate, requireEditor });
+
+// --- MIGRACIÓN EXCEL-03: price_batches (cabecera de lote para idempotencia) ---
+try {
+    const pcCols = db.prepare("PRAGMA table_info(price_changes)").all().map(c => c.name);
+    if (!pcCols.includes('batch_id')) {
+        db.exec("ALTER TABLE price_changes ADD COLUMN batch_id TEXT");
+        console.log("Migración EXCEL-03: columna batch_id agregada a price_changes");
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS price_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT UNIQUE,
+        date TEXT,
+        user TEXT,
+        percent REAL,
+        mode TEXT,
+        group_desc TEXT,
+        affected INTEGER,
+        note TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log("Migración EXCEL-03: tabla price_batches verificada/creada");
+} catch (e) { console.warn("Migración EXCEL-03 (price_batches):", e.message); }
+
+// EXCEL-03: Aumentos y rebajas de precios MASIVOS (routes)
+require('./routes_prices_bulk')({ db, app, logError, authenticate, requireAdmin });
 
 // Start Server
 app.listen(port, () => {
