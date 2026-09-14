@@ -200,7 +200,7 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
             // 6) Compras de divisas: mn sale / usd+eur entran
             if (bag === 'mn' || bag === 'usd' || bag === 'eur') {
                 const rows = db.prepare(`
-                    SELECT cp.date, cp.currency, cp.amount_mn, cp.amount_divisas, cp.rate, ss.inventory_id, cp.user_id
+                    SELECT cp.date, cp.currency, cp.amount_mn, cp.amount_divisas, ss.inventory_id, cp.user_id
                     FROM currency_purchases cp
                     LEFT JOIN sales_sessions ss ON ss.id = cp.session_id
                     LEFT JOIN users u ON u.id = cp.user_id
@@ -212,7 +212,7 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                         : (String(r.currency).toUpperCase() === bag.toUpperCase() ? (r.amount_divisas || 0) : 0);
                     if (amt === 0) return;
                     push(r.date, 'compra_divisas', amt,
-                        `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.amount_mn} MN → ${r.amount_divisas} ${r.currency}${r.rate ? ` (tasa ${r.rate})` : ''}`);
+                        `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.amount_mn} MN → ${r.amount_divisas} ${r.currency}`);
                 });
             }
 
