@@ -4218,6 +4218,26 @@ function computeBags(db, startIso, endIso, inventoryId) {
     const cpUsdB = cpB.find(r => r.currency === 'USD') || { mn: 0, divisas: 0 };
     const cpEurB = cpB.find(r => r.currency === 'EUR') || { mn: 0, divisas: 0 };
 
+    // EXCEL-09: pagos al administrador (source='admin_period') ya PAGADOS en el período
+    // son un EGRESO real de caja en la moneda elegida (mn → bolsa MN, usd → bolsa USD, NO MN).
+    // Atribuidos por el negocio del admin pagado (users.inventory_id → businessOfInventory).
+    let admPayP = { mn: 0, usd: 0 };
+    try {
+        const admRows = db.prepare(`
+            SELECT COALESCE(wp.currency, 'mn') AS currency, COALESCE(SUM(wp.amount), 0) AS t
+            FROM wage_payments wp
+            JOIN users u ON u.id = wp.user_id
+            WHERE wp.source = 'admin_period' AND wp.status = 'paid'
+              AND COALESCE(wp.paid_at, wp.requested_at) >= ? ${endIso ? "AND COALESCE(wp.paid_at, wp.requested_at) <= ?" : ""}
+              ${hasInv ? `AND u.inventory_id IN (${invPlaceholder})` : ''}
+            GROUP BY wp.currency
+        `).all(...(endIso ? [startIso, endIso, ...invParam] : [startIso, ...invParam]));
+        for (const r of admRows) {
+            const c = String(r.currency).toLowerCase();
+            if (c === 'mn' || c === 'usd') admPayP[c] = r.t || 0;
+        }
+    } catch (e) { /* tabla/columna aún no migrada: 0 */ }
+
     // Fondo inicial histórico de MN: el initial_cash de la primera sesión de la sede (o 0)
     const firstSession = hasInv
         ? one(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE inventory_id IN (${invPlaceholder}) ORDER BY start_time ASC LIMIT 1`, invParam)
@@ -4235,22 +4255,25 @@ function computeBags(db, startIso, endIso, inventoryId) {
     const trIngresos = r2(sales.transfer || 0);
     const trEgresos = r2(exp.transfer || 0);
 
-    // Bolsas de divisas (ingresos = compras de divisas; egresos = 0 por ahora, campo para el futuro)
+    // Bolsas de divisas (ingresos = compras de divisas; egresos = pagos al admin en divisas EXCEL-09)
     const usdAnterior = r2(cpUsdB.divisas || 0);
     const eurAnterior = r2(cpEurB.divisas || 0);
+    const admPayMN = r2(admPayP.mn || 0);
+    const admPayUSD = r2(admPayP.usd || 0);
 
     return {
         mn: {
             saldo_anterior: mnAnterior,
             ingresos: mnIngresos,
-            egresos: mnEgresos,
-            saldo: r2(mnAnterior + mnIngresos - mnEgresos),
+            egresos: r2(mnEgresos + admPayMN),
+            saldo: r2(mnAnterior + mnIngresos - mnEgresos - admPayMN),
             detalle: {
                 ventas_cash: r2(sales.cash || 0),
                 inyecciones: r2(injP.total || 0),
                 gastos_cash: r2(exp.cash || 0),
                 devoluciones_cash: r2(retP.total || 0),
-                compras_divisas_mn: r2((cpUsd.mn || 0) + (cpEur.mn || 0))
+                compras_divisas_mn: r2((cpUsd.mn || 0) + (cpEur.mn || 0)),
+                pagos_admin_mn: admPayMN
             }
         },
         transfer: {
@@ -4263,9 +4286,9 @@ function computeBags(db, startIso, endIso, inventoryId) {
         usd: {
             saldo_anterior: usdAnterior,
             ingresos: r2(cpUsd.divisas || 0),
-            egresos: 0,
-            saldo: r2(usdAnterior + (cpUsd.divisas || 0)),
-            detalle: { compras_divisas: r2(cpUsd.divisas || 0) }
+            egresos: admPayUSD,
+            saldo: r2(usdAnterior + (cpUsd.divisas || 0) - admPayUSD),
+            detalle: { compras_divisas: r2(cpUsd.divisas || 0), pagos_admin_usd: admPayUSD }
         },
         eur: {
             saldo_anterior: eurAnterior,
@@ -11460,6 +11483,9 @@ try {
 
 // EXCEL-03: Aumentos y rebajas de precios MASIVOS (routes)
 require('./routes_prices_bulk')({ db, app, logError, authenticate, requireAdmin });
+
+// EXCEL-07/08/09: Cierre de período y pago al administrador
+require('./routes_admin_period')({ db, app, logError, authenticate, requireAdmin });
 
 // Start Server
 app.listen(port, () => {

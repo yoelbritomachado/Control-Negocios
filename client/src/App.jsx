@@ -24,6 +24,7 @@ import HistoryWagesPage from './pages/HistoryWagesPage';
 import HistoryCurrencyPage from './pages/HistoryCurrencyPage';
 import TrasladosPage from './pages/TrasladosPage';
 import CashControlPage from './pages/CashControlPage';
+import AdminPeriodPage from './pages/AdminPeriodPage';
 import AnalysisPage from './pages/AnalysisPage';
 import InventoryValuePage from './pages/InventoryValuePage';
 import LoginPage from './pages/LoginPage';
@@ -140,6 +141,7 @@ function App() {
             <Route path="traslados" element={<GatedTransfers />} />
             <Route path="configuracion" element={<SettingsPage />} />
             <Route path="control-efectivo" element={<CashControlPage />} />
+            <Route path="admin/periodos" element={<AdminPeriodPage />} />
             <Route path="analisis" element={<AnalysisPage />} />
             <Route path="inventario-valorizado" element={<InventoryValuePage />} />
             <Route path="nexus" element={<NexusManager />} />

@@ -24,7 +24,8 @@ import {
     AlertTriangle,
     Truck,
     Wallet,
-    PackageSearch
+    PackageSearch,
+    CalendarCheck
     } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { useCart } from './CartProvider';
@@ -66,6 +67,7 @@ const menuItems = [
     { id: 'traslados', label: 'Traslados', icon: Truck, path: '/traslados', category: 'management', adminOnly: true },
     { id: 'mermas', label: 'Mermas', icon: AlertTriangle, path: '/mermas', category: 'management' },
     { id: 'users', label: 'Usuarios', icon: Users, path: '/usuarios', category: 'management', adminOnly: true },
+    { id: 'admin-periods', label: 'Cierre de Período', icon: CalendarCheck, path: '/admin/periodos', category: 'management', adminOnly: true },
     { id: 'nexus', label: 'NexusNode', icon: Grid3X3, path: '/nexus', category: 'management', adminOnly: true },
 ];
 
