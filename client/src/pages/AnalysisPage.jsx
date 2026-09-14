@@ -230,11 +230,23 @@ export default function AnalysisPage() {
         return out;
     }, [data, prevData, pl]);
 
+    // EXCEL-02: desglose de divisas compradas por moneda en el período (registro global)
+    const divisasSub = (() => {
+        const byCurrency = data?.currency_purchases?.by_currency;
+        if (byCurrency && typeof byCurrency === 'object') {
+            const parts = Object.entries(byCurrency)
+                .filter(([, v]) => num(v?.divisas) > 0)
+                .map(([cur, v]) => `${fmtMoney(v.divisas)} ${cur}`);
+            if (parts.length > 0) return parts.join(' + ');
+        }
+        return data?.currency_purchases?.divisas_in ? `${fmtMoney(data.currency_purchases.divisas_in)} en divisas` : null;
+    })();
+
     const others = [
         { icon: AlertTriangle, label: 'Mermas (valor venta)', value: data?.mermas },
         { icon: TrendingDown, label: 'Rebajas de precios', value: data?.rebajas },
         { icon: TrendingUp, label: 'Aumentos de precios', value: data?.aumentos },
-        { icon: Wallet, label: 'Divisas compradas (MN usada)', value: data?.currency_purchases?.mn_out, sub: data?.currency_purchases?.divisas_in ? `${fmtMoney(data.currency_purchases.divisas_in)} en divisas` : null },
+        { icon: Wallet, label: 'Divisas compradas (MN usada)', value: data?.currency_purchases?.mn_out, sub: divisasSub },
         { icon: Landmark, label: 'Entregas a caja (MN)', value: data?.entregas?.mn, sub: num(data?.entregas?.usd) > 0 ? `+ ${fmtMoney(data.entregas.usd)} USD` : null },
     ];
 

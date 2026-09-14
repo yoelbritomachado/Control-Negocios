@@ -30,6 +30,7 @@ import { cn } from '../lib/utils';
 import { useCart } from './CartProvider';
 import { useRole } from '../hooks/useRole';
 import { BarChart3 } from 'lucide-react';
+import { DollarSign } from 'lucide-react';
 import { Database } from 'lucide-react';
 import { Grid3X3 } from 'lucide-react';
 import { Plus } from 'lucide-react';
