@@ -22,6 +22,7 @@ import {
         HardDriveDownload
     } from 'lucide-react';
     import { cn } from '../lib/utils';
+import BonusSettingsPanel from '../components/BonusSettingsPanel'; // EXCEL-12
     import FactoryResetFlow from '../components/FactoryResetFlow';
     const API_URL = import.meta.env.VITE_API_URL || '/api';
 
@@ -402,6 +403,9 @@ export default function SettingsPage() {
 
     return (
         <div className="space-y-6">
+            {/* EXCEL-12: panel 'Bonus de trabajador' (admin) */}
+            <BonusSettingsPanel />
+
             {/* Header */}
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div>

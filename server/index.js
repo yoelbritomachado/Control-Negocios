@@ -2070,6 +2070,12 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
         }
         console.log(`Sale #${newSaleId} completed in Session #${session.id}`);
 
+        // EXCEL-12: chequeo de bonus post-venta (hitos del vendedor: ventas del día)
+        let bonusResult = null;
+        try {
+            bonusResult = (app.excelBonusesAfterSale || (() => null))(validUserId, inventoryId || 'mch1');
+        } catch (bErr) { console.warn("EXCEL-12 post-sale bonus check:", bErr.message); }
+
         // Fetch the complete sale with items for the response
         const saleItems = db.prepare(`
             SELECT si.product_id, si.quantity, si.price, si.cost, p.name, p.code
@@ -2084,7 +2090,12 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
         res.json({
             success: true,
             saleId: newSaleId,
-            items: saleItems
+            items: saleItems,
+            // EXCEL-12: flags de bonus para que el cliente dispare la celebración
+            bonus_awarded: bonusResult?.bonus_awarded || false,
+            bonus_amount: bonusResult?.bonus_amount || 0,
+            bonus_type: bonusResult?.bonus_type || null,
+            bonus_progress: bonusResult?.bonus_progress || null
         });
 
                 } catch (e) {
@@ -11486,6 +11497,12 @@ require('./routes_prices_bulk')({ db, app, logError, authenticate, requireAdmin 
 
 // EXCEL-07/08/09: Cierre de período y pago al administrador
 require('./routes_admin_period')({ db, app, logError, authenticate, requireAdmin });
+
+// EXCEL-11: Historial cronológico de Control de Efectivo (solo lectura)
+require('./routes_cash_ledger')({ db, app, logError, authenticate });
+
+// EXCEL-12: Gamificación + Bonos por hitos (post-venta + status + settings)
+require('./routes_bonuses')({ db, app, logError, authenticate, checkAdmin });
 
 // Start Server
 app.listen(port, () => {

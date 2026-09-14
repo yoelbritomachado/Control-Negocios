@@ -7,6 +7,7 @@ import {
     Info, Scale, BadgeCheck, AlertTriangle, Coins, Landmark, Receipt,
     Banknote, Send, Upload, Users, PiggyBank
 } from 'lucide-react';
+import CashLedger from '../components/CashLedger'; // EXCEL-11
 
 const BUSINESS_LABELS = { MCH: 'MCH', 'M&R': 'M&R' };
 
@@ -283,6 +284,9 @@ export default function CashControlPage() {
                 </div>
             ) : data && (
                 <>
+                    {/* EXCEL-11: historial cronológico del período (solo lectura) */}
+                    <CashLedger scope={scope} period={period} />
+
                     {/* Resumen: bolsa MN (la columna principal del bloque) */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                         <SummaryCard title="Saldo Mes Anterior" value={`$ ${fmtMoney(mnBag.opening)}`}

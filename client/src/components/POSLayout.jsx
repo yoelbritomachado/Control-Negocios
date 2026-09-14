@@ -31,6 +31,8 @@ import { getAdaptiveImageUrl } from '../lib/imageUtils';
 import SwipeToConfirm from './SwipeToConfirm';
 import { getAdaptiveImageUrl as getImgUrl } from '../lib/imageUtils';
 import useMidnightWarning from '../hooks/useMidnightWarning';
+import useBonuses from '../hooks/useBonuses'; // EXCEL-12
+import { BonusProgress, BonusCelebrationHost } from '../components/BonusProgress'; // EXCEL-12
 
 // DEV-06: Cargar devoluciones pendientes de auditoría de la sesión actual (para el CloseSessionModal)
 const loadPendingAuditReturns = async (sessionId) => {
@@ -959,6 +961,7 @@ export default function POSLayout() {
     const { cart, setCart, removeFromCart, updateQuantity, total, clearCart, addToCart, currentInventory, editingSession, setEditingSession } = useCart();
     const { isSeller, currentRole, isOwner } = useRole();
     const canDeleteTickets = currentRole === 'owner' || currentRole === 'admin';
+    const { status: bonusStatus, showBanner: showBonusBanner, celebration: bonusCelebration } = useBonuses(); // EXCEL-12
 
     const handleDeleteTicket = (type, id, label) => {
         setConfirmModal({
@@ -1546,6 +1549,9 @@ export default function POSLayout() {
                 setRecentSales(prev => [completedSale, ...prev]);
                 clearCart();
                 setShowPayment(false);
+
+                // EXCEL-12: celebración de bonus si la venta alcanzó el hito del día
+                showBonusBanner(res?.data || null);
 
                 if (isOfflineRecorded) {
                     setAlertModal({
@@ -2913,6 +2919,10 @@ export default function POSLayout() {
                             type="SALE"
                         />
                     )}
+
+                    {/* EXCEL-12: barra de progreso de bonus + celebración (toast + partículas) */}
+                    <BonusProgress status={bonusStatus} />
+                    <BonusCelebrationHost celebration={bonusCelebration} />
 
 
                 </AnimatePresence>
