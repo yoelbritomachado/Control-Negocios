@@ -535,6 +535,9 @@ export default function AnalysisPage() {
                         </ul>
                     </div>
 
+                    {/* EXCEL-05: Cambios de precios del período (solo lectura) */}
+                    <PriceChangesReadOnly from={range.from} to={range.to} />
+
                     {/* Otros movimientos (colapsable) */}
                     <div className={CARD}>
                         <button onClick={() => setOthersOpen(o => !o)} className="w-full flex items-center gap-2 text-sm font-semibold text-slate-300">
@@ -562,6 +565,106 @@ export default function AnalysisPage() {
                         </div>
                     )}
                 </>
+            )}
+        </div>
+    );
+}
+
+// EXCEL-05: seccion "Cambios de precios" en Analisis - SOLO LECTURA.
+// Lista eventos de cambio (lotes masivos e individuales) del periodo seleccionado.
+function PriceChangesReadOnly({ from, to }) {
+    const [batches, setBatches] = useState([]);
+    const [loading, setLoading] = useState(false);
+    const [open, setOpen] = useState(null);
+    const [detail, setDetail] = useState(null);
+
+    useEffect(() => {
+        let alive = true;
+        setLoading(true);
+        const params = new URLSearchParams({ from, to });
+        (async () => {
+            try {
+                const api = (await import('../api')).default;
+                const res = await api.get(`/prices/batches?${params.toString()}`, { timeout: 15000 });
+                if (alive) setBatches(res.data.batches || []);
+            } catch {
+                if (alive) setBatches([]);
+            } finally {
+                if (alive) setLoading(false);
+            }
+        })();
+        return () => { alive = false; };
+    }, [from, to]);
+
+    const toggle = (batchId) => {
+        setOpen(prev => (prev === batchId ? null : batchId));
+        if (open !== batchId) {
+            setDetail(null);
+            (async () => {
+                try {
+                    const api = (await import('../api')).default;
+                    const res = await api.get(`/prices/batches/${encodeURIComponent(batchId)}`);
+                    setDetail(res.data);
+                } catch { setDetail(null); }
+            })();
+        }
+    };
+
+    return (
+        <div className={CARD}>
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-300 mb-1">
+                <TrendingUp className="w-4 h-4 text-cyan-400" /> Cambios de precios
+            </div>
+            <div className="text-xs text-slate-500 mb-3">Aumentos y rebajas del período · solo lectura</div>
+            {loading ? (
+                <div className="flex items-center gap-2 text-xs text-slate-400 py-2"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Cargando…</div>
+            ) : batches.length === 0 ? (
+                <div className="text-xs text-slate-500 py-1">Sin cambios de precios en el período.</div>
+            ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto">
+                    {batches.map(b => (
+                        <div key={b.batch_id} className="rounded-xl border border-slate-800 bg-slate-800/40 overflow-hidden">
+                            <button onClick={() => toggle(b.batch_id)} className="w-full text-left p-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs hover:bg-slate-800/70">
+                                {open === b.batch_id ? <ChevronDown className="w-4 h-4 text-cyan-400 shrink-0" /> : <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />}
+                                <span className="text-slate-300 whitespace-nowrap">{String(b.date || '').slice(0, 10)}</span>
+                                <span className="font-bold text-slate-200">{b.user || '—'}</span>
+                                <span className={`font-bold ${Number(b.percent) > 0 ? 'text-emerald-400' : 'text-red-400'}`}>{Number(b.percent) > 0 ? '+' : ''}{b.percent}%</span>
+                                <span className="px-1.5 py-0.5 rounded-full bg-slate-700/60 text-[10px] text-slate-300 uppercase">{b.mode === 'single' ? 'Individual' : 'Masivo'}</span>
+                                <span className="text-slate-400">{b.products_affected ?? b.affected ?? 0} producto(s)</span>
+                                {(b.businesses || []).length > 0 && <span className="text-slate-500 truncate max-w-[120px]">{b.businesses.join(', ')}</span>}
+                            </button>
+                            {open === b.batch_id && (
+                                <div onClick={(e) => e.stopPropagation()} className="border-t border-slate-800 p-2 bg-slate-900/60">
+                                    {b.group_desc && <div className="text-[11px] text-slate-500 mb-1.5 italic">{b.group_desc}</div>}
+                                    {!detail ? (
+                                        <div className="flex items-center gap-2 text-xs text-slate-400 py-1"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Cargando detalle…</div>
+                                    ) : (
+                                        <table className="w-full text-xs">
+                                            <thead>
+                                                <tr className="text-slate-500">
+                                                    <th className="text-left p-1.5">Producto</th>
+                                                    <th className="text-right p-1.5">Anterior → Nuevo</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {detail.changes.map(c => (
+                                                    <tr key={c.id} className="border-t border-slate-800/60">
+                                                        <td className="p-1.5 text-slate-300 truncate max-w-[240px]">{c.name}</td>
+                                                        <td className="p-1.5 text-right font-mono whitespace-nowrap">
+                                                            <span className="text-slate-400">${fmtMoney(c.old_price)}</span>
+                                                            <span className="mx-1 text-slate-500">→</span>
+                                                            <span className={c.new_price >= c.old_price ? 'text-emerald-400 font-bold' : 'text-red-400 font-bold'}>${fmtMoney(c.new_price)}</span>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    ))}
+                </div>
             )}
         </div>
     );

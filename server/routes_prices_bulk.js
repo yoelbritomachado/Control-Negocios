@@ -184,6 +184,88 @@ app.get('/api/prices/categories', authenticate, requireAdmin, (req, res) => {
     }
 });
 
-};
+// --- EXCEL-05/06: Historiales de precios (solo lectura) ---
+
+// GET /api/prices/history?product_id=X&page=1&limit=20
+// Historial de cambios de precio de un producto (paginado simple, más nuevo primero).
+app.get('/api/prices/history', authenticate, (req, res) => {
+    try {
+        const productId = Number(req.query.product_id);
+        if (!Number.isInteger(productId) || productId <= 0) {
+            return res.status(400).json({ error: 'product_id inválido.' });
+        }
+        const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+        const page = Math.max(1, Number(req.query.page) || 1);
+        const offset = (page - 1) * limit;
+        const total = db.prepare("SELECT COUNT(*) AS n FROM price_changes WHERE product_id = ?").get(productId).n;
+        const changes = db.prepare(
+            `SELECT pc.id, pc.date, pc.user, pc.old_price, pc.new_price, pc.diff, pc.change_type, pc.batch_id,
+                    pb.percent, pb.mode, pb.group_desc
+             FROM price_changes pc
+             LEFT JOIN price_batches pb ON pb.batch_id = pc.batch_id
+             WHERE pc.product_id = ?
+             ORDER BY pc.date DESC, pc.id DESC
+             LIMIT ? OFFSET ?`
+        ).all(productId, limit, offset);
+        const product = db.prepare("SELECT id, name, sale_price_manual FROM products WHERE id = ?").get(productId) || null;
+        res.json({ product_id: productId, product, page, limit, total, changes });
+    } catch (e) {
+        logError("GET /api/prices/history", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/prices/batches?from=YYYY-MM-DD&to=YYYY-MM-DD
+// Eventos de cambio (masivo e individual) con totales; incluye negocios afectados.
+app.get('/api/prices/batches', authenticate, (req, res) => {
+    try {
+        const { from, to } = req.query;
+        const clauses = [];
+        const params = [];
+        if (from && /^\d{4}-\d{2}-\d{2}/.test(String(from))) { clauses.push("substr(b.date, 1, 10) >= ?"); params.push(String(from).slice(0, 10)); }
+        if (to && /^\d{4}-\d{2}-\d{2}/.test(String(to))) { clauses.push("substr(b.date, 1, 10) <= ?"); params.push(String(to).slice(0, 10)); }
+        const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+        const batches = db.prepare(
+            `SELECT b.*, 
+                    (SELECT COUNT(DISTINCT pc.product_id) FROM price_changes pc WHERE pc.batch_id = b.batch_id) AS products_affected,
+                    (SELECT COUNT(*) FROM price_changes pc WHERE pc.batch_id = b.batch_id) AS changes_count,
+                    (SELECT COALESCE(SUM(pc.new_price - pc.old_price), 0) FROM price_changes pc WHERE pc.batch_id = b.batch_id) AS total_diff
+             FROM price_batches b ${where}
+             ORDER BY b.date DESC, b.rowid DESC
+             LIMIT 500`
+        ).all(params);
+        // Negocios afectados por lote (price_changes.business)
+        const bizRows = db.prepare(
+            `SELECT pc.batch_id, pc.business, COUNT(*) AS n
+             FROM price_changes pc
+             GROUP BY pc.batch_id, pc.business`
+        ).all();
+        const byBatch = {};
+        for (const r of bizRows) (byBatch[r.batch_id] = byBatch[r.batch_id] || []).push(r.business);
+        res.json({
+            batches: batches.map(b => ({ ...b, businesses: [...new Set(byBatch[b.batch_id] || [])] }))
+        });
+    } catch (e) {
+        logError("GET /api/prices/batches", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/prices/batches/:batch_id — detalle de productos de un lote.
+app.get('/api/prices/batches/:batchId', authenticate, (req, res) => {
+    try {
+        const batch = db.prepare("SELECT * FROM price_batches WHERE batch_id = ?").get(req.params.batchId);
+        if (!batch) return res.status(404).json({ error: 'Lote no encontrado.' });
+        const changes = db.prepare(
+            "SELECT id, product_id, sku, name, old_price, new_price, diff, change_type, user, date, business FROM price_changes WHERE batch_id = ? ORDER BY name ASC"
+        ).all(req.params.batchId);
+        res.json({ batch, changes });
+    } catch (e) {
+        logError("GET /api/prices/batches/:batchId", e);
+        res.status(500).json({ error: e.message });
+    }
+});
 
 // EXCEL-03 (fin)
+
+};

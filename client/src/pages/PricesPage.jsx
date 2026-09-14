@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { fetchProductTags } from '../api';
 import api from '../api';
 import {
-  DollarSign, TrendingUp, TrendingDown, Eye, CheckCircle2, Loader2, AlertTriangle
+  DollarSign, TrendingUp, TrendingDown, Eye, CheckCircle2, Loader2, AlertTriangle,
+  History, ChevronDown, ChevronRight
 } from 'lucide-react';
 
 // EXCEL-03: mismo redondeo que el server (server/routes_prices_bulk.js).
@@ -116,6 +117,20 @@ export default function PricesPage({ products: productsProp, onApplied }) {
   };
 
   const inputCls = "px-2.5 py-1.5 h-9 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-bold shadow-sm outline-none focus:border-cyan-500";
+
+  // EXCEL-05: historial de precios del producto individual seleccionado.
+  const [hist, setHist] = useState(null);
+  const [histLoading, setHistLoading] = useState(false);
+  React.useEffect(() => {
+    if (mode !== 'single' || !singleId) { setHist(null); return; }
+    let alive = true;
+    setHistLoading(true);
+    api.get('/prices/history', { params: { product_id: singleId, limit: 20 } })
+      .then(res => { if (alive) setHist(res.data); })
+      .catch(() => { if (alive) setHist(null); })
+      .finally(() => { if (alive) setHistLoading(false); });
+    return () => { alive = false; };
+  }, [mode, singleId]);
 
   return (
     <div className="space-y-4">
@@ -245,6 +260,169 @@ export default function PricesPage({ products: productsProp, onApplied }) {
           </div>
           <div className="text-emerald-300/70">Lote <span className="font-mono">{result.batch_id}</span> registrado en el historial de cambios de precios.</div>
         </div>
+      )}
+
+      {/* EXCEL-05: historial del producto individual seleccionado */}
+      {mode === 'single' && singleId && (
+        <div className="p-3 rounded-2xl bg-card/30 border border-border/50 space-y-2">
+          <div className="text-xs font-bold text-slate-300 uppercase tracking-wide flex items-center gap-2">
+            <History className="w-4 h-4 text-cyan-400" /> Historial de precios del producto
+          </div>
+          {histLoading ? (
+            <div className="flex items-center gap-2 text-xs text-slate-400 py-2"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Cargando…</div>
+          ) : !hist || hist.total === 0 ? (
+            <div className="text-xs text-slate-500 py-2">Sin cambios de precio registrados para este producto.</div>
+          ) : (
+            <>
+              <div className="text-[11px] text-slate-400">
+                {hist.product?.name && <span className="font-bold text-slate-300">{hist.product.name} · </span>}
+                Precio actual: <span className="font-bold text-cyan-400">{fmt(hist.product?.sale_price_manual)}</span> · {hist.total} cambio(s)
+              </div>
+              <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-800/70 sticky top-0">
+                    <tr className="text-slate-400">
+                      <th className="text-left p-2">Fecha</th>
+                      <th className="text-left p-2">Quién</th>
+                      <th className="text-right p-2">Anterior → Nuevo</th>
+                      <th className="text-left p-2">% / Lote</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {hist.changes.map(c => (
+                      <tr key={c.id} className="border-t border-slate-800/60">
+                        <td className="p-2 text-slate-300 whitespace-nowrap">{String(c.date || '').slice(0, 10)}</td>
+                        <td className="p-2 text-slate-300">{c.user || '—'}</td>
+                        <td className="p-2 text-right font-mono whitespace-nowrap">
+                          <span className="text-slate-400">{fmt(c.old_price)}</span>
+                          <span className="mx-1 text-slate-500">→</span>
+                          <span className={c.new_price >= c.old_price ? 'text-emerald-400 font-bold' : 'text-red-400 font-bold'}>{fmt(c.new_price)}</span>
+                        </td>
+                        <td className="p-2 text-slate-400">
+                          {c.percent != null ? `${c.percent > 0 ? '+' : ''}${c.percent}%` : ''}
+                          {c.batch_id && <span className="block font-mono text-[10px] text-slate-500 truncate max-w-[140px]" title={c.batch_id}>{c.mode === 'single' ? 'individual' : 'masivo'}: {c.batch_id}</span>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* EXCEL-06: historial de aumentos y rebajas (eventos por lote) */}
+      <PriceBatchesHistory />
+
+    </div>
+  );
+}
+
+// EXCEL-06: sub-sección 'Historial' de la pestaña Precios — eventos de cambio
+// (masivo e individual), acordeón estilo /historial/traslados con stopPropagation.
+function PriceBatchesHistory() {
+  const [batches, setBatches] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [open, setOpen] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [show, setShow] = useState(false);
+
+  const load = React.useCallback(() => {
+    setLoading(true);
+    const params = {};
+    if (from) params.from = from;
+    if (to) params.to = to;
+    api.get('/prices/batches', { params })
+      .then(res => setBatches(res.data.batches || []))
+      .catch(() => setBatches([]))
+      .finally(() => setLoading(false));
+  }, [from, to]);
+
+  React.useEffect(() => { if (show) load(); }, [show, load]);
+
+  const toggle = (batchId) => {
+    setOpen(prev => (prev === batchId ? null : batchId));
+    if (open !== batchId) {
+      setDetail(null);
+      api.get(`/prices/batches/${encodeURIComponent(batchId)}`)
+        .then(res => setDetail(res.data))
+        .catch(() => setDetail(null));
+    }
+  };
+
+  const cls = "px-2.5 py-1.5 h-9 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-bold shadow-sm outline-none focus:border-cyan-500";
+  const fFmt = (n) => Number(n || 0).toLocaleString('es-ES', { maximumFractionDigits: 0 });
+
+  return (
+    <div className="p-3 rounded-2xl bg-card/30 border border-border/50 space-y-3">
+      <button onClick={(e) => { e.stopPropagation(); setShow(v => !v); }} className="flex items-center gap-2 text-xs font-bold text-slate-300 uppercase tracking-wide w-full">
+        <History className="w-4 h-4 text-cyan-400" /> Historial de aumentos y rebajas {show ? '▲' : '▼'}
+      </button>
+      {show && (
+        <>
+          <div className="flex flex-wrap gap-2 items-center">
+            <input type="date" value={from} onChange={e => setFrom(e.target.value)} className={cls} />
+            <span className="text-slate-500 text-xs">→</span>
+            <input type="date" value={to} onChange={e => setTo(e.target.value)} className={cls} />
+            <button onClick={(e) => { e.stopPropagation(); load(); }} className="px-3 py-1.5 h-9 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold flex items-center gap-1.5">
+              {loading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />} Ver
+            </button>
+          </div>
+          {batches.length === 0 ? (
+            <div className="text-xs text-slate-500 py-2">Sin eventos en el rango seleccionado.</div>
+          ) : (
+            <div className="space-y-2 max-h-96 overflow-y-auto">
+              {batches.map(b => (
+                <div key={b.batch_id} className="rounded-xl border border-slate-800 bg-slate-800/40 overflow-hidden">
+                  <button onClick={() => toggle(b.batch_id)} className="w-full text-left p-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs hover:bg-slate-800/70">
+                    {open === b.batch_id ? <ChevronDown className="w-4 h-4 text-cyan-400 shrink-0" /> : <ChevronRight className="w-4 h-4 text-slate-500 shrink-0" />}
+                    <span className="text-slate-300 whitespace-nowrap">{String(b.date || '').slice(0, 10)}</span>
+                    <span className="font-bold text-slate-200">{b.user || '—'}</span>
+                    <span className={`font-bold ${Number(b.percent) > 0 ? 'text-emerald-400' : 'text-red-400'}`}>{Number(b.percent) > 0 ? '+' : ''}{b.percent}%</span>
+                    <span className="px-1.5 py-0.5 rounded-full bg-slate-700/60 text-[10px] text-slate-300 uppercase">{b.mode === 'single' ? 'Individual' : 'Masivo'}</span>
+                    <span className="text-slate-400">{b.products_affected ?? b.affected ?? 0} producto(s)</span>
+                    {(b.businesses || []).length > 0 && <span className="text-slate-500 truncate max-w-[120px]">{b.businesses.join(', ')}</span>}
+                    {b.group_desc && <span className="text-slate-500 truncate max-w-[220px] italic" title={b.group_desc}>{b.group_desc}</span>}
+                  </button>
+                  {open === b.batch_id && (
+                    <div onClick={(e) => e.stopPropagation()} className="border-t border-slate-800 p-2 bg-slate-900/60">
+                      {b.note && <div className="text-[11px] text-slate-400 mb-1.5 italic">Nota: {b.note}</div>}
+                      {!detail ? (
+                        <div className="flex items-center gap-2 text-xs text-slate-400 py-1"><Loader2 className="w-3.5 h-3.5 animate-spin" /> Cargando detalle…</div>
+                      ) : (
+                        <table className="w-full text-xs">
+                          <thead>
+                            <tr className="text-slate-500">
+                              <th className="text-left p-1.5">Producto</th>
+                              <th className="text-right p-1.5">Anterior → Nuevo</th>
+                              <th className="text-right p-1.5">Dif.</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {detail.changes.map(c => (
+                              <tr key={c.id} className="border-t border-slate-800/60">
+                                <td className="p-1.5 text-slate-300 truncate max-w-[240px]">{c.name}</td>
+                                <td className="p-1.5 text-right font-mono whitespace-nowrap">
+                                  <span className="text-slate-400">{fFmt(c.old_price)}</span>
+                                  <span className="mx-1 text-slate-500">→</span>
+                                  <span className={c.new_price >= c.old_price ? 'text-emerald-400 font-bold' : 'text-red-400 font-bold'}>{fFmt(c.new_price)}</span>
+                                </td>
+                                <td className={`p-1.5 text-right font-mono ${c.diff >= 0 ? 'text-emerald-500' : 'text-red-400'}`}>{c.diff >= 0 ? '+' : ''}{fFmt(c.diff)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
