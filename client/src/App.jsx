@@ -21,6 +21,7 @@ import HistorySalesPage from './pages/HistorySalesPage';
 import HistoryPurchasesPage from './pages/HistoryPurchasesPage';
 import HistoryMermasPage from './pages/HistoryMermasPage';
 import HistoryWagesPage from './pages/HistoryWagesPage';
+import HistoryCurrencyPage from './pages/HistoryCurrencyPage';
 import TrasladosPage from './pages/TrasladosPage';
 import CashControlPage from './pages/CashControlPage';
 import AnalysisPage from './pages/AnalysisPage';
@@ -134,6 +135,7 @@ function App() {
             <Route path="historial-traslados" element={<Navigate to="/historial/traslados" replace />} />
             <Route path="historial/mermas" element={<HistoryMermasPage />} />
             <Route path="historial/salarios" element={<HistoryWagesPage />} />
+            <Route path="historial/divisas" element={<HistoryCurrencyPage />} />
             <Route path="mermas" element={<MermasPage />} />
             <Route path="traslados" element={<GatedTransfers />} />
             <Route path="configuracion" element={<SettingsPage />} />

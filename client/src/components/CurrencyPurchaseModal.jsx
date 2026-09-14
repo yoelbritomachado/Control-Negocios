@@ -17,6 +17,7 @@ export default function CurrencyPurchaseModal({ open, onClose, onSaved }) {
     const [currency, setCurrency] = useState('USD');
     const [amount, setAmount] = useState('');
     const [costPerDivisa, setCostPerDivisa] = useState('');
+    const [reason, setReason] = useState('');
     const [available, setAvailable] = useState(null);
     const [rates, setRates] = useState({});
     const [loading, setLoading] = useState(false);
@@ -30,6 +31,7 @@ export default function CurrencyPurchaseModal({ open, onClose, onSaved }) {
 
         setCurrency('USD');
         setAmount('');
+        setReason('');
         setSaving(false);
         setError(null);
         setLoading(true);
@@ -98,6 +100,7 @@ export default function CurrencyPurchaseModal({ open, onClose, onSaved }) {
                 cost_per_divisa: numCost,
                 currency,
                 payment_method: 'cash',
+                reason: reason.trim() || undefined,
             });
             if (res.data?.success) {
                 onSaved?.(res.data);
@@ -220,6 +223,21 @@ export default function CurrencyPurchaseModal({ open, onClose, onSaved }) {
                                     value={costPerDivisa}
                                     onChange={e => setCostPerDivisa(e.target.value)}
                                     placeholder="0.00"
+                                    className="w-full bg-slate-900/60 border border-white/10 rounded-xl px-4 py-3 text-white placeholder:text-slate-500 focus:border-cyan-500/50 focus:outline-none focus:ring-1 focus:ring-cyan-500/30 transition-all"
+                                />
+                            </div>
+
+                            {/* Razón / Descripción (opcional) */}
+                            <div className="space-y-2">
+                                <label className="block text-sm font-medium text-muted-foreground">
+                                    Razón/Descripción <span className="text-slate-500">(opcional)</span>
+                                </label>
+                                <input
+                                    type="text"
+                                    value={reason}
+                                    onChange={e => setReason(e.target.value)}
+                                    placeholder="Ej: Reposición de caja de divisas"
+                                    maxLength={200}
                                     className="w-full bg-slate-900/60 border border-white/10 rounded-xl px-4 py-3 text-white placeholder:text-slate-500 focus:border-cyan-500/50 focus:outline-none focus:ring-1 focus:ring-cyan-500/30 transition-all"
                                 />
                             </div>

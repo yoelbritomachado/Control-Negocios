@@ -73,6 +73,7 @@ const historyMenuItems = [
     { id: 'history-entradas', label: 'Historial de Traslados y Entradas', icon: ArrowLeftRight, path: '/historial/traslados' },
     { id: 'history-mermas', label: 'Historial de Mermas', icon: Trash2, path: '/historial/mermas' },
     { id: 'history-wages', label: 'Historial de Salarios', icon: Wallet, path: '/historial/salarios', adminOnly: true },
+    { id: 'history-currency', label: 'Historial de Divisas', icon: DollarSign, path: '/historial/divisas', adminOnly: true },
 ];
 
 const adminMenuItems = [
