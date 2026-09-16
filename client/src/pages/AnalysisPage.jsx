@@ -143,6 +143,11 @@ export default function AnalysisPage() {
         try {
             const params = new URLSearchParams({ from: range.from, to: range.to });
             if (business) params.append('business', business);
+            // Fase Empresas: scope por empresa activa (leída del mismo localStorage key del Sidebar)
+            try {
+                const saved = JSON.parse(localStorage.getItem('mch_active_company'));
+                if (saved?.id) params.append('company_id', String(saved.id));
+            } catch (_) { /* sin empresa activa: consolidado */ }
             const res = await fetchWithPrev(params, business, range);
             setData(res.current); setPrevData(res.prev);
         } catch (e) {
@@ -153,6 +158,19 @@ export default function AnalysisPage() {
     }, [range, business]);
 
     useEffect(() => { load(); }, [load]);
+
+    // Recargar cuando cambia la empresa activa (selector del Sidebar en la MISMA pestaña,
+    // vía evento custom, u otra pestaña vía evento 'storage')
+    useEffect(() => {
+        const onCompanyChange = () => load();
+        const onStorage = (e) => { if (e.key === 'mch_active_company') load(); };
+        window.addEventListener('mch_company_changed', onCompanyChange);
+        window.addEventListener('storage', onStorage);
+        return () => {
+            window.removeEventListener('mch_company_changed', onCompanyChange);
+            window.removeEventListener('storage', onStorage);
+        };
+    }, [load]);
 
     async function fetchWithPrev(params, business, range) {
         const p2 = new URLSearchParams(params);

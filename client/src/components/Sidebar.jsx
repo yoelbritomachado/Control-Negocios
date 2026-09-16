@@ -135,7 +135,12 @@ export function Sidebar({ isDark, toggleTheme }) {
     const setActiveCompany = (company) => {
         const c = company || DEFAULT_COMPANY;
         setActiveCompanyState(c);
-        try { localStorage.setItem(ACTIVE_COMPANY_KEY, JSON.stringify(c)); } catch (_) { /* noop */ }
+        try {
+            localStorage.setItem(ACTIVE_COMPANY_KEY, JSON.stringify(c));
+            // FIX: el evento 'storage' no se dispara en la misma pestaña.
+            // Emitimos evento custom para que las páginas (Análisis, etc.) se refresquen al instante.
+            window.dispatchEvent(new CustomEvent('mch_company_changed', { detail: c }));
+        } catch (_) { /* noop */ }
     };
     const [companyLoadFailed, setCompanyLoadFailed] = useState(false);
 
@@ -192,6 +197,18 @@ export function Sidebar({ isDark, toggleTheme }) {
                         writeInventoryCache(mapped);
                         // Lista vacía (post-reset): limpiar cache offline para no mostrar sedes fantasma.
                         if (data.length === 0) clearOfflineDB();
+                        // Regla Yoe (14-sep): empresa CON inventarios nunca queda sin activo.
+                        // Si el activo actual no pertenece a esta empresa (o está vacío),
+                        // auto-seleccionar: último usado en esta empresa → primero de la lista.
+                        // (Empresa SIN inventarios, ej. Leo recién creada, sí queda vacía — correcto.)
+                        const belongs = mapped.some(i => i.id === currentInventory && String(i.company_id) === String(realActiveCompanyId));
+                        if (mapped.length > 0 && !belongs) {
+                            let lastMap = {};
+                            try { lastMap = JSON.parse(localStorage.getItem('mch_last_inventory_by_company') || '{}'); } catch (_) { /* noop */ }
+                            const lastId = lastMap[String(realActiveCompanyId)];
+                            const target = mapped.find(i => i.id === lastId) || mapped[0];
+                            if (target?.id) setCurrentInventory(target.id);
+                        }
                     }
                 } catch (_) {
                     // Offline / sin soporte: dejamos el fallback estático (comportamiento previo).
@@ -229,6 +246,14 @@ export function Sidebar({ isDark, toggleTheme }) {
     const handleInventoryChange = (inventoryId) => {
             setCurrentInventory(inventoryId);
             setIsInventoryOpen(false);
+            // Recordar último inventario usado por empresa (regla Yoe: al volver a una
+            // empresa, reactivar el último que se usó ahí; fallback = primero de la lista).
+            try {
+                const key = 'mch_last_inventory_by_company';
+                const map = JSON.parse(localStorage.getItem(key) || '{}');
+                map[String(activeCompany?.id)] = inventoryId;
+                localStorage.setItem(key, JSON.stringify(map));
+            } catch (_) { /* noop */ }
         };
 
         // Al crear un inventario desde el '+': agregarlo a la lista y seleccionarlo como activo (espec §2)

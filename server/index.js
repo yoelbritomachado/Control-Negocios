@@ -7972,6 +7972,30 @@ app.post('/api/nexus/nodes', checkAdmin, (req, res) => {
             if (realCompany) effectiveCompanyId = realCompany.id;
         } catch (eBridge) { logError('POST /api/nexus/nodes company-bridge', eBridge); }
     }
+    // Regla Yoe (14-sep) — BIDIRECCIONAL: nodo almacén/POS en Nexus → inventario real
+    // en la empresa dueña del nodo (para que aparezca en el selector lateral).
+    if (['almacén', 'punto_de_venta'].includes(cleanType) && !String(id).startsWith('nexus_inventory_')) {
+        try {
+            const bridgeCompany = effectiveCompanyId || 1;
+            const rawSlug = cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'sede';
+            let bridgeInvId = rawSlug.substring(0, 24);
+            let bn = 2;
+            while (db.prepare('SELECT id FROM inventories WHERE id = ?').get(bridgeInvId)) {
+                bridgeInvId = `${rawSlug.substring(0, 20)}_${bn}`; bn++;
+            }
+            const bridgeCode = rawSlug.substring(0, 8).toUpperCase() || 'INV';
+            const bridgeType = cleanType === 'almacén' ? 'warehouse' : 'kiosk';
+            const compRow = db.prepare('SELECT is_default, name FROM companies WHERE id = ?').get(bridgeCompany);
+            const bridgeBusiness = (compRow && !compRow.is_default) ? normalizeBusinessCode(compRow.name) : 'MCH';
+            db.prepare(`INSERT INTO inventories (id, name, code, icon, color, type, company_id, business)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+                .run(bridgeInvId, cleanName, bridgeCode,
+                     bridgeType === 'warehouse' ? 'ph-warehouse' : 'ph-storefront',
+                     bridgeType === 'warehouse' ? '#58a6ff' : '#3fb950',
+                     bridgeType, bridgeCompany, bridgeBusiness);
+        } catch (eInvBridge) { logError('POST /api/nexus/nodes inventory-bridge', eInvBridge); }
+    }
     
     db.prepare(`
       INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y)
@@ -8061,9 +8085,17 @@ app.post('/api/nexus/nodes/:id/archive', checkAdmin, (req, res) => {
     const nodeId = req.params.id;
     db.prepare('UPDATE nexus_nodes SET archived_at = CURRENT_TIMESTAMP, archived_by = ? WHERE id = ?').run(req.user.id, nodeId);
     auditNexus(nodeId, 'archive', req);
-    
+
+    const node = db.prepare('SELECT id, type, name, metrics, company_id FROM nexus_nodes WHERE id = ?').get(nodeId);
+
+    // Regla Yoe (14-sep): archivar nodo EMPRESA → la empresa desaparece del selector lateral
+    // (soft-delete en companies) y todo lo de abajo queda inaccesible fuera del Nexus.
+    if (node && ['empresa', 'company'].includes(node.type)) {
+      const cId = node.company_id || (node.id.startsWith('nexus_company_') ? 1 : null);
+      if (cId) db.prepare("UPDATE companies SET archived_at = CURRENT_TIMESTAMP WHERE id = ? AND is_default = 0").run(cId);
+    }
+
     // Si es un nodo de usuario, desactivar autorización para trabajar en la tabla users
-    const node = db.prepare('SELECT id, type, name, metrics FROM nexus_nodes WHERE id = ?').get(nodeId);
     if (node && ['dueño', 'administrador', 'vendedor'].includes(node.type)) {
       let uId = null;
       try {
@@ -8091,9 +8123,16 @@ app.post('/api/nexus/nodes/:id/restore', checkAdmin, (req, res) => {
     const nodeId = req.params.id;
     db.prepare('UPDATE nexus_nodes SET archived_at = NULL, archived_by = NULL WHERE id = ?').run(nodeId);
     auditNexus(nodeId, 'restore', req);
-    
+
+    const node = db.prepare('SELECT id, type, name, metrics, company_id FROM nexus_nodes WHERE id = ?').get(nodeId);
+
+    // Regla Yoe (14-sep): restaurar nodo EMPRESA → la empresa vuelve al selector lateral.
+    if (node && ['empresa', 'company'].includes(node.type)) {
+      const cId = node.company_id || (node.id.startsWith('nexus_company_') ? 1 : null);
+      if (cId) db.prepare("UPDATE companies SET archived_at = NULL WHERE id = ?").run(cId);
+    }
+
     // Si es un nodo de usuario, reactivar autorización en users
-    const node = db.prepare('SELECT id, type, name, metrics FROM nexus_nodes WHERE id = ?').get(nodeId);
     if (node && ['dueño', 'administrador', 'vendedor'].includes(node.type)) {
       let uId = null;
       try {
@@ -8119,12 +8158,19 @@ app.post('/api/nexus/nodes/:id/restore', checkAdmin, (req, res) => {
 app.delete('/api/nexus/nodes/:id', checkAdmin, (req, res) => {
   try {
     const nodeId = req.params.id;
-    const node = db.prepare('SELECT id, type, name, metrics FROM nexus_nodes WHERE id = ?').get(nodeId);
-    
+    const node = db.prepare('SELECT id, type, name, metrics, company_id FROM nexus_nodes WHERE id = ?').get(nodeId);
+
     db.prepare('DELETE FROM nexus_nodes WHERE id = ?').run(nodeId);
     db.prepare('UPDATE nexus_nodes SET parent_id = NULL WHERE parent_id = ?').run(nodeId);
     auditNexus(nodeId, 'delete_permanent', req);
-    
+
+    // Regla Yoe (14-sep): eliminar nodo EMPRESA definitivamente → borrar la empresa
+    // (nunca la default Miss Chulerías). Sus inventarios quedan sueltos, no accesibles.
+    if (node && ['empresa', 'company'].includes(node.type)) {
+      const cId = node.company_id || (node.id.startsWith('nexus_company_') ? 1 : null);
+      if (cId) db.prepare("DELETE FROM companies WHERE id = ? AND is_default = 0").run(cId);
+    }
+
     // Si era un nodo de usuario (no admin principal id 1), eliminarlo de users
     if (node && ['dueño', 'administrador', 'vendedor'].includes(node.type)) {
       let uId = null;
@@ -8766,6 +8812,15 @@ app.get('/api/inventories', authenticate, (req, res) => {
 });
 
 // ============================================
+// Migración: companies.archived_at (soft-delete desde Nexus — regla Yoe 14-sep)
+try {
+    const cCols = db.prepare("PRAGMA table_info(companies)").all().map(c => c.name);
+    if (!cCols.includes('archived_at')) {
+        db.exec("ALTER TABLE companies ADD COLUMN archived_at TEXT DEFAULT NULL");
+        console.log("Migración Fase Empresas: columna companies.archived_at agregada");
+    }
+} catch (e) { console.warn("Migración companies.archived_at:", e.message); }
+
 // ENDPOINTS EMPRESAS (Fase Empresas Selector)
 // Regla Yoe (espec §3): NO EXISTE DELETE /api/companies/:id — prohibido en el selector.
 // La eliminación futura será "Reset selectivo" en Configuración.
@@ -8778,7 +8833,8 @@ app.get('/api/companies', authenticate, (req, res) => {
             SELECT c.id, c.name, c.logo, c.is_default, c.created_at,
                    COUNT(i.id) AS inventories_count
             FROM companies c
-            LEFT JOIN inventories i ON i.company_id = c.id
+            LEFT JOIN inventories i ON i.company_id = c.id AND i.company_id IS NOT NULL
+            WHERE c.archived_at IS NULL
             GROUP BY c.id
             ORDER BY c.is_default DESC, c.id ASC
         `).all();
@@ -8797,6 +8853,29 @@ app.post('/api/companies', authenticate, requireEditor, (req, res) => {
         const info = db.prepare(`INSERT INTO companies (name, logo, is_default, created_at)
                                  VALUES (?, NULL, 0, datetime('now'))`).run(name);
         const created = db.prepare('SELECT * FROM companies WHERE id = ?').get(info.lastInsertRowid);
+
+        // Regla Yoe (14-sep) — BIDIRECCIONAL: crear empresa en el selector → crear nodo
+        // empresa en Nexus + conectar el nodo del usuario creador como Dueño (2 nodos).
+        try {
+            const nodeId = `node_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            db.prepare(`INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y)
+                        VALUES (?, ?, 'empresa', ?, 'online', ?, ?, NULL, '[]', ?, ?)`)
+                .run(nodeId, created.id, name,
+                     'Entidad principal del sistema. Gestión corporativa y dirección estratégica.',
+                     JSON.stringify({ sedes: 0, empleados: 0, ingresos: 0 }),
+                     1650 + Math.floor(Math.random() * 200), 250 + Math.floor(Math.random() * 200));
+            // Conectar el nodo Dueño del creador (si existe) como padre de la empresa
+            const ownerNodeId = `nexus_user_${req.user.id}`;
+            const ownerNode = db.prepare('SELECT id FROM nexus_nodes WHERE id = ?').get(ownerNodeId);
+            if (ownerNode) {
+                db.prepare('UPDATE nexus_nodes SET parent_id = ? WHERE id = ?').run(ownerNodeId, nodeId);
+                db.prepare("UPDATE nexus_nodes SET parent_ids = ? WHERE id = ?").run(JSON.stringify([ownerNodeId]), nodeId);
+            }
+            auditNexus(nodeId, 'create_from_selector', req);
+        } catch (nexusErr) {
+            logError("POST /api/companies (sincro Nexus)", nexusErr);
+        }
+
         res.status(201).json(created);
     } catch (e) {
         logError("POST /api/companies", e);
@@ -8888,8 +8967,33 @@ app.post('/api/inventories', authenticate, requireEditor, (req, res) => {
                 invType === 'warehouse' ? '#58a6ff' : '#3fb950',
                 invType, companyId, invBusiness);
 
-        // TODO multi-empresa-nexus: nodo de sede creado aquí queda colgando de la empresa
-        // default en Nexus (syncNexusFromCRM no filtra por company_id de inventories todavía).
+        // Regla Yoe (14-sep) — BIDIRECCIONAL: inventario creado desde el selector → nodo
+        // Nexus colgando de la empresa dueña (empresa→almacén central→POS según el árbol).
+        try {
+            const nodeType = invType === 'warehouse' ? 'almacén' : 'punto_de_venta';
+            const nodeId = `nexus_inventory_${invId}`;
+            // Padre: si es almacén → nodo empresa; si es POS → primer almacén de la empresa.
+            let parentId = null;
+            if (companyId) {
+                const compNode = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL LIMIT 1").get(companyId);
+                if (invType === 'warehouse') {
+                    parentId = compNode ? compNode.id : 'nexus_company_miss_chulerias';
+                } else {
+                    const wh = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'almacén' AND archived_at IS NULL LIMIT 1").get(companyId);
+                    parentId = wh ? wh.id : (compNode ? compNode.id : 'nexus_company_miss_chulerias');
+                }
+            } else {
+                parentId = 'nexus_company_miss_chulerias';
+            }
+            db.prepare(`INSERT OR REPLACE INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y)
+                        VALUES (?, ?, ?, ?, 'online', ?, '{}', ?, '[]', ?, ?)`)
+                .run(nodeId, companyId, nodeType, cleanName.toUpperCase(),
+                     `Sede operativa (${code}).`, parentId,
+                     200 + Math.floor(Math.random() * 300), 450 + Math.floor(Math.random() * 200));
+        } catch (nexusErr) {
+            logError("POST /api/inventories (sincro Nexus)", nexusErr);
+        }
+
         const created = db.prepare('SELECT * FROM inventories WHERE id = ?').get(invId);
         res.status(201).json(created);
     } catch (e) {
@@ -9807,22 +9911,32 @@ app.get('/api/analysis', authenticate, (req, res) => {
             return res.status(400).json({ error: "from y to son obligatorios (YYYY-MM-DD)." });
         }
         const biz = business && isValidBusiness(business) ? business : null;
+        // Fase Empresas: scope por EMPRESA activa (company_id). Si no viene, consolidado.
+        const companyIdQ = req.query.company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
         const start = `${from} 00:00:00`;
         const end = `${to} 23:59:59`;
 
-        // Sedes del negocio (o todas)
-        const invs = biz
+        // Sedes del scope: empresa activa (si viene) > negocio > todas
+        const invs = companyId !== null
+            ? db.prepare('SELECT id FROM inventories WHERE company_id = ? ORDER BY id').all(companyId)
+            : biz
             ? db.prepare('SELECT id FROM inventories WHERE business = ? ORDER BY id').all(biz)
             : db.prepare('SELECT id FROM inventories ORDER BY id').all();
         const invIds = invs.map(i => String(i.id));
+        // Scope con 0 sedes (empresa sin inventarios, ej. Leo recién creada) → TODO en cero.
+        // IMPORTANTE: no eliminar el filtro IN () en ese caso o contaríamos TODAS las sedes.
+        const emptyScope = companyId !== null && invIds.length === 0;
         const invPh = invs.map(() => '?').join(',');
-        const invFilter = invIds.length ? `AND inventory_id IN (${invPh})` : '';
-        const invFilter2 = invIds.length ? `AND s.inventory_id IN (${invPh})` : '';
+        const invFilter = invIds.length ? `AND inventory_id IN (${invPh})` : (emptyScope ? 'AND 1 = 0' : '');
+        const invFilter2 = invIds.length ? `AND s.inventory_id IN (${invPh})` : (emptyScope ? 'AND 1 = 0' : '');
+        const scopeIds = invIds; // emptyScope: filtros '1=0' no llevan params
 
         // --- VENTAS ---
         const salesRows = db.prepare(`SELECT COALESCE(SUM(total),0) AS gross,
             COALESCE(SUM(cash_amount),0) AS cash, COALESCE(SUM(transfer_amount),0) AS transfer
-            FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(start, end, ...invIds);
+            FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(start, end, ...scopeIds);
         const salesGross = salesRows.gross || 0;
 
         // --- DEVOLUCIONES aprobadas (restan) ---
@@ -9830,21 +9944,21 @@ app.get('/api/analysis', authenticate, (req, res) => {
         try {
             const rr = db.prepare(`SELECT COALESCE(SUM(r.amount_returned),0) AS t FROM returns r
                 JOIN sales s ON s.id = r.sale_id
-                WHERE r.status = 'approved' AND r.date >= ? AND r.date <= ? ${invFilter2}`).get(start, end, ...invIds);
+                WHERE r.status = 'approved' AND r.date >= ? AND r.date <= ? ${invFilter2}`).get(start, end, ...scopeIds);
             returnsTotal = rr?.t || 0;
         } catch (e) {}
         const salesNet = Math.max(0, salesGross - returnsTotal);
 
         // --- INVERSIÓN (entradas/compras recibidas a costo) ---
         const inversion = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases
-            WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(start, end, ...invIds)?.t || 0;
+            WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(start, end, ...scopeIds)?.t || 0;
 
         // --- GASTOS (efectivo + transferencia) ---
         // expenses no tienen inventory_id: derivar sede por sesión (session -> inventory) o por usuario
         const expRows = db.prepare(`SELECT COALESCE(e.amount_cash, e.amount) AS cash, COALESCE(e.amount_transfer,0) AS transfer
             FROM expenses e
             LEFT JOIN sales_sessions ss ON ss.id = e.session_id
-            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}`).all(start, end, ...invIds);
+            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}`).all(start, end, ...scopeIds);
         const gastosCash = expRows.reduce((s, r) => s + (Number(r.cash) || 0), 0);
         const gastosTransfer = expRows.reduce((s, r) => s + (Number(r.transfer) || 0), 0);
         const gastos = gastosCash + gastosTransfer;
@@ -9869,7 +9983,7 @@ app.get('/api/analysis', authenticate, (req, res) => {
         // --- MERMAS (valor a precio de venta, como el Excel) ---
         const mermas = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
             FROM losses l JOIN products p ON p.id = l.product_id
-            WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : ''}`).get(start, end, ...invIds)?.t || 0;
+            WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : (emptyScope ? 'AND 1 = 0' : '')}`).get(start, end, ...scopeIds)?.t || 0;
 
         // --- COMPRAS DE DIVISAS (salida de MN a cambio de divisas; referencia) ---
         const cp = db.prepare(`SELECT COALESCE(SUM(amount_mn),0) AS mn, COALESCE(SUM(amount_divisas),0) AS div
@@ -9919,7 +10033,7 @@ app.get('/api/analysis', authenticate, (req, res) => {
             FROM sale_items si
             JOIN sales s ON s.id = si.sale_id
             JOIN products p ON p.id = si.product_id
-            WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(start, end, ...invIds);
+            WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(start, end, ...scopeIds);
         const cogs = cogsRow?.cogs || 0;
         const soldValue = cogsRow?.sv || 0;
         const gananciasParciales = soldValue > 0 ? soldValue - cogs : 0;
@@ -9933,8 +10047,8 @@ app.get('/api/analysis', authenticate, (req, res) => {
                 COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
             FROM expenses e
             LEFT JOIN sales_sessions ss ON ss.id = e.session_id
-            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}
-            GROUP BY e.type ORDER BY t DESC`).all(start, end, ...invIds);
+            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}
+            GROUP BY e.type ORDER BY t DESC`).all(start, end, ...scopeIds);
         // --- Histórico mensual (últimos 12 meses, mismas fórmulas que el período) ---
         const monthly = [];
         {
@@ -9948,19 +10062,19 @@ app.get('/api/analysis', authenticate, (req, res) => {
             for (const m of months) {
                 const ms = `${m}-01 00:00:00`;
                 const me = `${m}-31 23:59:59`;
-                const mv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(ms, me, ...invIds)?.t || 0;
+                const mv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(ms, me, ...scopeIds)?.t || 0;
                 const mc = db.prepare(`SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost, p.cost_mx, 0)),0) AS cogs,
                         COALESCE(SUM(si.quantity * si.price),0) AS sv
                     FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN products p ON p.id = si.product_id
-                    WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(ms, me, ...invIds);
-                const minv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(ms, me, ...invIds)?.t || 0;
+                    WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(ms, me, ...scopeIds);
+                const minv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(ms, me, ...scopeIds)?.t || 0;
                 const mg = db.prepare(`SELECT COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
                     FROM expenses e LEFT JOIN sales_sessions ss ON ss.id = e.session_id
-                    WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}`).get(ms, me, ...invIds)?.t || 0;
+                    WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}`).get(ms, me, ...scopeIds)?.t || 0;
                 const mw = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments WHERE status IN ('paid','approved') AND COALESCE(paid_at, requested_at) >= ? AND COALESCE(paid_at, requested_at) <= ?`).get(ms, me)?.t || 0;
                 const ml = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
                     FROM losses l JOIN products p ON p.id = l.product_id
-                    WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : ''}`).get(ms, me, ...invIds)?.t || 0;
+                    WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : (emptyScope ? 'AND 1 = 0' : '')}`).get(ms, me, ...scopeIds)?.t || 0;
                 const gp = (mc?.sv || 0) - (mc?.cogs || 0);
                 monthly.push({
                     month: m,
@@ -9978,13 +10092,13 @@ app.get('/api/analysis', authenticate, (req, res) => {
         }
         try {
             const dSales = db.prepare(`SELECT substr(date,1,10) AS day, SUM(total) AS t FROM sales
-                WHERE date >= ? AND date <= ? ${invFilter} GROUP BY day ORDER BY day`).all(start, end, ...invIds);
+                WHERE date >= ? AND date <= ? ${invFilter} GROUP BY day ORDER BY day`).all(start, end, ...scopeIds);
             const dExp = db.prepare(`SELECT substr(e.date,1,10) AS day,
                 COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
                 FROM expenses e
                 LEFT JOIN sales_sessions ss ON ss.id = e.session_id
-                WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : ''}
-                GROUP BY day ORDER BY day`).all(start, end, ...invIds);
+                WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}
+                GROUP BY day ORDER BY day`).all(start, end, ...scopeIds);
             const map = {};
             dSales.forEach(r => { (map[r.day] = map[r.day] || {}).ventas = r.t; });
             dExp.forEach(r => { (map[r.day] = map[r.day] || {}).gastos = r.t; });
@@ -10000,7 +10114,7 @@ app.get('/api/analysis', authenticate, (req, res) => {
             JOIN sales s ON si.sale_id = s.id
             JOIN products p ON si.product_id = p.id
             WHERE s.date >= ? AND s.date <= ? ${invFilter2}
-            GROUP BY p.id ORDER BY revenue DESC LIMIT 5`).all(start, end, ...invIds);
+            GROUP BY p.id ORDER BY revenue DESC LIMIT 5`).all(start, end, ...scopeIds);
 
         // --- Salud del stock del negocio (global, igual criterio que dashboard) ---
         const stockHealth = db.prepare(`SELECT

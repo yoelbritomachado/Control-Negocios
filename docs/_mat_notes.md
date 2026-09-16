@@ -1,0 +1,6 @@
+- Toda la info verificada contra el código actual (greps con línea) + PRAGMA read-only sobre server/inventory.db + MASTER_TASKLIST.md (leído completo, fuente de estado 13/09). No se modificó ningún archivo.
+- Nota: '/api/prices/*' y '/api/admin-periods/*' y '/api/banker/*' viven en módulos externos server/routes_*.js, no en index.js — importante para la web documental.
+- Ítems declarados en la tarea que NO se encontraron en el código actual: endpoints de 'backups' adicionales, divisas kanban (existe DIVISAS_KANBAN.md en raíz, referencial), y campo 'source legacy/crm' solo aplica a entry_docs (wage_payments usa source session_close/admin_period).
+- Frontend: client/src/pages = 25 archivos de página; las páginas History* y LegacyHistory se cargan; PricesPage se usa como pestaña dentro de Inventario (no ruta propia).
+- La sesión es 'un día de trabajo'; backend puerto 3002, frontend Vite 5173. hermes verify debe usarse con --skip-start (nota técnica MASTER_TASKLIST).
+- Pending conocido (no implementar): EXCEL-13 notificaciones mejoradas, EXCEL-14 rediseño visual de Análisis, origen de fecha configurable (espera VPS).
