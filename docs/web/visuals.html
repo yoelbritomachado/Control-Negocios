@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Visuales & QA — CRM Michulerías</title>
+<link rel="stylesheet" href="css/hub.css">
+</head><body>
+<div class="layout">
+<div id="hub-sidebar"></div>
+<main id="hub-main">
+<h1>📊 Visuales & QA</h1>
+<p>Gráficos SVG generados sin librerías (funcionan offline), datos verificables con fuente citada, galería con screenshots existentes, secciones Antes/Ahora, arquitectura y QA.</p>
+
+<h2 id="graficos">Gráficos</h2>
+<div id="charts"></div>
+
+<h2 id="antes-ahora">Antes / Ahora</h2>
+<div id="beforeafter"></div>
+
+<h2 id="galeria">Galería de pantallas reales</h2>
+<p>Screenshots existentes en <code>docs/assets/</code> (referenciados por ruta relativa — no se duplican ni se modifican).</p>
+<div class="shots" id="gallery"></div>
+
+<h2 id="arquitectura">Arquitectura técnica</h2>
+<div id="architecture"></div>
+
+<h2 id="qa">QA y problemas resueltos</h2>
+<div id="qa"></div>
+
+<footer id="hub-footer"></footer>
+</main>
+</div>
+<script>
+window.HUB_PAGE_SOURCES = [
+  "docs/_mat_sqlite_tables.md",
+  "docs/_mat_problemas_resueltos.md",
+  "docs/assets (screenshots existentes)",
+  "qa/REPORT_qa_final_20260911.md",
+  "git log"
+];
+</script>
+<script src="js/data/history.js"></script>
+<script src="js/data/state.js"></script>
+<script src="js/data/rules.js"></script>
+<script src="js/data/pending.js"></script>
+<script src="js/data/qa.js"></script>
+<script src="js/data/visuals.js"></script>
+<script src="js/search-index.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/search.js"></script>
+<script src="js/page-render.js"></script>
+<script src="js/app.js"></script>
+</body></html>

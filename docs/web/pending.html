@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pendientes — CRM Michulerías</title>
+<link rel="stylesheet" href="css/hub.css">
+</head><body>
+<div class="layout">
+<div id="hub-sidebar"></div>
+<main id="hub-main">
+<h1>⏳ Pendientes reales</h1>
+<p>Clasificación: <span class="badge HECHO">HECHO</span> verificado en código/git · <span class="badge PENDIENTE">PENDIENTE</span> activo en backlog · <span class="badge PAUSADO">PAUSADO</span> decisión expresa de Yoe · <span class="badge BLOQUEADO">BLOQUEADO</span> espera dependencia externa.</p>
+<p><b>Cruce 1 a 1</b> contra <code>_mat_pendientes_no_hechos.md</code>: ningún pendiente ya resuelto figura como abierto.</p>
+<div class="filters">
+  <select id="f-module"><option value="">Todos los módulos</option></select>
+  <select id="f-status">
+    <option value="">Todos los estados</option>
+    <option>HECHO</option><option>PENDIENTE</option><option>PAUSADO</option><option>BLOQUEADO</option>
+  </select>
+  <select id="f-priority"><option value="">Todas las prioridades</option></select>
+  <input id="f-text" type="search" placeholder="Filtrar por texto…">
+</div>
+<div id="pending-list"></div>
+
+<footer id="hub-footer"></footer>
+</main>
+</div>
+<script>
+window.HUB_PAGE_SOURCES = [
+  "docs/_mat_pendientes_no_hechos.md",
+  "MASTER_TASKLIST.md",
+  "KANBAN.md",
+  "DIVISAS_KANBAN.md",
+  "mch_crm_historial_recuperado.md"
+];
+</script>
+<script src="js/data/history.js"></script>
+<script src="js/data/state.js"></script>
+<script src="js/data/rules.js"></script>
+<script src="js/data/pending.js"></script>
+<script src="js/data/qa.js"></script>
+<script src="js/data/visuals.js"></script>
+<script src="js/search-index.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/search.js"></script>
+<script src="js/page-render.js"></script>
+<script src="js/app.js"></script>
+</body></html>

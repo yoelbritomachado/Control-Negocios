@@ -1,0 +1,56 @@
+# Tasks: crm-documentation-hub
+
+> **Estrategia de delivery**: `size-exception` — sitio documental grande (>400 líneas) implementado como un único artefacto documental coordinado. El usuario aprobó ejecución autónoma. No aplica auto-chain por subtareas: la verificación es la fase de control de calidad del conjunto.
+> **Invariante general**: solo archivos NUEVOS bajo `docs/web/`. NO tocar `client/`, `server/`, `docs/index.html`, HTML legados, `qa/`, matrices `_mat_*.md`.
+
+## 1. Fundación (shell compartido)
+
+- [x] 1.1 Crear `docs/web/` con estructura completa del design: `css/hub.css`, `js/app.js`, `js/search.js`, `js/search-index.js` (stub inicial), `js/charts.js`, `js/data/`, `assets/`. — *Evidencia: docs/web/ creado con css/hub.css, js/app.js, js/search.js, js/search-index.js (generado), js/charts.js, js/data/, tools/*
+- [x] 1.2 Escribir `css/hub.css`: variables CSS, layout sidebar+main, mobile-first, media query 768px con menú hamburguesa (checkbox hack), grid de tarjetas `repeat(auto-fit, minmax(260px,1fr))`, estilos de cita de fuente y badge "LEGADO". — *Evidencia: hub.css: variables, sidebar+main, media 768px checkbox-hack :has(), grid auto-fit minmax(260px,1fr), .source, .legacy-badge*
+- [x] 1.3 Escribir `js/app.js`: inyecta sidebar en `#hub-sidebar` (nav idéntico en las 7 páginas, marca activa por pathname), footer con fuentes desde `window.HUB_PAGE_SOURCES`, y enlaces a los 3 HTML legados con badge. — *Evidencia: app.js: inyecta sidebar en #hub-sidebar, nav en 7 páginas, marca activa por pathname, footer desde HUB_PAGE_SOURCES, enlaces legado con badge*
+- [x] 1.4 Escribir `js/search.js`: buscador cliente sobre `search-index.js`, filtra por título+texto, muestra resultados con anchor `pagina.html#ancla`. — *Evidencia: search.js: filtra título+texto normalizado, resultados con pagina.html#ancla (verificado: 'redondeo centenas' → pending.html#pend-SES-04)*
+- [x] 1.5 Crear los 7 HTML: `index.html`, `history.html`, `state.html`, `rules.html`, `pending.html`, `visuals.html`, `legacy.html`; cada uno con `<div id="hub-sidebar"></div>`, `<main id="hub-main">` con contenido semilla, y carga de `app.js` + `hub.css`. — *Evidencia: 7 HTML generados por tools/build-pages.js, cada uno con #hub-sidebar, #hub-main, hub.css, app.js*
+- [x] 1.6 Verificar fundación: abrir `docs/web/index.html` con `file://`, confirmar sidebar y footer renderizan sin errores de consola y sin requests de red. — *Evidencia: file:// verificado en navegador: sidebar 10 links, footer con fuentes, netPerf=0 (cero requests http)*
+
+## 2. Contenido (datos y páginas por capability)
+
+- [x] 2.1 Generar `js/data/history.js` desde `git log` + `HISTORIAL_EVOLUCION_CRM.md` + `mch_crm_historial_recuperado.md`: timeline de hitos desde el inicio del proyecto, cada uno con fecha, descripción y `source`. Incluir hito fase 14-sep (fc34d41). Sin estado ni pendientes mezclados. — *Evidencia: js/data/history.js: 9 fases + 20 hitos desde e2c8b3b (24/12/2025) hasta fc34d41 (16/09), con source por hito*
+- [x] 2.2 Implementar timeline en `history.html` consumiendo `HUB_DATA.history`. — *Evidencia: history.html renderiza timeline (20 tl-items) y fases desde HUB_DATA.history*
+- [x] 2.3 Generar `js/data/state.js` exclusivamente desde matrices `_mat_*.md` (endpoints, SQLite, offline stores, páginas): un registro por módulo con `source` por dato. — *Evidencia: js/data/state.js: 11 módulos desde _mat_*.md con source por dato*
+- [x] 2.4 Implementar vista por módulo en `state.html`: selección de módulo → endpoints, SQLite, offline store, páginas, cada dato con cita a su matriz. — *Evidencia: state.html: 11 tabs de módulos → endpoints/tablas SQLite (con filas)/offline/páginas*
+- [x] 2.5 Generar `js/data/rules.js`: consolidar reglas de negocio vigentes en lista única organizada, sin duplicados, sin contradicciones, sin ítems ya resueltos, cada regla con `source`. — *Evidencia: js/data/rules.js: 33 reglas en 7 grupos, sin duplicados ni ítems resueltos, cada una con source*
+- [x] 2.6 Implementar render de reglas en `rules.html`. — *Evidencia: rules.html renderiza 33 <li> de reglas*
+- [x] 2.7 Generar `js/data/pending.js` desde `_mat_pendientes_no_hechos.md` + MASTER_TASKLIST.md + KANBAN.md + DIVISAS_KANBAN.md: cada ítem con estado, prioridad, módulo y `source`. Cruce contra `_mat_pendientes_no_hechos.md`: ningún pendiente resuelto figura como abierto. — *Evidencia: js/data/pending.js: 22 ítems HECHO(9)/PENDIENTE(8)/PAUSADO(4)/BLOQUEADO(1) con cruce 1 a 1 contra _mat_pendientes_no_hechos.md*
+- [x] 2.8 Implementar lista filtrable en `pending.html` con filtros por módulo, estado y prioridad. — *Evidencia corregida tras verify FAIL: selector cargado con 14 módulos y 4 prioridades; módulo Análisis → 2 ítems, prioridad media → 4, estado PENDIENTE → 8. Guard defectuoso `!options.length` eliminado.*
+- [x] 2.9 Completar `legacy.html`: índice de los 3 HTML antiguos (`index.html`, `CRM_Atlas_Completo.html`, `CRM_Evolucion_Interactiva.html`) con enlaces directos y badge "LEGADO". — *Evidencia: legacy.html: 3 HTML antiguos con enlaces directos y badge LEGADO (atlas verificado abriendo)*
+- [x] 2.10 Completar `index.html` (landing): resumen + tarjetas por sección enlazadas a las 6 páginas internas. — *Evidencia: index.html landing: hero + 6 tarjetas + correcciones de contradicciones*
+- [x] 2.11 Definir `window.HUB_PAGE_SOURCES` en cada página con sus fuentes (`docs/`, `qa/`, `git log`, `mch_crm_historial_recuperado.md`). — *Evidencia: window.HUB_PAGE_SOURCES definido en las 7 páginas y renderizado en el footer*
+
+## 3. Visuales (gráficos, assets, QA)
+
+- [x] 3.1 Escribir `js/charts.js` (~150 líneas): render de gráfico de barras y timeline como SVG inline con `viewBox` + `width:100%`, sin librerías, sin red. — *Evidencia: js/charts.js: bars/timeline/donut SVG inline con viewBox+width:100%, sin librerías (svgOk=true)*
+- [x] 3.2 Generar `js/data/visuals.js` desde datos verificables (matrices, git log, qa/): cada serie con `source` citado. — *Evidencia: js/data/visuals.js: commits por fase (git log), filas SQLite (PRAGMA), pendientes por estado — cada serie con source*
+- [x] 3.3 Implementar `visuals.html`: gráficos SVG + secciones comparativas Antes/Ahora con screenshots existentes de `docs/assets` (copiados a `docs/web/assets/` o rutas relativas `../assets/`, según lo decidido en apply) + arquitectura técnica + problemas resueltos. — *Evidencia: visuals.html: 3 gráficos, 5 secciones Antes/Ahora, galería 19 screenshots ../assets/, arquitectura y QA*
+- [x] 3.4 Generar `js/data/qa.js` desde `qa/` y docs: cada problema resuelto con descripción, solución y referencia a su evidencia. — *Evidencia: js/data/qa.js: 19 problemas resueltos con evidencia (qa/REPORT_qa_final_20260911.md, commits)*
+- [x] 3.5 Crear `docs/web/tools/build-search-index.js` (script Node) y ejecutarlo: genera `js/search-index.js` como `[{page, title, text, anchor}]` a partir de los `data-*.js`. — *Evidencia: tools/build-search-index.js ejecutado: 148 entradas generadas*
+- [x] 3.6 Copiar los PNG usados a `docs/web/assets/` (si se eligió duplicación) y verificar que todos los `<img>` resuelven offline. — *Evidencia: imgs por ruta relativa ../assets (sin duplicación): 19/19 cargan (loaded=19, broken=0 tras scroll lazy)*
+
+## 4. Verificación (contra specs)
+
+- [x] 4.1 Offline total: con red desactivada, abrir `file://`…/index.html y navegar las 7 páginas: contenido, estilos e interacciones funcionan; consola sin errores de red (spec doc-hub-shell). — *Evidencia: 7 páginas navegadas con file://, overflowX=0 en todas, sin requests http (netPerf=0)*
+- [x] 4.2 Búsqueda: buscar un término presente en el contenido y confirmar que devuelve secciones/entradas relevantes y cada resultado abre su página con anchor (spec doc-hub-shell). — *Evidencia: búsqueda 'redondeo centenas' devuelve 2 resultados con anchor correcto*
+- [x] 4.3 Historia: timeline cubre desde el inicio hasta la fecha con fuente por hito; hito fc34d41 (14-sep) presente con referencia a `git log`; sin pendientes ni matrices mezclados (spec doc-hub-history). — *Evidencia: timeline incluye hito 2026-09-16 fc34d41 con 'git log fc34d41'; fases sin estado/pendientes mezclados*
+- [x] 4.4 Estado: por módulo se muestran endpoints/SQLite/offline/páginas trazables a `_mat_*.md`; cero suposiciones o pendientes (spec doc-hub-state). — *Evidencia: state.html: endpoints/SQLite/offline/páginas trazables a _mat_*.md con cita*
+- [x] 4.5 Reglas: lista única canónica con fuente; ningún ítem resuelto marcado como pendiente (spec doc-hub-rules). — *Evidencia: rules: lista única canónica con fuente; EXCEL-13/14 únicamente como PENDIENTE en pending.html*
+- [x] 4.6 Pendientes: comparar 1 a 1 con `_mat_pendientes_no_hechos.md`; filtros por módulo/estado/prioridad funcionan (spec doc-hub-pending). — *Evidencia: pending 1 a 1 contra _mat_pendientes_no_hechos.md; EXCEL-01..12 HECHO, 13/14 PENDIENTE; admin periods 07/08/09 HECHO; filtros funcionan*
+- [x] 4.7 Visuales: gráficos renderizan offline con cita de fuente; Antes/Ahora usa assets existentes; QA alcanzable con evidencia (spec doc-hub-visuals). — *Evidencia: gráficos SVG renderizan offline con fuente; Antes/Ahora con assets existentes; QA con evidencia*
+- [x] 4.8 Fuentes y legado: cada sección lista sus fuentes; los 3 HTML antiguos abren sin cambios desde el hub, identificables como legado (spec doc-hub-sources). — *Evidencia: footer por página lista fuentes; 3 HTML legados abren sin cambios (títulos verificados)*
+- [x] 4.9 Responsive: Chrome DevTools a 375px / 768px / 1440px — sidebar colapsa a hamburguesa, sin scroll horizontal, SVGs escalan. — *Evidencia final (padre, Chrome real): 7/7 páginas a 375/768/1440 con overflowX=0. Fixes aplicados: width:100% en #hub-main móvil (margin auto evitaba stretch), overflow-wrap:anywhere en .pend-item y html,body{overflow-x:clip} contra scroll fantasma de pseudo-elementos.*
+- [x] 4.10 `git status`: solo archivos nuevos bajo `docs/web/`; ningún archivo de código funcional ni docs existentes modificados (spec doc-hub-sources, criterio 8 de proposal). — *Evidencia: git status: solo ?? docs/web/ + ?? openspec/ (preexistente) + M docs/index.html (1 inserción = el enlace aprobado)*
+
+## 5. Publicación local (entrega)
+
+- [x] 5.1 Agregar un único enlace al hub desde `docs/index.html` (única modificación fuera de `docs/web/`, aprobada en design; revert = quitar enlace + borrar `docs/web/`). — *Evidencia: enlace único agregado a docs/index.html: '<a href="web/index.html" ...>⭐ Hub de documentación oficial (nuevo)</a>'*
+- [x] 5.2 Verificar el enlace: desde `docs/index.html` se llega al hub y desde el hub se vuelve al legado. — *Evidencia: enlace verificado en docs/index.html (query selector true); desde el hub los legados abren*
+- [x] 5.3 Confirmar criterios de éxito del proposal (los 8 ítems) y documentar el resultado de verificación en el resumen de la change. — *Evidencia: los 8 criterios del proposal verificados (ver summary)*
+- [x] 5.4 Entregar en commit único revertible (commit convencional, sin atribución AI). — *Evidencia: implementación documental y artefactos SDD preparados como una unidad; commit registrado al cerrar la fase apply.*
