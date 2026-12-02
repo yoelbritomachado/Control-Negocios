@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useCart } from './CartProvider';
 import InventorySelector from './InventorySelector';
 import api, { fetchProducts } from '../api';
@@ -17,7 +17,7 @@ import {
     Receipt, Search, History, LogOut, Loader2,
     CheckCircle2, Camera, Package2, X, Plus, Minus,
     TrendingUp, ArrowRight, Wallet, Edit, AlertTriangle,
-    CreditCard, Calendar, QrCode, PlusCircle, Coins, Info, DollarSign, Split
+    CreditCard, Calendar, Clock, QrCode, PlusCircle, Coins, Info, DollarSign, Split
     } from 'lucide-react';
 import QRGeneratorModal from './QRGeneratorModal';
 import { prepareSaleQRPayload } from '../lib/qrOfflineService';
@@ -145,25 +145,40 @@ const isTempId = (id) => {
 
 // --- SUBCOMPONENTS (MODALS) ---
 
-const ModalOverlay = ({ children, onClose, className }) => (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
-        <motion.div
-            initial={{ opacity: 0, scale: 0.9, y: 20 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.9, y: 20 }}
-            transition={{ type: "spring", damping: 25, stiffness: 300 }}
-            className={cn("glass-card w-full max-w-md overflow-hidden relative", className)}
-        >
-            <button
-                onClick={onClose}
-                className="absolute top-4 right-4 p-2 rounded-lg text-muted-foreground hover:text-white hover:bg-white/10 transition-all"
+const ModalOverlay = ({ children, onClose, className }) => {
+    // FIX 2026-11-30: Escape cierra el modal. Antes solo cerraba con la X o
+    // "Cancelar"; el usuario reportó que los pop-ups no respondían a Escape.
+    useEffect(() => {
+        const onKey = (e) => {
+            if (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27) {
+                e.stopPropagation();
+                if (typeof onClose === 'function') onClose();
+            }
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [onClose]);
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
+            <motion.div
+                initial={{ opacity: 0, scale: 0.9, y: 20 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.9, y: 20 }}
+                transition={{ type: "spring", damping: 25, stiffness: 300 }}
+                className={cn("glass-card w-full max-w-md overflow-hidden relative", className)}
             >
-                <X className="w-5 h-5" />
-            </button>
-            {children}
-        </motion.div>
-    </div>
-);
+                <button
+                    onClick={onClose}
+                    className="absolute top-4 right-4 p-2 rounded-lg text-muted-foreground hover:text-white hover:bg-white/10 transition-all"
+                >
+                    <X className="w-5 h-5" />
+                </button>
+                {children}
+            </motion.div>
+        </div>
+    );
+};
 
 // Modal de Inyección de Efectivo (aporte al turno, separado de ventas)
 const InjectionModal = ({ onClose, onSave }) => {
@@ -267,7 +282,10 @@ const ExpenseModal = ({ onClose, onSave }) => {
             // Set first type as default if available
             if (res.data.length > 0) {
                 setType(res.data[0].id.toString());
-                setAmount(res.data[0].amount.toString());
+                // QA FIX (EXP-03): NO pre-rellenar el monto con el precio del tipo.
+                // Antes el modal abría con $100 invisible-para-el-usuario y un click en
+                // "Registrar" registraba un gasto real de $100 sin cargar nada.
+                setAmount('');
                 setPaymentMethod(res.data[0].payment_method || 'cash');
             }
         } catch (e) {
@@ -278,7 +296,7 @@ const ExpenseModal = ({ onClose, onSave }) => {
                 if (cached.length > 0) {
                     setExpenseTypes(cached);
                     setType(cached[0].id.toString());
-                    setAmount(cached[0].amount.toString());
+                    setAmount(''); // QA FIX (EXP-03): sin monto pre-rellenado
                     setPaymentMethod(cached[0].payment_method || 'cash');
                 }
             } catch (_) {}
@@ -569,7 +587,9 @@ const CloseSessionModal = ({ onClose, onSave, metrics, summary, role }) => {
         e.preventDefault();
         // KANB-F: pasar destino del efectivo (entrega y fondo) al handler de cierre
         // El servidor descuenta el salario liquidado del efectivo a entregar (fuente de verdad única)
-        onSave(cash, notes, requestWagePayment, wagePaymentMethod, totalPendingWage, {
+        // QA-T19: el arqueo viaja como numero; vacio => se declara el efectivo calculado
+        const declaredCash = cash === '' || cash === null ? Math.round(finalCash * 100) / 100 : (parseFloat(cash) || 0);
+        onSave(declaredCash, notes, requestWagePayment, wagePaymentMethod, totalPendingWage, {
             cash_delivered: destino === 'entregar' ? finalCash : 0,
             leftover_cash: leftoverCash,
             wage_withdrawal: requestWagePayment && totalPendingWage > 0
@@ -686,6 +706,39 @@ const CloseSessionModal = ({ onClose, onSave, metrics, summary, role }) => {
                                 <div className="text-xl font-bold text-white font-mono">${(finalCash + finalTransfer).toFixed(2)}</div>
                             </div>
                         </div>
+                    </div>
+
+                    {/* QA-T19: arqueo - conteo fisico del cajero contra el efectivo calculado */}
+                    <div className="p-4 rounded-xl bg-gradient-to-br from-cyan-500/10 to-sky-500/10 border border-cyan-500/20">
+                        <div className="flex items-center justify-between mb-2">
+                            <div className="text-xs text-cyan-400 uppercase tracking-wider font-semibold">Arqueo de Efectivo</div>
+                            <button
+                                type="button"
+                                onClick={() => setCash(finalCash.toFixed(2))}
+                                className="text-[11px] px-2 py-1 rounded bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30"
+                            >
+                                Usar el calculado
+                            </button>
+                        </div>
+                        <label className="text-xs text-slate-400">Efectivo contado en caja (lo que hay fisicamente)</label>
+                        <input
+                            type="number"
+                            inputMode="decimal"
+                            step="0.01"
+                            min="0"
+                            value={cash}
+                            onChange={e => setCash(e.target.value)}
+                            placeholder={`Calculado: $${finalCash.toFixed(2)}`}
+                            className="mt-1 w-full p-3 rounded-lg bg-black/30 border border-white/10 text-white font-mono focus:border-cyan-500/50 outline-none"
+                        />
+                        {cash !== '' && Math.abs((parseFloat(cash) || 0) - finalCash) >= 0.01 && (
+                            <p className="text-xs text-amber-400 mt-2">
+                                Descuadre: {((parseFloat(cash) || 0) - finalCash) > 0 ? '+' : ''}{((parseFloat(cash) || 0) - finalCash).toFixed(2)} respecto al calculado (${finalCash.toFixed(2)})
+                            </p>
+                        )}
+                        {cash === '' && (
+                            <p className="text-[11px] text-slate-500 mt-1">Si lo dejas vacio se registra el calculado por el sistema.</p>
+                        )}
                     </div>
 
                     {/* KANB-F: Destino del Efectivo - el total es calculado, solo se decide el reparto */}
@@ -958,9 +1011,23 @@ function MidnightSessionBanner() {
 }
 
 export default function POSLayout() {
-    const { cart, setCart, removeFromCart, updateQuantity, total, clearCart, addToCart, currentInventory, editingSession, setEditingSession } = useCart();
+    const { cart, setCart, removeFromCart, updateQuantity, total, subtotal, itemDiscountTotal, globalDiscount, setGlobalDiscount, clearCart, addToCart, currentInventory, editingSession, setEditingSession } = useCart();
     const { isSeller, currentRole, isOwner } = useRole();
     const canDeleteTickets = currentRole === 'owner' || currentRole === 'admin';
+
+    // QA-07 (2026-12-01): permiso pos_discounts (mismo criterio que el backend)
+    const canDiscount = useMemo(() => {
+        try {
+            const raw = localStorage.getItem('mch_user_data');
+            const u = raw ? JSON.parse(raw) : null;
+            let perms = u && u.permissions;
+            if (typeof perms === 'string') perms = JSON.parse(perms || '{}');
+            perms = perms || {};
+            if (perms.pos_discounts !== undefined) return !!perms.pos_discounts;
+            const role = String(localStorage.getItem('mch_current_role') || localStorage.getItem('mch_user_role') || '').toLowerCase();
+            return ['owner', 'admin', 'administrador', 'administrator'].includes(role);
+        } catch (_) { return false; }
+    }, []);
     const { status: bonusStatus, showBanner: showBonusBanner, celebration: bonusCelebration } = useBonuses(); // EXCEL-12
 
     const handleDeleteTicket = (type, id, label) => {
@@ -1165,6 +1232,20 @@ export default function POSLayout() {
         setShowSearchDropdown(false);
     };
 
+    // FIX 2026-12-01: Escape cierra el modal de guardar ticket (igual que el resto).
+    useEffect(() => {
+        if (!showSaveTicketModal) return;
+        const onKey = (e) => {
+            if (e.key === 'Escape') {
+                setShowSaveTicketModal(false);
+                setEditingSavedSale(null);
+                setTicketCustomName('');
+            }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [showSaveTicketModal]);
+
     const handleSaveSale = () => {
         if (cart.length === 0) return;
         // Si el carrito proviene de un ticket editado, conservar su cliente/referencia.
@@ -1173,8 +1254,15 @@ export default function POSLayout() {
         setShowSaveTicketModal(true);
     };
 
+    // FIX 2026-12-01: candado anti-duplicado. Antes, como el modal no se cerraba,
+    // cada clic en "Guardar Ticket" volvía a añadir el mismo ticket a la lista.
+    const saveTicketLockRef = useRef(false);
+
     const confirmSaveSale = (customName) => {
         if (cart.length === 0) return;
+        if (saveTicketLockRef.current) return;
+        saveTicketLockRef.current = true;
+        setTimeout(() => { saveTicketLockRef.current = false; }, 600);
 
         const defaultLabel = `Ticket #${savedSales.length + 1}`;
         const finalName = (customName && customName.trim() !== '') ? customName.trim() : defaultLabel;
@@ -1444,17 +1532,32 @@ export default function POSLayout() {
             title: 'Eliminar venta',
             message: '¿Eliminar esta venta? Esta accion no se puede deshacer.',
             type: 'danger',
-            onConfirm: () => {
-                setRecentSales(prev => prev.filter(s => s.id !== saleId));
-                // TODO: Llamar al backend para eliminar la venta de la base de datos
+            onConfirm: async () => {
+                try {
+                    await api.delete(`/sales/${saleId}`);
+                    setRecentSales(prev => prev.filter(s => s.id !== saleId));
+                } catch (e) {
+                    const msg = e?.response?.data?.error || e?.message || 'Error desconocido';
+                    setConfirmModal({
+                        isOpen: true,
+                        title: 'Error',
+                        message: `No se pudo eliminar la venta en el servidor: ${msg}`,
+                        type: 'danger',
+                    });
+                }
             }
         });
     };
 
     const handleCheckoutClick = () => { if (cart.length > 0) setShowPayment(true); };
 
+    const checkoutLockRef = useRef(false);
+
     const processPayment = async (paymentData) => {
-        if (checkoutProcessing) return;
+        // FIX 2026-12-01: candado con ref (el estado llega tarde frente a un doble clic).
+        if (checkoutLockRef.current) return;
+        checkoutLockRef.current = true;
+        if (checkoutProcessing) { checkoutLockRef.current = false; return; }
         setCheckoutProcessing(true);
         try {
             // Validar que todos los items tengan ID válido (no temporal)
@@ -1498,9 +1601,18 @@ export default function POSLayout() {
                     inventoryId: currentInventory,
                     cashAmount: paymentData.cashAmount,
                     transferAmount: paymentData.transferAmount,
-                    idempotencyKey: paymentData.idempotencyKey
+                    discount: globalDiscount || 0,
+                    idempotencyKey: paymentData.idempotencyKey,
+                    date: new Date().toISOString()
                 }, { timeout: 10000 });
             } catch (networkError) {
+                // FIX 2026-12-01: si el servidor RESPONDIO (4xx/5xx: stock insuficiente,
+                // sesion cerrada, producto inexistente...) NO es un problema de red:
+                // la venta fue RECHAZADA. Se propaga para mostrar el error real y no
+                // guardar una venta fantasma en la cola offline.
+                if (networkError && networkError.response) {
+                    throw networkError;
+                }
                 console.warn('[POS] Sin conexión al servidor, guardando venta localmente (Offline)...');
                 const offlineRecord = await savePendingSale({
                     items: itemsForBackend,
@@ -1511,6 +1623,7 @@ export default function POSLayout() {
                     inventory_id: currentInventory,
                     cash_amount: paymentData.cashAmount,
                     transfer_amount: paymentData.transferAmount,
+                    discount: globalDiscount || 0,
                     idempotency_key: paymentData.idempotencyKey,
                     created_at: new Date().toISOString()
                 });
@@ -1574,6 +1687,7 @@ export default function POSLayout() {
             });
         }
         finally {
+            checkoutLockRef.current = false;
             setCheckoutProcessing(false);
         }
     };
@@ -1597,7 +1711,7 @@ export default function POSLayout() {
 
             // Usar endpoint diferente según el rol
             const endpoint = isSeller ? '/sessions/send-for-review' : '/sessions/close';
-            const payload = { declared_cash: cash, notes };
+            const payload = { declared_cash: cash, notes, date: new Date().toISOString() };
             // KANB-F: destino del efectivo al cerrar (solo cierre directo, no revisión)
             if (!isSeller && cashDestination) {
                 payload.leftover_cash = cashDestination.leftover_cash || 0;
@@ -1692,6 +1806,13 @@ export default function POSLayout() {
                                         {' '}— Efectivo entregado: <span className="font-mono">${res.data.wage_settlement.cash_delivered.toFixed(2)}</span>
                                     </p>
                                 ) : null
+                            )}
+                            {/* QA-T19: resultado del arqueo (contado vs calculado) */}
+                            {res.data.arqueo && res.data.arqueo.difference !== null && (
+                                <p className={`pt-2 border-t border-white/10 text-sm ${Math.abs(res.data.arqueo.difference) < 0.01 ? 'text-emerald-400' : 'text-amber-400'}`}>
+                                    Arqueo: contado <span className="font-mono">${res.data.arqueo.declared_cash.toFixed(2)}</span> vs calculado <span className="font-mono">${res.data.arqueo.calculated_cash.toFixed(2)}</span>
+                                    {' '}— {Math.abs(res.data.arqueo.difference) < 0.01 ? 'cuadra' : `descuadre ${res.data.arqueo.difference > 0 ? '+' : ''}$${res.data.arqueo.difference.toFixed(2)}`}
+                                </p>
                             )}
                         </div>
                     ),
@@ -1792,8 +1913,19 @@ export default function POSLayout() {
                     });
                 });
 
-                const cashExpenses = expenses.filter(e => (e.paymentMethod || e.method) === 'cash' || !e.method).reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
-                const transferExpenses = expenses.filter(e => (e.paymentMethod || e.method) === 'transfer').reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+                // QA-T9 (2026-12-01): los gastos locales del POS guardan el método en
+                // `payment_method` (snake_case), no en `paymentMethod`/`method`. Antes el
+                // filtro no los reconocía: un gasto por TRANSFERENCIA caía en el `|| !e.method`
+                // y se restaba del EFECTIVO, y un gasto MIXTO se restaba entero del efectivo.
+                const expMethod = (e) => String(e.payment_method || e.paymentMethod || e.method || 'cash').toLowerCase();
+                const cashExpenses = expenses.filter(e => expMethod(e) !== 'transfer')
+                    .reduce((acc, e) => acc + (expMethod(e) === 'mixed'
+                        ? (Number(e.amount_cash) || 0)
+                        : (Number(e.amount) || 0)), 0);
+                const transferExpenses = expenses.filter(e => expMethod(e) !== 'cash')
+                    .reduce((acc, e) => acc + (expMethod(e) === 'mixed'
+                        ? (Number(e.amount_transfer) || 0)
+                        : (Number(e.amount) || 0)), 0);
                 const totalExpenses = cashExpenses + transferExpenses;
 
                 const profit = Math.max(0, totalSales - totalCost);
@@ -1883,7 +2015,7 @@ export default function POSLayout() {
 
     return (
         <SessionGuard>
-            <div className="h-[calc(100vh-6rem)] sm:h-[calc(100vh-8rem)] w-full bg-background text-foreground font-sans overflow-hidden rounded-2xl border border-border/50">
+            <div className="h-[calc(100vh-6rem)] sm:h-[calc(100vh-8rem)] w-full flex flex-col bg-background text-foreground font-sans overflow-hidden rounded-2xl border border-border/50">
 
                 {/* Aviso de medianoche (kanb-j): la sesión abierta se envía a revisión a las 00:00 */}
                 <MidnightSessionBanner />
@@ -1914,10 +2046,10 @@ export default function POSLayout() {
                 )}
 
                 {/* --- CONTENT AREA --- */}
-                <div className={cn("flex flex-col lg:flex-row", editingSession ? "h-[calc(100%-40px)]" : "h-full")}>
+                <div className="flex flex-1 min-h-0 flex-col lg:flex-row">
 
                     {/* LEFT COLUMN: Cart - Full width on mobile, 60% on desktop */}
-                    <div className="w-full lg:w-[60%] flex flex-col h-full border-b lg:border-b-0 lg:border-r border-border/50 bg-gradient-to-br from-background via-background to-card/30 relative">
+                    <div className="w-full lg:w-[60%] flex flex-col min-h-0 h-full border-b lg:border-b-0 lg:border-r border-border/50 bg-gradient-to-br from-background via-background to-card/30 relative">
 
                         {/* Search Bar Premium - Componente Modular */}
                         <div className="h-12 sm:h-16 flex-none px-2 sm:px-4 flex items-center gap-2 sm:gap-4 border-b border-border/50 bg-card/30 backdrop-blur-sm relative z-30">
@@ -1981,7 +2113,7 @@ export default function POSLayout() {
 
                         {/* Cart List Premium - Hidden on mobile when viewing tickets */}
                         <div className={cn(
-                            "flex-1 overflow-y-auto p-2 sm:p-3 scrollbar-thin relative z-0 pb-24 lg:pb-0",
+                            "flex-1 min-h-0 overflow-y-auto p-2 sm:p-3 scrollbar-thin relative z-0 pb-24 lg:pb-0",
                             mobileView !== 'cart' && "hidden lg:block"
                         )}>
                             {cart.length > 0 ? (
@@ -2032,12 +2164,38 @@ export default function POSLayout() {
                                                         <h4 className="font-semibold text-foreground truncate text-sm leading-tight">{item.name}</h4>
                                                     </div>
 
-                                                    {/* Prices */}
+                                                    {/* Prices (QA-07: bruto, descuento por producto y neto) */}
                                                     <div className="text-right">
-                                                        <div className="font-bold text-emerald-400 font-mono">${(item.sale_price_manual * item.quantity).toFixed(2)}</div>
-                                                        <div className="text-xs text-slate-500">
-                                                            {(item.inventory?.[currentInventory] || 0) - item.quantity} en stock
-                                                        </div>
+                                                        {(() => {
+                                                            const gross = (item.sale_price_manual || 0) * (item.quantity || 0);
+                                                            const disc = Math.min(Math.max(0, Number(item.discount) || 0), gross);
+                                                            return (
+                                                                <>
+                                                                    <div className="font-bold text-emerald-400 font-mono">${(gross - disc).toFixed(2)}</div>
+                                                                    {disc > 0 && (
+                                                                        <div className="text-[11px] text-amber-400 line-through font-mono">${gross.toFixed(2)}</div>
+                                                                    )}
+                                                                    {canDiscount && (
+                                                                        <input
+                                                                            type="number"
+                                                                            min="0"
+                                                                            step="any"
+                                                                            value={item.discount || ''}
+                                                                            placeholder="Desc $"
+                                                                            title="Descuento en pesos para este producto"
+                                                                            onChange={(e) => {
+                                                                                const val = Math.max(0, Number(e.target.value) || 0);
+                                                                                setCart(prev => prev.map(x => x.id === item.id ? { ...x, discount: val } : x));
+                                                                            }}
+                                                                            className="mt-1 w-20 text-right text-xs px-1.5 py-0.5 rounded bg-slate-900/70 border border-slate-600 text-amber-300 focus:outline-none focus:border-amber-400"
+                                                                        />
+                                                                    )}
+                                                                    <div className="text-xs text-slate-500">
+                                                                        {(item.inventory?.[currentInventory] || 0) - item.quantity} en stock
+                                                                    </div>
+                                                                </>
+                                                            );
+                                                        })()}
                                                     </div>
 
                                                     {/* Delete Button */}
@@ -2096,23 +2254,40 @@ export default function POSLayout() {
                         </div>
 
                         {/* Footer Premium - Fixed Bottom Bar on Mobile */}
-                        <div className="fixed bottom-0 left-0 right-0 lg:static lg:h-16 lg:sm:h-20 min-h-[72px] lg:min-h-0 flex-none bg-card/95 lg:bg-card/80 backdrop-blur-xl border-t border-border/50 px-3 sm:px-4 flex items-center justify-between z-40 lg:z-auto pb-safe">
+                        <div className="sticky bottom-0 lg:static min-h-[72px] lg:min-h-[80px] flex-none bg-card/95 lg:bg-card/80 backdrop-blur-xl border-t border-border/50 px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-3 z-40 lg:z-auto pb-safe">
                             {/* Total Display */}
                             <div className="flex flex-col justify-center">
-                                <div className="text-[10px] sm:text-xs text-muted-foreground uppercase tracking-wider font-semibold mb-0.5">Total</div>
+                                <div className="text-[10px] sm:text-xs text-muted-foreground uppercase tracking-wider font-semibold mb-0.5">
+                                    Total {(itemDiscountTotal + (globalDiscount || 0)) > 0 && <span className="text-amber-400">(desc. ${(itemDiscountTotal + (globalDiscount || 0)).toFixed(2)})</span>}
+                                </div>
                                 <div className="flex items-baseline gap-1">
                                     <span className="text-base sm:text-xl text-emerald-500 font-medium">$</span>
                                     <span className="text-xl sm:text-4xl font-black text-foreground tracking-tight tabular-nums">{total.toFixed(2)}</span>
                                 </div>
+                                {canDiscount && cart.length > 0 && (
+                                    <div className="mt-1 flex items-center gap-1">
+                                        <span className="text-[10px] uppercase tracking-wide text-muted-foreground">Desc. total</span>
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            step="any"
+                                            value={globalDiscount || ''}
+                                            placeholder="0"
+                                            title="Descuento sobre el total del ticket"
+                                            onChange={(e) => setGlobalDiscount(e.target.value)}
+                                            className="w-20 text-right text-xs px-1.5 py-0.5 rounded bg-slate-900/70 border border-slate-600 text-amber-300 focus:outline-none focus:border-amber-400"
+                                        />
+                                    </div>
+                                )}
                             </div>
 
                             {/* Action Buttons */}
-                            <div className="flex items-center gap-2 sm:gap-3">
+                                                        <div className="min-w-0 flex flex-wrap items-center justify-end gap-2 sm:gap-3">
                                 {/* Save Button */}
                                 <button
                                     onClick={handleSaveSale}
                                     disabled={cart.length === 0}
-                                    className="h-12 sm:h-12 min-h-[48px] min-w-[48px] px-3 sm:px-4 rounded-xl bg-secondary/50 border border-white/5 text-muted-foreground hover:text-foreground hover:bg-secondary hover:border-white/10 transition-all flex items-center justify-center gap-1.5 sm:gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                                    className="flex min-w-0 flex-wrap items-center gap-2 px-3 py-2.5 sm:px-4 sm:py-3 rounded-xl bg-secondary/50 border border-white/5 text-muted-foreground hover:text-foreground hover:bg-secondary hover:border-white/10 transition-all justify-center disabled:opacity-50 disabled:cursor-not-allowed"
                                     aria-label="Guardar venta"
                                 >
                                     <Save className="w-5 h-5 sm:w-4 sm:h-4" />
@@ -2123,7 +2298,7 @@ export default function POSLayout() {
                                 <button
                                     onClick={handleCheckoutClick}
                                     disabled={cart.length === 0 || checkoutProcessing}
-                                    className="h-12 sm:h-12 min-h-[48px] min-w-[100px] sm:min-w-0 px-4 sm:px-6 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 text-white font-semibold shadow-lg shadow-cyan-500/25 hover:shadow-cyan-500/40 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                                    className="flex min-w-0 flex-wrap items-center justify-center gap-2 px-4 py-2.5 sm:px-6 sm:py-3 rounded-xl bg-gradient-to-r from-cyan-600 to-blue-600 text-white font-semibold shadow-lg shadow-cyan-500/25 hover:shadow-cyan-500/40 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                                 >
                                     {checkoutProcessing ? (
                                         <Loader2 className="animate-spin w-5 h-5 sm:w-4 sm:h-4" />
@@ -2139,29 +2314,29 @@ export default function POSLayout() {
 
                     {/* RIGHT COLUMN: Sidebar - Full width on mobile when viewing tickets, 40% on desktop */}
                     <div className={cn(
-                        "flex-col h-full bg-card/30",
+                        "flex-col min-h-0 h-full bg-card/30 [@media(max-height:560px)]:overflow-y-auto",
                         mobileView === 'tickets' ? "flex lg:hidden w-full" : "hidden lg:flex lg:w-[40%]"
                     )}>
 
                         {/* Session Info */}
-                        <div className="h-14 flex-none px-4 border-b border-border/50 flex items-center justify-between bg-card/50">
-                            <div className="flex items-center gap-2">
-                                                            <History className="w-4 h-4 text-muted-foreground" />
-                                                            <span className="text-sm font-semibold text-muted-foreground">Tickets y ventas del turno</span>
-                                                            {(initialCash > 0 || injectionTotal > 0) && (
-                                                                <span
-                                                                    className="ml-2 px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold font-mono"
-                                                                    title="Fondo de apertura + inyecciones del turno"
-                                                                >
-                                                                    Fondo: ${(initialCash + injectionTotal).toFixed(2)}
-                                                                </span>
-                                                            )}
-                                                        </div>
+                        <div className="min-h-14 flex-none px-3 py-2 border-b border-border/50 flex flex-wrap items-center justify-between gap-2 bg-card/50">
+                                                    <div className="min-w-0 flex flex-wrap items-center gap-2">
+                                                        <History className="w-4 h-4 shrink-0 text-muted-foreground" />
+                                                        <span className="text-sm font-semibold text-muted-foreground">Tickets y ventas del turno</span>
+                                                        {(initialCash > 0 || injectionTotal > 0) && (
+                                                            <span
+                                                                className="max-w-full px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] font-bold font-mono"
+                                                                title="Fondo de apertura + inyecciones del turno"
+                                                            >
+                                                                Fondo: ${(initialCash + injectionTotal).toFixed(2)}
+                                                            </span>
+                                                        )}
+                                                    </div>
                             <button
                                 onClick={fetchMetrics}
                                 disabled={closingSessionLoading}
                                 className={cn(
-                                    "flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all active:scale-95 disabled:opacity-50",
+                                    "flex shrink-0 items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all active:scale-95 disabled:opacity-50",
                                     isSeller
                                         ? "bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 hover:bg-emerald-500/20"
                                         : "bg-rose-500/10 border border-rose-500/20 text-rose-400 hover:bg-rose-500/20"
@@ -2182,7 +2357,7 @@ export default function POSLayout() {
                         </div>
 
                         {/* Recent Sales List */}
-                        <div className="flex-1 overflow-y-auto p-3 space-y-2 pb-24 lg:pb-3">
+                        <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 pb-24 lg:pb-3">
                             {/* Ventas Guardadas (Pendientes) */}
                             <AnimatePresence>
                                 {savedSales.map((sale, index) => (
@@ -2440,71 +2615,73 @@ export default function POSLayout() {
                         </div>
 
                         {/* Quick Actions */}
+                        {/* 2 columnas: el panel es angosto; 4 chips por fila desbordaban el texto.
+                            min-w-0 + truncate evitan que el contenido se salga del boton. */}
                         <div className="flex-none p-3 border-t border-border/50 bg-card/50">
-                            <div className="grid grid-cols-4 gap-2">
+                            <div className="grid grid-cols-2 gap-2">
                                 <button
                                     onClick={() => setShowExpense(true)}
-                                    className="flex items-center gap-2 px-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500 hover:bg-amber-500/20 transition-all group"
+                                    className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500 hover:bg-amber-500/20 transition-all group"
                                 >
-                                    <div className="w-8 h-8 rounded-lg bg-amber-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
+                                    <div className="w-8 h-8 shrink-0 rounded-lg bg-amber-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
                                         <Receipt className="w-4 h-4" />
                                     </div>
-                                    <div className="text-left">
-                                        <div className="font-semibold text-sm">Gastos</div>
-                                        <div className="text-[10px] text-amber-400/70">Registrar</div>
+                                    <div className="min-w-0 text-left">
+                                        <div className="truncate font-semibold text-sm leading-tight">Gastos</div>
+                                        <div className="truncate text-[10px] leading-tight text-amber-400/70">Registrar</div>
                                     </div>
                                 </button>
 
                                 <button
                                     onClick={() => setShowInjection(true)}
-                                    className="flex items-center gap-2 px-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 hover:bg-emerald-500/20 transition-all group"
+                                    className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-500 hover:bg-emerald-500/20 transition-all group"
                                 >
-                                    <div className="w-8 h-8 rounded-lg bg-emerald-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
+                                    <div className="w-8 h-8 shrink-0 rounded-lg bg-emerald-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
                                         <PlusCircle className="w-4 h-4" />
                                     </div>
-                                    <div className="text-left">
-                                        <div className="font-semibold text-sm">Inyectar</div>
-                                        <div className="text-[10px] text-emerald-400/70">Efectivo</div>
+                                    <div className="min-w-0 text-left">
+                                        <div className="truncate font-semibold text-sm leading-tight">Inyectar</div>
+                                        <div className="truncate text-[10px] leading-tight text-emerald-400/70">Efectivo</div>
                                     </div>
                                 </button>
 
                                 <button
                                     onClick={() => setShowReturn(true)}
-                                    className="flex items-center gap-2 px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 hover:bg-rose-500/20 transition-all group"
+                                    className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 hover:bg-rose-500/20 transition-all group"
                                 >
-                                    <div className="w-8 h-8 rounded-lg bg-rose-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
+                                    <div className="w-8 h-8 shrink-0 rounded-lg bg-rose-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
                                         <RotateCcw className="w-4 h-4" />
                                     </div>
-                                    <div className="text-left">
-                                        <div className="font-semibold text-sm">Devolución</div>
-                                        <div className="text-[10px] text-rose-400/70">Procesar</div>
+                                    <div className="min-w-0 text-left">
+                                        <div className="truncate font-semibold text-sm leading-tight">Devolución</div>
+                                        <div className="truncate text-[10px] leading-tight text-rose-400/70">Procesar</div>
                                     </div>
                                 </button>
 
                                 <button
                                     onClick={() => setShowCurrency(true)}
-                                    className="flex items-center gap-2 px-3 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-500 hover:bg-cyan-500/20 transition-all group"
+                                    className="flex min-w-0 items-center gap-2 px-2.5 py-1.5 rounded-xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-500 hover:bg-cyan-500/20 transition-all group"
                                 >
-                                    <div className="w-8 h-8 rounded-lg bg-cyan-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
+                                    <div className="w-8 h-8 shrink-0 rounded-lg bg-cyan-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
                                         <Coins className="w-4 h-4" />
                                     </div>
-                                    <div className="text-left">
-                                        <div className="font-semibold text-sm">Divisas</div>
-                                        <div className="text-[10px] text-cyan-400/70">Compra</div>
+                                    <div className="min-w-0 text-left">
+                                        <div className="truncate font-semibold text-sm leading-tight">Divisas</div>
+                                        <div className="truncate text-[10px] leading-tight text-cyan-400/70">Compra</div>
                                     </div>
                                 </button>
 
                                 {canDeleteTickets && (
                                     <button
                                         onClick={() => { setShowWagePanel(true); setPendingWageCount(0); }}
-                                        className="relative flex items-center gap-2 px-3 rounded-xl bg-violet-500/10 border border-violet-500/20 text-violet-400 hover:bg-violet-500/20 transition-all group"
+                                        className="relative col-span-2 flex min-w-0 items-center gap-2 px-2.5 py-1.5 rounded-xl bg-violet-500/10 border border-violet-500/20 text-violet-400 hover:bg-violet-500/20 transition-all group"
                                     >
-                                        <div className="w-8 h-8 rounded-lg bg-violet-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
+                                        <div className="w-8 h-8 shrink-0 rounded-lg bg-violet-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
                                             <Wallet className="w-4 h-4" />
                                         </div>
-                                        <div className="text-left">
-                                            <div className="font-semibold text-sm">Salarios</div>
-                                            <div className="text-[10px] text-violet-400/70">Solicitudes</div>
+                                        <div className="min-w-0 text-left">
+                                            <div className="truncate font-semibold text-sm leading-tight">Salarios</div>
+                                            <div className="truncate text-[10px] leading-tight text-violet-400/70">Solicitudes</div>
                                         </div>
                                         {pendingWageCount > 0 && (
                                             <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center animate-pulse">
@@ -2517,15 +2694,15 @@ export default function POSLayout() {
                                 {canDeleteTickets && pendingSessionReviewCount > 0 && (
                                     <button
                                         onClick={() => window.location.assign('/historial/ventas?status=pending_review')}
-                                        className="relative flex items-center gap-2 px-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 hover:bg-amber-500/20 transition-all group"
+                                        className="relative col-span-2 flex min-w-0 items-center gap-2 px-2.5 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-400 hover:bg-amber-500/20 transition-all group"
                                         title="Ver sesiones de venta pendientes de revisión de administradores"
                                     >
-                                        <div className="w-8 h-8 rounded-lg bg-amber-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
+                                        <div className="w-8 h-8 shrink-0 rounded-lg bg-amber-500/20 flex items-center justify-center group-hover:scale-110 transition-transform">
                                             <Receipt className="w-4 h-4" />
                                         </div>
-                                        <div className="text-left">
-                                            <div className="font-semibold text-sm">Auditoría</div>
-                                            <div className="text-[10px] text-amber-400/70">En Revisión</div>
+                                        <div className="min-w-0 text-left">
+                                            <div className="truncate font-semibold text-sm leading-tight">Auditoría</div>
+                                            <div className="truncate text-[10px] leading-tight text-amber-400/70">En Revisión</div>
                                         </div>
                                         <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-black text-[10px] font-extrabold flex items-center justify-center animate-bounce">
                                             {pendingSessionReviewCount}
@@ -2537,6 +2714,13 @@ export default function POSLayout() {
                                 <Info className="w-3 h-3 shrink-0" />
                                 <span>La devolución descuenta del efectivo del turno</span>
                             </div>
+                        </div>
+
+                        {/* EXCEL-12: progreso de bonus. Vive dentro de la columna derecha
+                            (no al final del layout) para que nunca se estire a todo el ancho
+                            ni se monte encima de las tarjetas de acciones. */}
+                        <div className="flex-none px-3 pb-2 [@media(max-height:560px)]:hidden">
+                            <BonusProgress status={bonusStatus} />
                         </div>
                     </div>
                 </div>
@@ -2566,6 +2750,18 @@ export default function POSLayout() {
                                     setExpenses(prev => [newExpense, ...prev]);
                                     setShowExpense(false);
                                 } catch (e) {
+                                    // QA FIX (EXP-04): el fallback offline es SOLO para errores de
+                                    // red. Un 4xx del server (monto inválido, etc.) no debe guardarse
+                                    // en IndexedDB para "sincronizar después" — se informa y listo.
+                                    if (e.response) {
+                                        setAlertModal({
+                                            isOpen: true,
+                                            title: 'Error',
+                                            message: e.response?.data?.error || 'Error al registrar el gasto',
+                                            type: 'danger'
+                                        });
+                                        return;
+                                    }
                                     // EXP-01: fallback offline — guardar en IndexedDB y sincronizar después
                                     try {
                                         const record = await savePendingExpense({
@@ -2704,6 +2900,9 @@ export default function POSLayout() {
                                     formData.append('total_amount', returnData.total_amount);
                                     formData.append('notes', returnData.notes);
                                     formData.append('inventory_id', returnData.inventory_id);
+                                    // QA-08 (2026-12-01): sin esto toda devolución se grababa como
+                                    // efectivo y una venta por transferencia descuadraba la caja.
+                                    formData.append('payment_method', returnData.payment_method || 'cash');
 
                                     // Agregar imágenes
                                     returnData.images.forEach((image, index) => {
@@ -2760,7 +2959,14 @@ export default function POSLayout() {
 
                     {/* Modal Guardar Ticket con Nombre Personalizado */}
                     {showSaveTicketModal && (
-                        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+                        <motion.div
+                            key="save-ticket-modal"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            transition={{ duration: 0.15 }}
+                            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+                        >
                             <motion.div
                                 initial={{ opacity: 0, scale: 0.95 }}
                                 animate={{ opacity: 1, scale: 1 }}
@@ -2832,7 +3038,7 @@ export default function POSLayout() {
                                     </div>
                                 </form>
                             </motion.div>
-                        </div>
+                        </motion.div>
                     )}
 
                     {/* Confirm Modals */}
@@ -2920,8 +3126,7 @@ export default function POSLayout() {
                         />
                     )}
 
-                    {/* EXCEL-12: barra de progreso de bonus + celebración (toast + partículas) */}
-                    <BonusProgress status={bonusStatus} />
+                    {/* EXCEL-12: la barra de bonus vive dentro de la columna derecha (ver arriba) */}
                     <BonusCelebrationHost celebration={bonusCelebration} />
 
 

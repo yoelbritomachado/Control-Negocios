@@ -96,7 +96,7 @@ export default function HistoryCurrencyPage() {
                         <span>Total MN pagado</span>
                     </div>
                     <div className="text-2xl font-bold text-white font-mono">
-                        ${Number(summary.total_mn || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                        ${Number(summary.total_mn || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                     </div>
                 </div>
                 {['USD', 'EUR', 'MXN'].map(cur => (
@@ -106,7 +106,7 @@ export default function HistoryCurrencyPage() {
                             <span>Total comprado — {cur}</span>
                         </div>
                         <div className="text-2xl font-bold text-white font-mono">
-                            {Number(summary.by_currency?.[cur] || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                            {Number(summary.by_currency?.[cur] || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                         </div>
                     </div>
                 ))}
@@ -187,13 +187,13 @@ export default function HistoryCurrencyPage() {
                                     </td>
                                     <td className="py-2.5 px-3 uppercase font-semibold text-cyan-300">{String(p.currency || 'USD')}</td>
                                     <td className="py-2.5 px-3 text-right font-bold font-mono text-white">
-                                        {Number(p.amount_divisas || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                                        {Number(p.amount_divisas || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-mono text-slate-300">
-                                        ${Number(p.cost_per_divisa || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                                        ${Number(p.cost_per_divisa || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                                     </td>
                                     <td className="py-2.5 px-3 text-right font-bold font-mono text-cyan-300">
-                                        ${Number(p.amount_mn || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                                        ${Number(p.amount_mn || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                                     </td>
                                     <td className="py-2.5 px-3">
                                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${

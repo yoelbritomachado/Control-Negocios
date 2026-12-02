@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { FaSave, FaTimes, FaShieldAlt, FaTrash, FaUserShield, FaBan, FaSignOutAlt, FaToggleOn, FaToggleOff, FaCoins, FaUpload, FaExclamationTriangle, FaReceipt } from 'react-icons/fa';
 import ExpenseTypesConfig from './ExpenseTypesConfig';
+import { useRole } from '../hooks/useRole';
 
 const SettingsModal = ({
   isOpen,
@@ -24,7 +25,9 @@ const SettingsModal = ({
   const [activeTab, setActiveTab] = useState('general');
   // Use currentUser object to determine admin status
   // Either by explicit role OR by fallback to hardcoded email for safety
-  const isAdmin = (currentUser?.role === 'admin') || (currentUser?.email === 'yoelbritomachado@gmail.com');
+  const { isAdmin: effIsAdmin } = useRole();
+  // VIEW-AS (2026-09-27): rol EFECTIVO, no el de currentUser ni el email hardcodeado.
+  const isAdmin = effIsAdmin;
 
   const handleSettingChange = (e) => {
     const { name, value } = e.target;

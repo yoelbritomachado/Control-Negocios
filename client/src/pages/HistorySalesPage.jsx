@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     Receipt,
@@ -15,12 +15,12 @@ import {
     ChevronUp,
     ShoppingBag,
     AlertCircle,
-    RotateCcw,
     Save,
     QrCode,
     Camera,
     CheckCircle2,
-    Loader2
+    Loader2,
+    Trash2
 } from 'lucide-react';
 import SwipeToConfirm from '../components/SwipeToConfirm';
 import { cn } from '../lib/utils';
@@ -177,6 +177,7 @@ export default function HistorySalesPage() {
     const navigate = useNavigate();
     const { currentInventory, cart, setCart, setSavedSales } = useCart();
     const [sales, setSales] = useState([]);
+    const fetchSeqRef = useRef(0); // descarta respuestas viejas del historial (carrera con el DELETE)
     const [loading, setLoading] = useState(true);
     const [qrScannerOpen, setQrScannerOpen] = useState(false);
     const [qrConfirmationModal, setQrConfirmationModal] = useState(null); // { type, checkResult, qrData }
@@ -190,11 +191,21 @@ export default function HistorySalesPage() {
     const [approvingSessionId, setApprovingSessionId] = useState(null);
     const [actionFeedback, setActionFeedback] = useState(null); // { type: 'success' | 'error', message: '' }
     // KANB-H: modales de confirmación con swipe
-    const [deleteConfirm, setDeleteConfirm] = useState(null); // { saleId, inventory }
+    const [deleteConfirm, setDeleteConfirm] = useState(null); // { saleId, total, inventory }
+    const [deleteAsk, setDeleteAsk] = useState(null); // pop-up "¿Seguro?" tras el slide (venta)
+    const [restoreStockChoice, setRestoreStockChoice] = useState(true); // devolver productos al inventario
+    const [deleteSessionConfirm, setDeleteSessionConfirm] = useState(null); // { sessionId, total, tickets }
+    const [deleteSessionAsk, setDeleteSessionAsk] = useState(null); // pop-up "¿Seguro?" tras el slide (sesión)
+    const [editSale, setEditSale] = useState(null); // { ticket, session, draft: [{...}] }
+    const [savingEdit, setSavingEdit] = useState(false);
     const [approveConfirm, setApproveConfirm] = useState(null); // { sessionId, total, seller }
+    // cash-ui-rollout 4.3: compras de divisas (FX) pendientes de la sesión que se va a aprobar.
+    // Solo lectura: se muestran como advertencia; NO bloquean ni modifican el cierre.
+    const [sessionFxRequests, setSessionFxRequests] = useState(null); // null = no cargado
 
     // Rol de usuario actual para permisos de auditoría
-    const userRole = (localStorage.getItem('mch_user_role') || '').toLowerCase();
+    // VIEW-AS: usar el rol EFECTIVO (mch_current_role), no el real.
+    const userRole = (localStorage.getItem('mch_current_role') || '').toLowerCase();
     const isOwnerOrAdmin = ['owner', 'admin', 'dueño', 'dueno', 'administrador'].includes(userRole);
 
     // Sincronizar filtro si viene por query param ?status=pending_review
@@ -217,9 +228,10 @@ export default function HistorySalesPage() {
     }, [highlightSaleId, loading]);
 
     const fetchSales = async () => {
+        const seq = ++fetchSeqRef.current;
         setLoading(true);
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
             // Dueño/Admin ven todas las sedes; el vendedor solo la suya
             const invParam = (!isOwnerOrAdmin && currentInventory) ? `?inventory=${encodeURIComponent(currentInventory)}` : '?inventory=all';
@@ -230,14 +242,20 @@ export default function HistorySalesPage() {
 
             const res = await fetch(`${API_URL}/history/sales${invParam}`, { 
                 headers, 
-                signal: controller.signal 
+                signal: controller.signal,
+                cache: 'no-store'   // sin 304: el historial debe reflejar el último DELETE al instante
             });
             clearTimeout(timeoutId);
 
             if (!res.ok) throw new Error('Error al obtener ventas');
             const data = await res.json();
+            // Descartar respuestas viejas que llegan tarde (el GET tarda 2-3 s):
+            // sin esto, una petición anterior al DELETE puede sobrescribir la lista
+            // ya actualizada y la venta eliminada reaparece en pantalla.
+            if (seq !== fetchSeqRef.current) return;
             setSales(Array.isArray(data) ? data : []);
         } catch (err) {
+            if (seq !== fetchSeqRef.current) return;
             console.warn('[Historial Ventas] Backend desconectado, consultando base local:', err.message);
             try {
                 const pendingSales = await getPendingSales();
@@ -256,7 +274,7 @@ export default function HistorySalesPage() {
                 setSales([]);
             }
         } finally {
-            setLoading(false);
+            if (seq === fetchSeqRef.current) setLoading(false);
         }
     };
 
@@ -265,23 +283,128 @@ export default function HistorySalesPage() {
         setExpandedSale(expandedSale === sale.id ? null : sale.id);
     };
 
-    // KANB-H: eliminar venta con restauración
-    const handleDeleteSale = async (saleId) => {
+    // KANB-H: eliminar venta con restauración (por TICKET, nunca por sesión)
+    // restoreStock=true devuelve los productos al inventario; false borra solo el registro.
+    const handleDeleteSale = async (rawSaleId, restoreStock = true) => {
+        // Los grupos de ventas huérfanas usan id virtual "sale-<id>": quedarse con el número.
+        const saleId = String(rawSaleId).replace(/^sale-/, '');
+        const previo = sales;
+        // 1) Quitar de la lista YA (optimista): nunca más se ve una venta borrada
+        setSales(lista => lista.map(grupo => {
+            if (!Array.isArray(grupo?.tickets)) return grupo;
+            const tickets = grupo.tickets.filter(t => String(t.id) !== saleId);
+            if (tickets.length === grupo.tickets.length) return grupo;
+            return {
+                ...grupo,
+                tickets,
+                tickets_count: tickets.length,
+                total: tickets.reduce((a, t) => a + (Number(t.total) || 0), 0),
+                items: tickets.flatMap(t => t.items || [])
+            };
+        }).filter(grupo => {
+            // Un grupo de sesión que se quedó sin tickets ya no se muestra
+            if (Array.isArray(grupo?.tickets) && grupo.tickets.length === 0 && grupo.session_id) return false;
+            return true;
+        }));
+        setDeleteConfirm(null);
+        setExpandedSale(null);
         try {
-            const res = await api.delete(`/history/sales/${saleId}`, { timeout: 10000 });
+            const res = await api.delete(`/history/sales/${saleId}`, { params: { restore_stock: restoreStock ? 1 : 0 }, timeout: 10000 });
             setActionFeedback({ type: 'success', message: res.data?.message || `Venta #${saleId} eliminada.` });
-            setDeleteConfirm(null);
-            setExpandedSale(null);
             await fetchSales();
             setTimeout(() => setActionFeedback(null), 5000);
         } catch (err) {
-            setActionFeedback({ type: 'error', message: err.response?.data?.error || 'Error al eliminar la venta.' });
-            setDeleteConfirm(null);
+            const status = err.response?.status;
+            if (status === 404) {
+                // Ya no existía en el servidor: la lista local era la que estaba vieja.
+                setActionFeedback({ type: 'success', message: `La venta #${saleId} ya no existía en el servidor; se quitó de la lista.` });
+                await fetchSales();
+            } else {
+                setSales(previo); // revertir la vista; el servidor no borró nada
+                setActionFeedback({ type: 'error', message: err.response?.data?.error || 'Error al eliminar la venta.' });
+            }
+            setTimeout(() => setActionFeedback(null), 5000);
+        }
+    };
+
+    // KANB-H: eliminar una SESIÓN completa (fila del historial) con sus ventas.
+    const handleDeleteSession = async (sessionId, restoreStock = true) => {
+        const previo = sales;
+        setSales(lista => lista.filter(grupo => String(grupo?.session_id) !== String(sessionId)));
+        setDeleteSessionConfirm(null);
+        setExpandedSale(null);
+        try {
+            const res = await api.delete(`/history/sessions/${sessionId}`, { params: { restore_stock: restoreStock ? 1 : 0 }, timeout: 15000 });
+            setActionFeedback({ type: 'success', message: res.data?.message || `Sesión #${sessionId} eliminada.` });
+            await fetchSales();
+        } catch (err) {
+            setSales(previo);
+            setActionFeedback({ type: 'error', message: err.response?.data?.error || 'Error al eliminar la sesión.' });
+        }
+        setTimeout(() => setActionFeedback(null), 5000);
+    };
+
+    // KANB-H: editar una venta del historial sin pasar por el POS.
+    const openEditSale = (ticket, session) => {
+        setEditSale({
+            ticket,
+            session,
+            draft: (ticket.items || []).map(it => ({
+                product_id: it.product_id ?? null,
+                name: it.name || 'Producto',
+                quantity: Number(it.quantity) || 1,
+                price: Number(it.price) || 0,
+                cost: Number(it.cost) || 0
+            }))
+        });
+    };
+
+    const handleSaveSaleEdit = async () => {
+        if (!editSale) return;
+        const items = editSale.draft.filter(it => Number(it.quantity) > 0);
+        if (items.length === 0) {
+            setActionFeedback({ type: 'error', message: 'La venta debe tener al menos un producto con cantidad mayor a cero.' });
+            setTimeout(() => setActionFeedback(null), 5000);
+            return;
+        }
+        setSavingEdit(true);
+        try {
+            const res = await api.put(`/history/sales/${editSale.ticket.id}`, {
+                items: items.map(it => ({ product_id: it.product_id, quantity: it.quantity, price: it.price, cost: it.cost })),
+                payment_method: editSale.ticket.payment_method || 'cash'
+            }, { timeout: 15000 });
+            setEditSale(null);
+            setActionFeedback({ type: 'success', message: res.data?.message || `Venta #${editSale.ticket.id} actualizada.` });
+            await fetchSales();
+        } catch (err) {
+            setActionFeedback({ type: 'error', message: err.response?.data?.error || 'Error al guardar la venta.' });
+        } finally {
+            setSavingEdit(false);
             setTimeout(() => setActionFeedback(null), 5000);
         }
     };
 
     // KANB-D: Aprobar sesión pendiente de revisión
+    // cash-ui-rollout 4.3: al abrir el modal de aprobación se cargan (solo lectura)
+    // las solicitudes FX pendientes de esa sesión para advertir al dueño/admin.
+    useEffect(() => {
+        if (!approveConfirm?.sessionId) { setSessionFxRequests(null); return; }
+        let cancelled = false;
+        (async () => {
+            try {
+                const res = await api.get('/cash-company/v1/fx-requests', {
+                    params: { companyId: 1, sessionId: approveConfirm.sessionId }
+                });
+                if (!cancelled) setSessionFxRequests(Array.isArray(res.data?.requests) ? res.data.requests : []);
+            } catch (err) {
+                // El ledger puede no estar disponible; no romper el modal de aprobación.
+                if (!cancelled) setSessionFxRequests([]);
+                if (err?.response?.status !== 404) console.warn('[FX] No se pudieron cargar solicitudes pendientes:', err.message);
+            }
+        })();
+        return () => { cancelled = true; };
+    }, [approveConfirm]);
+
     const handleApproveSession = async (sessionId, e) => {
         if (e && e.stopPropagation) e.stopPropagation();
         if (!sessionId) return;
@@ -604,20 +727,20 @@ export default function HistorySalesPage() {
                                     className="p-4 cursor-pointer hover:bg-secondary/20 transition-colors"
                                     onClick={() => handleExpandSale(sale)}
                                 >
-                                    <div className="flex flex-col lg:flex-row lg:items-center gap-4">
+                                    <div className="flex flex-col lg:flex-row lg:items-center gap-3">
                                         {/* Date & Session */}
-                                        <div className="flex items-start gap-3 lg:w-1/4">
-                                            <div className="p-2 rounded-lg bg-secondary">
+                                        <div className="flex items-start gap-3 min-w-0 lg:flex-1">
+                                            <div className="p-2 rounded-lg bg-secondary shrink-0">
                                                 <Clock className="w-4 h-4 text-muted-foreground" />
                                             </div>
-                                            <div>
-                                                <p className="font-medium">{formatDate(sale.date)}</p>
-                                                <p className="text-xs text-muted-foreground flex items-center gap-1">
-                                                    <Receipt className="w-3 h-3" />
-                                                    Venta #{sale.id}
+                                            <div className="min-w-0">
+                                                <p className="font-medium truncate">{formatDate(sale.date)}</p>
+                                                <p className="text-xs text-muted-foreground flex flex-wrap items-center gap-1">
+                                                    <Receipt className="w-3 h-3 shrink-0" />
+                                                    <span className="truncate">Venta #{sale.id}</span>
                                                     {/* UI-03: badge OFFLINE si algún ticket de la sesión se registró en contingencia */}
                                                     {(sale.tickets || []).some(t => t.is_offline) && (
-                                                        <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                                                        <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase bg-amber-500/10 text-amber-400 border border-amber-500/30 whitespace-nowrap">
                                                             Contingencia
                                                         </span>
                                                     )}
@@ -626,21 +749,21 @@ export default function HistorySalesPage() {
                                         </div>
 
                                         {/* Business */}
-                                        <div className="flex items-center gap-2 lg:w-1/6">
-                                            <Store className="w-4 h-4 text-muted-foreground" />
-                                            <span className="text-sm">{sale.inventory}</span>
+                                        <div className="flex items-center gap-2 min-w-0 lg:w-40 shrink-0">
+                                            <Store className="w-4 h-4 text-muted-foreground shrink-0" />
+                                            <span className="text-sm truncate">{sale.inventory}</span>
                                         </div>
 
                                         {/* Seller */}
-                                        <div className="flex items-center gap-2 lg:w-1/6">
-                                            <User className="w-4 h-4 text-muted-foreground" />
-                                            <span className="text-sm">{sale.seller}</span>
+                                        <div className="flex items-center gap-2 min-w-0 lg:w-44 shrink-0">
+                                            <User className="w-4 h-4 text-muted-foreground shrink-0" />
+                                            <span className="text-sm truncate" title={sale.seller}>{sale.seller}</span>
                                         </div>
 
                                         {/* Status */}
-                                        <div className="lg:w-1/6">
+                                        <div className="shrink-0">
                                             <span className={cn(
-                                                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium",
+                                                "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap",
                                                 status.color === 'blue' && "bg-blue-500/20 text-blue-400 border border-blue-500/30",
                                                 status.color === 'amber' && "bg-amber-500/20 text-amber-400 border border-amber-500/30",
                                                 status.color === 'green' && "bg-green-500/20 text-green-400 border border-green-500/30"
@@ -656,11 +779,11 @@ export default function HistorySalesPage() {
                                         </div>
 
                                         {/* Total & Actions */}
-                                        <div className="flex items-center justify-between lg:justify-end gap-4 lg:w-1/4">
-                                            <span className="text-xl font-bold">
+                                        <div className="flex items-center justify-between lg:justify-end gap-3 lg:ml-auto shrink-0">
+                                            <span className="text-xl font-bold whitespace-nowrap">
                                                 ${parseFloat(sale.total).toFixed(2)}
                                             </span>
-                                            <div className="flex items-center gap-2">
+                                            <div className="flex items-center gap-2 shrink-0">
                                                 {/* KANB-D: Botón Aprobar Sesión para Admin/Owner si está en pending_review — con modal de confirmación */}
                                                 {sale.status === 'pending_review' && isOwnerOrAdmin && sale.session_id && (
                                                     <motion.button
@@ -683,30 +806,52 @@ export default function HistorySalesPage() {
                                                     </motion.button>
                                                 )}
 
-                                                {/* Edit Session Button */}
+                                                {/* Editar: abre el editor de la venta EN EL HISTORIAL.
+                                                    Antes navegaba al POS y el SessionGuard mostraba "Iniciar turno",
+                                                    que no tenía sentido para una sesión cerrada. */}
+                                                {isOwnerOrAdmin && (sale.tickets || []).length > 0 && (
+                                                    <motion.button
+                                                        whileHover={{ scale: 1.05 }}
+                                                        whileTap={{ scale: 0.95 }}
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            openEditSale(sale.tickets[0], sale);
+                                                        }}
+                                                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-secondary hover:bg-secondary/80 text-muted-foreground hover:text-foreground transition-colors"
+                                                        title="Editar la venta sin salir del historial"
+                                                    >
+                                                        <Edit3 className="w-4 h-4" />
+                                                        Editar
+                                                    </motion.button>
+                                                )}
+
+                                                {/* Eliminar sesión: solo cuando no quedan ventas dentro.
+                                                    Antes esta fila en $0 no se podía quitar de ninguna forma. */}
+                                                {isOwnerOrAdmin && (sale.tickets || []).length === 0 && (
+                                                    <motion.button
+                                                        whileHover={{ scale: 1.05 }}
+                                                        whileTap={{ scale: 0.95 }}
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setDeleteSessionConfirm({ sessionId: sale.session_id, total: sale.total, tickets: 0 });
+                                                        }}
+                                                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium bg-rose-500/15 text-rose-300 hover:bg-rose-500/25 border border-rose-500/30 transition-colors"
+                                                        title="Eliminar esta sesión vacía del historial"
+                                                    >
+                                                        <Trash2 className="w-4 h-4" />
+                                                        Eliminar sesión
+                                                    </motion.button>
+                                                )}
+
                                                 <motion.button
                                                     whileHover={{ scale: 1.05 }}
                                                     whileTap={{ scale: 0.95 }}
                                                     onClick={(e) => {
                                                         e.stopPropagation();
-                                                        handleEditSession(sale);
+                                                        handleExpandSale(sale);
                                                     }}
-                                                    className={cn(
-                                                        "flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors",
-                                                        sale.status === 'open'
-                                                            ? "bg-cyan-500/20 text-cyan-400 hover:bg-cyan-500/30"
-                                                            : "bg-secondary hover:bg-secondary/80 text-muted-foreground hover:text-foreground"
-                                                    )}
-                                                    title={sale.status === 'open' ? 'Continuar sesión' : 'Editar sesión'}
-                                                >
-                                                    <Edit3 className="w-4 h-4" />
-                                                    {sale.status === 'open' ? 'Continuar' : 'Editar'}
-                                                </motion.button>
-                                                
-                                                <motion.button
-                                                    whileHover={{ scale: 1.05 }}
-                                                    whileTap={{ scale: 0.95 }}
                                                     className="p-2 rounded-lg bg-secondary hover:bg-secondary/80 transition-colors"
+                                                    title={isExpanded ? 'Ocultar ventas' : 'Ver ventas'}
                                                 >
                                                     {isExpanded ? (
                                                         <ChevronUp className="w-4 h-4" />
@@ -783,8 +928,9 @@ export default function HistorySalesPage() {
                                                                         })}
                                                                     </div>
                                                                     {/* Total del ticket — pie discreto */}
-                                                                    <div className="flex items-center justify-between px-3 py-1.5 bg-secondary/30 border-t border-border/30">
-                                                                        <span className="text-[11px] text-slate-400 flex items-center gap-2">
+                                                                    <div className="flex items-center justify-between px-3 py-1.5 bg-secondary/30 border-t border-border/30 gap-2">
+                                                                        <span className="text-[11px] text-slate-400 flex items-center gap-2 min-w-0">
+                                                                            <span className="font-mono text-slate-500 shrink-0">Venta #{ticket.id}</span>
                                                                             {ticket.payment_method === 'cash' ? 'Efectivo' : ticket.payment_method === 'transfer' ? 'Transferencia' : 'Mixto'}
                                                                             {/* UI-03: badge origen de la venta (sync offline→online) */}
                                                                             <span className={cn(
@@ -796,7 +942,33 @@ export default function HistorySalesPage() {
                                                                                 {ticket.is_offline ? 'Contingencia' : 'ONLINE'}
                                                                             </span>
                                                                         </span>
-                                                                        <span className="text-sm font-bold font-mono text-cyan-400">${parseFloat(ticket.total || 0).toFixed(2)}</span>
+                                                                        <span className="flex items-center gap-2 shrink-0">
+                                                                            <span className="text-sm font-bold font-mono text-cyan-400">${parseFloat(ticket.total || 0).toFixed(2)}</span>
+                                                                            {isOwnerOrAdmin && (
+                                                                                <>
+                                                                                    <button
+                                                                                        onClick={(e) => {
+                                                                                            e.stopPropagation();
+                                                                                            openEditSale(ticket, sale);
+                                                                                        }}
+                                                                                        title={`Editar la venta #${ticket.id}`}
+                                                                                        className="p-1.5 rounded-lg text-cyan-300 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 transition-colors"
+                                                                                    >
+                                                                                        <Edit3 className="w-3.5 h-3.5" />
+                                                                                    </button>
+                                                                                    <button
+                                                                                        onClick={(e) => {
+                                                                                            e.stopPropagation();
+                                                                                            setDeleteConfirm({ saleId: ticket.id, total: ticket.total, inventory: sale.inventory });
+                                                                                        }}
+                                                                                        title={`Eliminar la venta #${ticket.id}`}
+                                                                                        className="p-1.5 rounded-lg text-rose-400 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition-colors"
+                                                                                    >
+                                                                                        <Trash2 className="w-3.5 h-3.5" />
+                                                                                    </button>
+                                                                                </>
+                                                                            )}
+                                                                        </span>
                                                                     </div>
                                                                 </div>
                                                             ))}
@@ -846,24 +1018,9 @@ export default function HistorySalesPage() {
                                                     </div>
                                                 )}
 
-                                                {/* KANB-H: Zona de peligro — eliminar venta */}
-                                                {isOwnerOrAdmin && sale.status !== 'open' && (
-                                                    <div className="pt-3 border-t border-rose-500/20">
-                                                        <button
-                                                            onClick={(e) => {
-                                                                e.stopPropagation();
-                                                                setDeleteConfirm({ saleId: sale.id, total: sale.total, inventory: sale.inventory });
-                                                            }}
-                                                            className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 border border-rose-500/30 transition-all"
-                                                        >
-                                                            <RotateCcw className="w-4 h-4" />
-                                                            Eliminar venta (restaurar productos)
-                                                        </button>
-                                                        <p className="text-[11px] text-slate-500 mt-1.5">
-                                                            La eliminación devuelve los productos al inventario y revierte la venta por completo. Requiere confirmación con deslizamiento.
-                                                        </p>
-                                                    </div>
-                                                )}
+                                                {/* KANB-H: la eliminación es POR TICKET, en el pie de cada venta.
+                                                    Antes había un botón aquí que usaba sale.id (id de SESIÓN) y
+                                                    borraba otra venta distinta a la que el usuario veía. */}
                                             </div>
                                         </motion.div>
                                     )}
@@ -1028,7 +1185,6 @@ export default function HistorySalesPage() {
                         animate={{ opacity: 1 }}
                         exit={{ opacity: 0 }}
                         className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-                        onClick={() => setDeleteConfirm(null)}
                     >
                         <motion.div
                             initial={{ scale: 0.95, y: 20 }}
@@ -1043,19 +1199,23 @@ export default function HistorySalesPage() {
                                 </div>
                                 <h3 className="text-lg font-bold text-white">¿Eliminar esta venta?</h3>
                             </div>
-                            <div className="text-sm text-slate-300 space-y-2 mb-5">
-                                <p>Se eliminará la venta <span className="font-bold text-white">#{deleteConfirm.saleId}</span> (${parseFloat(deleteConfirm.total || 0).toFixed(2)}) del sistema de ventas.</p>
-                                <ul className="list-disc list-inside space-y-1 text-slate-400 text-[13px]">
-                                    <li>Los productos <span className="text-emerald-400">regresarán al inventario</span>.</li>
-                                    <li>Los gastos se restaurarán al control definitivo.</li>
-                                    <li>La venta quedará como si nunca se hubiera realizado.</li>
-                                </ul>
+                            <div className="text-sm text-slate-300 space-y-2 mb-4">
+                                <p>Se eliminará la venta <span className="font-bold text-white">#{deleteConfirm.saleId}</span> (${parseFloat(deleteConfirm.total || 0).toFixed(2)}) del sistema.</p>
                             </div>
+                            <label className="flex items-center gap-2.5 mb-4 cursor-pointer select-none">
+                                <input
+                                    type="checkbox"
+                                    checked={restoreStockChoice}
+                                    onChange={(e) => setRestoreStockChoice(e.target.checked)}
+                                    className="w-4 h-4 accent-emerald-500"
+                                />
+                                <span className="text-sm text-slate-300">Devolver los productos al inventario</span>
+                            </label>
                             <SwipeToConfirm
                                 color="rose"
                                 label="Desliza para eliminar"
-                                confirmLabel="✔ Venta eliminada"
-                                onConfirm={() => handleDeleteSale(deleteConfirm.saleId)}
+                                confirmLabel="✔ Listo"
+                                onConfirm={() => setDeleteAsk({ saleId: deleteConfirm.saleId, total: deleteConfirm.total, restoreStock: restoreStockChoice })}
                             />
                             <button
                                 onClick={() => setDeleteConfirm(null)}
@@ -1063,6 +1223,246 @@ export default function HistorySalesPage() {
                             >
                                 Cancelar
                             </button>
+                        </motion.div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* KANB-H: Modal para eliminar una SESIÓN completa del historial */}
+            <AnimatePresence>
+                {deleteSessionConfirm && (
+                    <motion.div
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+                        onClick={() => setDeleteSessionConfirm(null)}
+                    >
+                        <motion.div
+                            initial={{ scale: 0.95, y: 20 }}
+                            animate={{ scale: 1, y: 0 }}
+                            exit={{ scale: 0.95, y: 20 }}
+                            className="bg-slate-900 border border-rose-500/30 rounded-2xl max-w-md w-full p-6 shadow-2xl"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center gap-3 mb-4">
+                                <div className="w-12 h-12 rounded-full bg-rose-500/20 flex items-center justify-center">
+                                    <AlertCircle className="w-6 h-6 text-rose-400" />
+                                </div>
+                                <h3 className="text-lg font-bold text-white">¿Eliminar esta sesión?</h3>
+                            </div>
+                            <div className="text-sm text-slate-300 space-y-2 mb-5">
+                                <p>Se eliminará la sesión <span className="font-bold text-white">#{deleteSessionConfirm.sessionId}</span> del historial.</p>
+                                <p className="text-slate-400 text-[13px]">
+                                    Esta sesión no tiene ventas dentro. Se borra la fila completa para que deje de aparecer en la lista.
+                                </p>
+                            </div>
+                            <SwipeToConfirm
+                                color="rose"
+                                label="Desliza para eliminar"
+                                confirmLabel="✔ Listo"
+                                onConfirm={() => setDeleteSessionAsk({ sessionId: deleteSessionConfirm.sessionId })}
+                            />
+                            <button
+                                onClick={() => setDeleteSessionConfirm(null)}
+                                className="w-full mt-3 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm transition-colors"
+                            >
+                                Cancelar
+                            </button>
+                        </motion.div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* KANB-H: Pop-up final tras el slide — VENTA */}
+            <AnimatePresence>
+                {deleteAsk && (
+                    <motion.div
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        className="fixed inset-0 z-[110] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+                        onClick={() => setDeleteAsk(null)}
+                    >
+                        <motion.div
+                            initial={{ scale: 0.95, y: 12 }}
+                            animate={{ scale: 1, y: 0 }}
+                            exit={{ scale: 0.95, y: 12 }}
+                            className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-sm w-full p-6 shadow-2xl"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center gap-3 mb-3">
+                                <div className="w-11 h-11 rounded-full bg-rose-500/20 flex items-center justify-center">
+                                    <AlertCircle className="w-5 h-5 text-rose-400" />
+                                </div>
+                                <h3 className="text-base font-bold text-white">¿Seguro que quieres borrar?</h3>
+                            </div>
+                            <p className="text-sm text-slate-300 mb-5">
+                                Venta <span className="font-bold text-white">#{deleteAsk.saleId}</span> por ${parseFloat(deleteAsk.total || 0).toFixed(2)}.
+                                {' '}{deleteAsk.restoreStock ? 'Los productos vuelven al inventario.' : 'El inventario no se modifica.'}
+                                {' '}Esta acción no se puede deshacer.
+                            </p>
+                            <button
+                                onClick={() => {
+                                    const pend = deleteAsk;
+                                    setDeleteAsk(null);
+                                    setDeleteConfirm(null);
+                                    handleDeleteSale(pend.saleId, pend.restoreStock);
+                                }}
+                                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm transition-colors"
+                            >
+                                Sí, borrar
+                            </button>
+                            <button
+                                onClick={() => setDeleteAsk(null)}
+                                className="w-full mt-2 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm transition-colors"
+                            >
+                                No, cancelar
+                            </button>
+                        </motion.div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* KANB-H: Pop-up final tras el slide — SESIÓN */}
+            <AnimatePresence>
+                {deleteSessionAsk && (
+                    <motion.div
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        className="fixed inset-0 z-[110] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+                        onClick={() => setDeleteSessionAsk(null)}
+                    >
+                        <motion.div
+                            initial={{ scale: 0.95, y: 12 }}
+                            animate={{ scale: 1, y: 0 }}
+                            exit={{ scale: 0.95, y: 12 }}
+                            className="bg-slate-900 border border-rose-500/40 rounded-2xl max-w-sm w-full p-6 shadow-2xl"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center gap-3 mb-3">
+                                <div className="w-11 h-11 rounded-full bg-rose-500/20 flex items-center justify-center">
+                                    <AlertCircle className="w-5 h-5 text-rose-400" />
+                                </div>
+                                <h3 className="text-base font-bold text-white">¿Seguro que quieres borrar?</h3>
+                            </div>
+                            <p className="text-sm text-slate-300 mb-5">
+                                Sesión <span className="font-bold text-white">#{deleteSessionAsk.sessionId}</span> del historial.
+                                {' '}Esta acción no se puede deshacer.
+                            </p>
+                            <button
+                                onClick={() => {
+                                    const pend = deleteSessionAsk;
+                                    setDeleteSessionAsk(null);
+                                    setDeleteSessionConfirm(null);
+                                    handleDeleteSession(pend.sessionId, false);
+                                }}
+                                className="w-full py-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm transition-colors"
+                            >
+                                Sí, borrar
+                            </button>
+                            <button
+                                onClick={() => setDeleteSessionAsk(null)}
+                                className="w-full mt-2 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm transition-colors"
+                            >
+                                No, cancelar
+                            </button>
+                        </motion.div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
+
+            {/* KANB-H: Editor de venta dentro del historial (sin POS) */}
+            <AnimatePresence>
+                {editSale && (
+                    <motion.div
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+                        onClick={() => setEditSale(null)}
+                    >
+                        <motion.div
+                            initial={{ scale: 0.95, y: 20 }}
+                            animate={{ scale: 1, y: 0 }}
+                            exit={{ scale: 0.95, y: 20 }}
+                            className="bg-slate-900 border border-cyan-500/30 rounded-2xl max-w-lg w-full p-6 shadow-2xl max-h-[90vh] overflow-y-auto"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center gap-3 mb-4">
+                                <div className="w-12 h-12 rounded-full bg-cyan-500/20 flex items-center justify-center">
+                                    <Edit3 className="w-6 h-6 text-cyan-300" />
+                                </div>
+                                <div>
+                                    <h3 className="text-lg font-bold text-white">Editar venta #{editSale.ticket.id}</h3>
+                                    <p className="text-xs text-slate-400">Cambia cantidades o precios. El inventario se ajusta solo.</p>
+                                </div>
+                            </div>
+
+                            <div className="space-y-2 mb-4">
+                                {editSale.draft.map((item, idx) => (
+                                    <div key={idx} className="rounded-xl border border-border/40 bg-slate-800/40 p-3">
+                                        <div className="text-sm text-white font-medium truncate mb-2">{item.name}</div>
+                                        <div className="flex items-center gap-2">
+                                            <label className="text-[11px] text-slate-400 w-16">Cantidad</label>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                step="1"
+                                                value={item.quantity}
+                                                onChange={(e) => {
+                                                    const v = e.target.value;
+                                                    setEditSale(prev => ({
+                                                        ...prev,
+                                                        draft: prev.draft.map((d, i) => i === idx ? { ...d, quantity: v } : d)
+                                                    }));
+                                                }}
+                                                className="w-20 px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm"
+                                            />
+                                            <label className="text-[11px] text-slate-400 w-16 ml-2">Precio</label>
+                                            <input
+                                                type="number"
+                                                min="0"
+                                                step="0.01"
+                                                value={item.price}
+                                                onChange={(e) => {
+                                                    const v = e.target.value;
+                                                    setEditSale(prev => ({
+                                                        ...prev,
+                                                        draft: prev.draft.map((d, i) => i === idx ? { ...d, price: v } : d)
+                                                    }));
+                                                }}
+                                                className="w-24 px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-sm"
+                                            />
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+
+                            <div className="flex items-center justify-between px-1 py-2 border-t border-slate-700/60 mb-4">
+                                <span className="text-sm text-slate-400">Nuevo total</span>
+                                <span className="text-xl font-bold text-cyan-300 font-mono">
+                                    ${editSale.draft.reduce((acc, it) => acc + (Number(it.quantity) || 0) * (Number(it.price) || 0), 0).toFixed(2)}
+                                </span>
+                            </div>
+
+                            <div className="flex gap-2">
+                                <button
+                                    onClick={() => setEditSale(null)}
+                                    className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm transition-colors"
+                                >
+                                    Cancelar
+                                </button>
+                                <button
+                                    onClick={handleSaveSaleEdit}
+                                    disabled={savingEdit}
+                                    className="flex-1 py-2.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white font-semibold text-sm transition-colors flex items-center justify-center gap-2"
+                                >
+                                    {savingEdit ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                                    Guardar cambios
+                                </button>
+                            </div>
                         </motion.div>
                     </motion.div>
                 )}
@@ -1099,6 +1499,33 @@ export default function HistorySalesPage() {
                                     <li>Los gastos se aplicarán al control definitivo.</li>
                                     <li>Esta acción <span className="text-rose-400">no se puede deshacer</span>.</li>
                                 </ul>
+                                {/* cash-ui-rollout 4.3: solicitudes FX pendientes de la sesión (solo lectura) */}
+                                {Array.isArray(sessionFxRequests) && sessionFxRequests.length > 0 && (
+                                    <div className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3">
+                                        <p className="text-[13px] font-semibold text-amber-300 mb-2 flex items-center gap-1.5">
+                                            <AlertCircle className="w-4 h-4" />
+                                            Compras de divisas pendientes de esta sesión
+                                        </p>
+                                        <ul className="space-y-1.5 text-[13px] text-amber-200/90">
+                                            {sessionFxRequests.map((r) => (
+                                                <li key={r.id} className="flex flex-wrap items-center justify-between gap-1">
+                                                    <span>#{r.id} · {r.source_currency} → {r.target_currency}</span>
+                                                    <span className="font-semibold">
+                                                        {Number(r.source_amount).toLocaleString('es-CU', { useGrouping: false })} {r.source_currency}
+                                                        <span className="text-amber-300/70"> → </span>
+                                                        {Number(r.target_amount).toLocaleString('es-CU', { useGrouping: false })} {r.target_currency}
+                                                    </span>
+                                                    <span className="text-[11px] uppercase tracking-wide text-amber-300/70">
+                                                        {r.status === 'pending_funding' ? 'falta fondeo' : r.status === 'funded' ? 'fondeada' : 'en revisión'}
+                                                    </span>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                        <p className="mt-2 text-[12px] text-amber-200/70">
+                                            Estas compras quedan <span className="font-semibold">pendientes de atestiguar/aprobar</span>. Aprobar la sesión no las procesa.
+                                        </p>
+                                    </div>
+                                )}
                             </div>
                             <SwipeToConfirm
                                 color="emerald"

@@ -26,10 +26,11 @@ import TrasladosPage from './pages/TrasladosPage';
 import CashControlPage from './pages/CashControlPage';
 import AdminPeriodPage from './pages/AdminPeriodPage';
 import BankerCustodyPage from './pages/BankerCustodyPage';
+import EventLogPage from './pages/EventLogPage';
 import AnalysisPage from './pages/AnalysisPage';
 import InventoryValuePage from './pages/InventoryValuePage';
 import LoginPage from './pages/LoginPage';
-import { InventoryGate, TransferGate } from './components/EnablementGuard';
+import { InventoryGate, TransferGate, RoleGate } from './components/EnablementGuard';
 import './index.css';
 import { PWAInstallPrompt } from './offline';
 
@@ -63,17 +64,29 @@ function InventoryAwarePOS() {
     (async () => {
       try {
         const data = await apiGetInventories();
-        if (cancelled || !Array.isArray(data)) return;
-        _invTypeCache = Object.fromEntries(data.map(i => [i.id, i.type || null]));
-        setTypeKnown(true);
-      } catch (_) { /* offline: fallback por id legacy */ _invTypeCache = {}; setTypeKnown(true); }
+        if (cancelled) return;
+        // FIX 2026-09-21 (POS pantalla azul): si la respuesta no trae arreglo,
+        // no quedarse esperando para siempre -> fallback por id legacy.
+        _invTypeCache = Array.isArray(data)
+          ? Object.fromEntries(data.map(i => [i.id, i.type || null]))
+          : {};
+      } catch (_) { /* offline/timeout: fallback por id legacy */ _invTypeCache = {}; }
+      if (!cancelled) setTypeKnown(true);
     })();
     return () => { cancelled = true; };
   }, []);
   const isWarehouse = typeKnown
     ? (_invTypeCache[currentInventory] === 'warehouse' || currentInventory === 'alm')
     : false;
-  if (!typeKnown) return null;
+  // FIX 2026-09-21 (POS pantalla azul): nunca renderizar null eternamente;
+  // mostrar indicador de carga mientras se resuelve el tipo de inventario.
+  if (!typeKnown) {
+    return (
+      <div className="flex items-center justify-center min-h-[60vh] text-sm text-muted-foreground">
+        Cargando punto de venta…
+      </div>
+    );
+  }
   return isWarehouse ? <Navigate to="/entradas" replace /> : <POSPage />;
 }
 
@@ -121,11 +134,15 @@ function App() {
             <Route index element={<AnalysisPage />} />
             <Route path="dashboard" element={<Navigate to="/" replace />} />
             <Route path="pos" element={<GatedPOS />} />
+            {/* /entradas ya NO usa WarehouseGate: con contexto POS seleccionado el gate
+                bloqueaba la eleccion de empresa/almacen. El server re-valida warehouse
+                por empresa (403/422), AuthGuard sigue vigente. */}
             <Route path="entradas" element={<EntradasPage />} />
             <Route path="inventario" element={<GatedInventory />} />
-            <Route path="compras" element={<PurchasesPage />} />
-            <Route path="usuarios" element={<UsersPage />} />
-            <Route path="admin/migracion" element={<MigrationTool />} />
+            <Route path="compras" element={<RoleGate requireEditor feature="Compras"><PurchasesPage /></RoleGate>} />
+            <Route path="usuarios" element={<RoleGate requireAdmin feature="Usuarios"><UsersPage /></RoleGate>} />
+            <Route path="admin/migracion" element={<RoleGate requireAdmin feature="Migracion"><MigrationTool /></RoleGate>} />
+            <Route path="admin/logs" element={<RoleGate requireAdmin feature="Registro de Sucesos"><EventLogPage /></RoleGate>} />
             {/* Historial Legacy deshabilitado temporalmente
               <Route path="admin/historial-legacy" element={<LegacyHistoryPage />} />
               */}
@@ -142,11 +159,11 @@ function App() {
             <Route path="traslados" element={<GatedTransfers />} />
             <Route path="configuracion" element={<SettingsPage />} />
             <Route path="control-efectivo" element={<CashControlPage />} />
-            <Route path="admin/periodos" element={<AdminPeriodPage />} />
-            <Route path="admin/banquero" element={<BankerCustodyPage />} />
+            <Route path="admin/periodos" element={<RoleGate requireAdmin feature="Cierre de Periodo"><AdminPeriodPage /></RoleGate>} />
+            <Route path="admin/banquero" element={<RoleGate requireAdmin feature="Banquero"><BankerCustodyPage /></RoleGate>} />
             <Route path="analisis" element={<AnalysisPage />} />
             <Route path="inventario-valorizado" element={<InventoryValuePage />} />
-            <Route path="nexus" element={<NexusManager />} />
+            <Route path="nexus" element={<RoleGate requireRealAdmin feature="Nexus"><NexusManager /></RoleGate>} />
           </Route>
 
           {/* Catch all: volver al inicio */}

@@ -148,6 +148,7 @@ class SyncManager {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             ...sale,
+            date: sale.date || sale.created_at || new Date().toISOString(),
             items: items.map(item => ({
               product_id: item.product_id,
               quantity: item.quantity,

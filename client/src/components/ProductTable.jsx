@@ -69,10 +69,11 @@ const ProductTable = ({
   };
 
   const getStock = (product) => {
-    if (currentInventory && product.inventory && product.inventory[currentInventory] !== undefined) {
+    if (!currentInventory) return 0;
+    if (product.inventory && product.inventory[currentInventory] !== undefined) {
       return product.inventory[currentInventory];
     }
-    return product.quantity ?? product.total_quantity ?? 0;
+    return 0;
   };
 
   const handleDelete = async (productId) => {

@@ -42,6 +42,11 @@ export async function performFullSync(silent = true) {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return { skipped: true, reason: 'offline' };
   }
+  // FIX 2026-09-21: sin sesion no hay nada que sincronizar. Sin este guard, el
+  // precache disparaba 401s en /login que alimentaban el loop de recargas.
+  if (typeof localStorage !== 'undefined' && !localStorage.getItem('session_token')) {
+    return { skipped: true, reason: 'no-session' };
+  }
 
   isSyncInProgress = true;
   notifySync({ type: 'start', silent });
@@ -56,6 +61,30 @@ export async function performFullSync(silent = true) {
     const pendingSales = await getPendingSales();
     for (const sale of pendingSales) {
       try {
+        // QR-02 (2026-09-21): si esta venta se transmitio por QR, el receptor
+        // puede haberla asentado ya via /sales/qr-import (marcador
+        // [QR_CODE:VTA-<local_id>]). Verificar antes de reenviar para no
+        // duplicarla. El POST solo se omite si el total coincide (evita
+        // falsos positivos del LIKE). Ante cualquier error, se sigue con el
+        // envio normal (la clave de idempotencia protege ese camino).
+        if (sale.qr_transmitted && sale.local_id) {
+          try {
+            const chk = await api.post('/sales/qr-import', {
+              qrData: { id: sale.local_id, total: Number(sale.total) || 0 },
+              action: 'check'
+            }, { timeout: 7000 });
+            if (chk.data?.exists && chk.data?.saleId) {
+              const diff = Math.abs(Number(chk.data.difference) || 0);
+              if (diff < 0.01) {
+                await markSaleSynced(sale.local_id, chk.data.saleId);
+                salesUploaded++;
+                continue;
+              }
+            }
+          } catch (chkErr) {
+            console.warn(`[AutoSync] No se pudo verificar QR previo de ${sale.local_id}, se reenvia normal:`, chkErr?.message);
+          }
+        }
         // Sanitizar items para asegurar que tengan formato válido
         const sanitizedItems = (sale.items || []).map(item => ({
           id: item.product_id || item.id,
@@ -65,7 +94,11 @@ export async function performFullSync(silent = true) {
           barcode: item.barcode || '',
           quantity: Number(item.quantity) || 1,
           sale_price_manual: Number(item.sale_price_manual || item.price || item.unit_price) || 0,
-          cost_mn: Number(item.cost_mn || item.cost) || 0
+          cost_mn: Number(item.cost_mn || item.cost) || 0,
+          // QA-07 (2026-12-01): el descuento por producto debe sobrevivir la cola offline;
+          // si se pierde, el server recalcula el bruto y la venta se asienta mas cara
+          // de lo que el cajero cobro.
+          discount: Number(item.discount || item.discount_amount) || 0
         }));
 
         const res = await api.post('/sales', {
@@ -77,8 +110,15 @@ export async function performFullSync(silent = true) {
           inventoryId: sale.inventory_id || sale.inventoryId || 'mch1',
           cashAmount: Number(sale.cash_amount || sale.cashAmount) || 0,
           transferAmount: Number(sale.transfer_amount || sale.transferAmount) || 0,
+          // QA-07: descuento global del ticket tambien viaja al sincronizar
+          discount: Number(sale.discount || sale.discount_amount) || 0,
           isOfflineSync: true,
-          offlineId: sale.local_id
+          // IDEM-01: reenviar la MISMA clave de idempotencia del intento original.
+          // El servidor calcula opId = offlineId || idempotencyKey; si el primer
+          // intento llegó al servidor pero la respuesta se perdió, el reintento
+          // debe usar la misma clave o la venta se insertaría duplicada.
+          offlineId: sale.idempotency_key || sale.local_id,
+          idempotencyKey: sale.idempotency_key || sale.local_id
         }, { timeout: 7000 });
 
         if (res.data?.success) {
@@ -229,6 +269,8 @@ export async function performFullSync(silent = true) {
           formData.append('total_amount', Number(ret.total_amount) || 0);
           formData.append('notes', ret.notes || '');
           formData.append('inventory_id', ret.inventory_id || 'mch1');
+          // QA-08: el método viaja también en las devoluciones hechas sin conexión
+          formData.append('payment_method', ret.payment_method || 'cash');
           formData.append('status', 'pending');
           // Las imágenes offline se capturan como dataURL/blob; convertimos cada una a Blob
           for (let i = 0; i < (ret.images || []).length; i++) {

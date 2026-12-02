@@ -68,12 +68,18 @@ export const performFactoryReset = async ({ backup }) => {
         throw new Error(msg);
     }
     const data = await res.json().catch(() => ({}));
-    return {
-        ok: data.ok !== false,
-        backup_created: !!data.backup_created,
-        backup_name: data.backup_name || null,
-        deleted: data.deleted || {}
-    };
+        // Un backend viejo podía responder 200 con tablas que fallaron (string 'error: ...').
+        // Eso NO es éxito: sin este chequeo el toast mostraba solo los números y ocultaba el fallo.
+        const failed = Object.entries(data.deleted || {}).filter(([, v]) => typeof v === 'string');
+        if (failed.length > 0) {
+            throw new Error('Reset incompleto: ' + failed.map(([k, v]) => `${k} (${v})`).join(' | '));
+        }
+        return {
+            ok: data.ok !== false,
+            backup_created: !!data.backup_created,
+            backup_name: data.backup_name || null,
+            deleted: data.deleted || {}
+        };
 };
 
 /**
@@ -139,7 +145,12 @@ export const formatDeletedSummary = (deleted) => {
         users: 'Usuarios'
     };
     const parts = Object.entries(deleted)
-        .filter(([, n]) => typeof n === 'number')
-        .map(([k, n]) => `${LABELS[k] || k}: ${n}`);
-    return parts.join(' · ');
+            .filter(([, n]) => typeof n === 'number')
+            .map(([k, n]) => `${LABELS[k] || k}: ${n}`);
+        // Las tablas que fallaron llegan como string 'error: ...' — se muestran, no se descartan.
+        const failures = Object.entries(deleted).filter(([, v]) => typeof v === 'string');
+        if (failures.length > 0) {
+            parts.push(`Falló: ${failures.map(([k]) => LABELS[k] || k).join(', ')}`);
+        }
+        return parts.join(' · ');
 };

@@ -144,7 +144,8 @@ export const useNexus = () => {
       ]);
       const fetchedActive = activeRes.data || [];
       const withPositions = applyLocalPositions(fetchedActive);
-      setNodes(withPositions);
+      // Archivado = no se renderiza en el grafo (defensivo; el backend ya filtra por archived_at)
+      setNodes(withPositions.filter(nd => !nd.archived_at));
       setArchivedNodes(archivedRes.data || []);
       setError(null);
       // Guardar en caché local para uso offline
@@ -170,12 +171,25 @@ export const useNexus = () => {
     }
   }, [loadNodes]);
 
+  // Zafar: quita todas las conexiones nodales del nodo (ciclo de vida: zafar → archivar → eliminar)
+  const detachNode = useCallback(async (id) => {
+    try {
+      await api.post(`/nexus/nodes/${id}/detach`);
+      await loadNodes();
+    } catch (err) {
+      setError(err.response?.data?.error || 'No se pudo zafar el nodo.');
+    }
+  }, [loadNodes]);
+
   const deletePermanent = useCallback(async (id) => {
     try {
       await api.delete(`/nexus/nodes/${id}`);
       await loadNodes();
     } catch (err) {
-      setError(err.response?.data?.error || 'No se pudo eliminar definitivamente el nodo.');
+      const msg = err.response?.status === 409
+        ? 'El nodo debe archivarse antes de eliminarse definitivamente.'
+        : (err.response?.data?.error || 'No se pudo eliminar definitivamente el nodo.');
+      setError(msg);
     }
   }, [loadNodes]);
 
@@ -246,7 +260,21 @@ export const useNexus = () => {
     };
 
     setNodes(prev => [...prev, newNode]);
-    api.post('/nexus/nodes', newNode).then(() => loadNodes()).catch(err => setError(err.response?.data?.error || 'No se pudo guardar el nodo.'));
+    api.post('/nexus/nodes', newNode)
+      .then(async (response) => {
+        const saved = response?.data;
+        // Crear una empresa desde el lienzo Nexus también crea su registro
+        // canónico en `companies`; actualizar la barra lateral de esta pestaña
+        // en el mismo ciclo, sin requerir recarga manual.
+        if (type === 'empresa' && saved?.company_id) {
+          try {
+            const { notifyCompaniesChanged } = await import('../lib/companies');
+            notifyCompaniesChanged({ id: saved.company_id, name: saved.name || newNode.name });
+          } catch (_) { /* el refresh por evento puede reintentar el GET */ }
+        }
+        await loadNodes();
+      })
+      .catch(err => setError(err.response?.data?.error || 'No se pudo guardar el nodo.'));
     
     // Actualizar children del padre
     if (parentId) {
@@ -488,6 +516,7 @@ export const useNexus = () => {
     createNode,
     updateNode,
     deleteNode,
+    detachNode,
     restoreNode,
     deletePermanent,
     moveNode,

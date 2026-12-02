@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { 
   Crown, Building2, Shield, Package, Users, Store,
   CheckCircle2, AlertCircle, XCircle, Settings,
-  MoreVertical, Trash2
+  MoreVertical, Trash2, Unplug
 } from 'lucide-react';
 import { NODE_TYPES, NODE_STATUS } from './nexus.types';
 
@@ -35,6 +35,7 @@ export const NexusNode = React.memo(({
   onConnectionEnd,
   onDoubleClick,
   onDelete,
+  onDetach,
   onTouchStart,
   onTouchMove,
   onTouchEnd,
@@ -239,7 +240,10 @@ export const NexusNode = React.memo(({
             />
           </div>
           <div className="min-w-0">
-            <h3 className={`font-semibold text-sm leading-tight truncate max-w-[140px] transition-colors duration-300 ${isDark ? 'text-white' : 'text-slate-900'}`}>
+            <h3
+              title={node.name || typeConfig.label}
+              className={`font-semibold text-sm leading-tight truncate max-w-[170px] transition-colors duration-300 ${isDark ? 'text-white' : 'text-slate-900'}`}
+            >
               {node.name || typeConfig.label}
             </h3>
             <p className={`text-[10px] transition-colors duration-300 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{typeConfig.label}</p>
@@ -274,6 +278,13 @@ export const NexusNode = React.memo(({
           animate={{ opacity: 1, y: 0 }}
           className={`absolute top-10 right-2 z-50 rounded-lg shadow-xl border py-1 min-w-[100px] transition-colors duration-300 ${isDark ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}
         >
+          <button
+            onClick={(e) => { e.stopPropagation(); onDetach?.(); setShowMenu(false); }}
+            className={`w-full px-3 py-1.5 text-left text-xs transition-colors flex items-center gap-2 ${isDark ? 'text-slate-300 hover:bg-slate-700 hover:text-white' : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'}`}
+          >
+            <Unplug size={12} />
+            Zafar conexiones
+          </button>
           <button
             onClick={(e) => { e.stopPropagation(); onDelete?.(); setShowMenu(false); }}
             className={`w-full px-3 py-1.5 text-left text-xs transition-colors flex items-center gap-2 ${isDark ? 'text-amber-400 hover:bg-slate-700 hover:text-amber-300' : 'text-amber-600 hover:bg-slate-100 hover:text-amber-700'}`}

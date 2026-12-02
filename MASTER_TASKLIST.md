@@ -4,7 +4,7 @@
 > Yoe va dictando items; se agregan al final de "Pendientes". Al completar, se mueven a "Hecho (reciente)" con fecha.
 > Prioridad acordada con Yoe: la marcamos 🔥 cuando él la pide explícitamente para ya.
 
-**Última actualización:** 2026-09-13 (2) — 2º audio de Yoe: Hoja 2 (Control de Efectivo), cierre/pago de administrador, entrega de divisas a banquero, gamificación y bonos. Ver bloque EXCEL-07..14.
+**Última actualización:** 2026-10-16 — agregado el replanteamiento funcional por fases de Control de Efectivo en `docs/CONTROL_EFECTIVO_REPLANTEAMIENTO.md`. No implica aprobación ni implementación; EXCEL-10/11 y los demás estados históricos se conservan sin cambios.
 
 ---
 
@@ -101,6 +101,17 @@ Fuente de referencia (NO tocado, solo lectura): `D:\J work\Inventarios\Entradas`
 - [ ] **PERMISOS**: todo lo del admin (cierre, entregas de divisas, solicitud de pago) es visible SOLO para admin y dueño; el vendedor no ve nada de esto. La ventana del vendedor ya está hecha y funcional — no tocar por ahora.
 
 **Nota Yoe**: el resumen mensual del Excel (Hoja 3) ya está cubierto por Análisis del CRM; si al comparar aparece algo del Excel que falte, agregarlo. NO implementar nada aún — este chat queda como registro; se continúa en chat nuevo.
+
+### 💵 Replanteamiento de Control de Efectivo — revisión antes de implementar (16/10/2026)
+
+- [ ] **CASH-REDESIGN-00 — Resolver decisiones funcionales**: revisar `docs/CONTROL_EFECTIVO_REPLANTEAMIENTO.md` y confirmar monedas/transferencia, bolsas admin/dueño, permisos, fechas, inversiones y referencia exacta del Excel. **No implementar hasta aprobación explícita del dueño.**
+- [ ] **CASH-REDESIGN-01 — Modelo de saldos iniciales y auditoría**: saldo real de apertura por bolsa/moneda, ajustes posteriores como eventos con autor, fecha efectiva/captura y motivo, sin borrado silencioso; definir convivencia con herencia/override actual.
+- [ ] **CASH-REDESIGN-02 — Separación de tesorería y caja operativa**: visibilidad admin limitada a fondos operativos; tesorería del dueño privada; transferencias enlazadas ida/vuelta con validación y atomicidad.
+- [ ] **CASH-REDESIGN-03 — Fondos de inversión**: asignar desde tesorería, registrar usos y devoluciones/sobrantes sin doble contabilizar salida o gasto.
+- [ ] **CASH-REDESIGN-04 — Compra de divisas con origen/destino**: captura POS o independiente, comprador, fecha efectiva y captura, fuente, método, tasa, moneda/importe recibido, destino y auditoría; resolver acceso/revisión por rol.
+- [ ] **CASH-REDESIGN-05 — Historial, estadísticas y transición**: conciliar contra Excel, migración/fecha de corte y balances legados, controles de regresión y plan de restauración antes de activación.
+
+**Estado:** solo especificación y plan funcional; pendientes de decisión/aprobación. No reemplazan ni cambian estados marcados como hechos en EXCEL-10/11, ni autorizan código, esquema o migración. Detalle, criterios y preguntas abiertas: `docs/CONTROL_EFECTIVO_REPLANTEAMIENTO.md`.
 
 ## ❓ CONFLICTOS / DECISIONES PENDIENTES (actualizado 11/09/2026)
 

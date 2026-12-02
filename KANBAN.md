@@ -1,5 +1,5 @@
 # KANBAN MASTER: MISS CHULERÍAS CRM - SPRINT DE MEJORAS TOTALES
-**Última actualización:** 8 de Septiembre, 2026 (estado REAL verificado en código)
+**Última actualización:** 16 de Octubre, 2026 — agregado plan documental de Control de Efectivo; no implica aprobación ni implementación.
 **Modo de Ejecución:** Autónomo / Paralelo por Bloques
 **Detalle completo de cada tarea:** ver `MASTER_TASKLIST.md` (fuente única de verdad)
 
@@ -48,6 +48,9 @@
 ---
 
 ## 📌 COLUMNA 1: BACKLOG
+
+### 💵 Control de Efectivo — replanteamiento pendiente de aprobación
+- [ ] Revisar CASH-REDESIGN-00..05 en `MASTER_TASKLIST.md` y `docs/CONTROL_EFECTIVO_REPLANTEAMIENTO.md`. No altera KANB-F ni la caja operativa actual, ni autoriza implementación.
 
 ### 💰 BLOQUE C: RESTANTE
 - [ ] **[EXP-01]** Tipos de gasto offline (IndexedDB)

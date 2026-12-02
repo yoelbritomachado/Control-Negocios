@@ -14,7 +14,7 @@ export function roundToHundreds(x) {
   return Math.max(100, Math.round(n / 100) * 100);
 }
 
-const fmt = (n) => Number(n || 0).toLocaleString('es-ES', { maximumFractionDigits: 0 });
+const fmt = (n) => Number(n || 0).toLocaleString('es-ES', { maximumFractionDigits: 0, useGrouping: false });
 
 export default function PricesPage({ products: productsProp, onApplied }) {
   const [tags, setTags] = useState([]);
@@ -354,7 +354,7 @@ function PriceBatchesHistory() {
   };
 
   const cls = "px-2.5 py-1.5 h-9 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-bold shadow-sm outline-none focus:border-cyan-500";
-  const fFmt = (n) => Number(n || 0).toLocaleString('es-ES', { maximumFractionDigits: 0 });
+  const fFmt = (n) => Number(n || 0).toLocaleString('es-ES', { maximumFractionDigits: 0, useGrouping: false });
 
   return (
     <div className="p-3 rounded-2xl bg-card/30 border border-border/50 space-y-3">

@@ -63,7 +63,7 @@ export default function BonusCelebration({ amount = 0, type = 'seller_sales_day'
                 <span className="text-2xl">🎉</span>
                 <div>
                     <p className="font-bold text-amber-300">
-                        ¡Hito alcanzado! Bonus +$ {Number(amount).toLocaleString('es-CU')}
+                        ¡Hito alcanzado! Bonus +$ {Number(amount).toLocaleString('es-CU', { useGrouping: false })}
                     </p>
                     <p className="text-xs text-slate-400">
                         {isSeller

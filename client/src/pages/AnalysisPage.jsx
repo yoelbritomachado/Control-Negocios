@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { flushSync } from 'react-dom';
 import {
-    AreaChart, Area, BarChart, Bar, LineChart, Line, XAxis, YAxis,
+    BarChart, Bar, LineChart, Line, XAxis, YAxis,
     CartesianGrid, Tooltip, ResponsiveContainer, Cell, PieChart, Pie, Legend,
 } from 'recharts';
 import { TopProductsCard } from '../components/TopProductsCard';
@@ -9,7 +10,7 @@ import { InventoryHealth } from '../components/InventoryHealth';
 import {
     BarChart3, RefreshCw, Loader2, Calendar, TrendingUp, TrendingDown,
     ShoppingBag, Boxes, Users, AlertTriangle, Scale, ChevronDown, ChevronRight,
-    Landmark, Wallet, Lightbulb, ArrowRight,
+    Landmark, Wallet, Lightbulb, ArrowRight, Sparkles,
 } from 'lucide-react';
 
 const fmtMoney = (v) => {
@@ -33,6 +34,13 @@ const PERIODS = {
     mesPrev: { label: 'Mes pasado' },
     anio:    { label: 'Este año' },
     custom:  { label: 'Personalizado' },
+};
+// Granularidad de la gráfica "Evolución" (ventanas fijas; independiente del período de arriba)
+const GRANS = {
+    dia:    { label: 'Días',    sub: 'últimos 30 días' },
+    semana: { label: 'Semanas', sub: 'últimas 12 semanas' },
+    mes:    { label: 'Meses',   sub: 'últimos 12 meses' },
+    anio:   { label: 'Años',    sub: 'todos los años con datos' },
 };
 function rangeFor(key) {
     const now = new Date();
@@ -68,7 +76,7 @@ const monthLabel = (m) => {
 
 const MESES_NOMBRE = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
 
-const CARD = "bg-slate-900/60 border border-slate-800 rounded-2xl p-4 md:p-5";
+const CARD = "relative overflow-hidden rounded-3xl border border-slate-800/90 bg-slate-950/65 p-4 shadow-[0_18px_45px_-32px_rgba(0,0,0,0.95)] backdrop-blur-sm md:p-5";
 const CHART_COLORS = ['#22d3ee', '#34d399', '#fbbf24', '#f472b6', '#a78bfa', '#fb923c', '#94a3b8'];
 
 // Tooltip oscuro compartido
@@ -88,23 +96,59 @@ const DarkTooltip = ({ active, payload, label, money = true }) => {
     );
 };
 
+// FIX 2026-09-27: tooltip de Evolucion. En dias con cero ventas lo dice explicito
+// ("Sin ventas") en vez de parecer que el dia falta de la serie.
+const EvoTooltip = ({ active, payload, label }) => {
+    if (!active || !payload?.length) return null;
+    const row = payload[0]?.payload || {};
+    const v = Number(row.ventas) || 0, g = Number(row.ganancia_neta) || 0;
+    if (v === 0 && g === 0)
+        return (
+            <div className="bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-xl p-3 shadow-2xl text-white max-w-56">
+                <p className="text-xs font-semibold text-slate-400 mb-1.5">{label}</p>
+                <p className="text-sm text-slate-300">Sin ventas</p>
+            </div>
+        );
+    return <DarkTooltip active={active} payload={payload} label={label} />;
+};
+
+// Tooltip de la cascada (2026-09-27): oculta la serie interna "base" y muestra el monto con signo
+const WaterfallTooltip = ({ active, payload, label }) => {
+    if (!active || !payload?.length) return null;
+    const row = payload[0]?.payload || {};
+    const v = row.total ?? 0;
+    return (
+        <div className="bg-slate-900/95 backdrop-blur-xl border border-slate-700 rounded-xl p-3 shadow-2xl text-white max-w-56">
+            <p className="text-xs font-semibold text-slate-400 mb-1.5">{label}</p>
+            <p className="text-sm flex items-center gap-2">
+                <span className="text-slate-300">Monto:</span>
+                <span className="font-bold">${fmtMoney(v)}</span>
+            </p>
+        </div>
+    );
+};
 // KPI con tendencia vs período anterior equivalente
-function KpiCard({ icon: Icon, label, value, prev, partial = false, invert = false }) {
+function KpiCard({ icon: Icon, label, value, prev, partial = false, invert = false, unit = '$', raw = null }) {
     let delta = null;
     let trend = 'neutral';
-    if (prev !== null && prev !== undefined && Number(prev) > 0 && num(value) >= 0) {
-        delta = ((num(value) - num(prev)) / num(prev)) * 100;
+    // FIX 2026-11-30: `value` puede venir formateado ("97.9%", "$1.4M") y
+    // num() lo convertía en NaN→0, dejando el KPI de margen con tendencia
+    // falsa de -100%. `raw` permite pasar el número crudo para el delta.
+    const base = raw !== null && raw !== undefined ? num(raw) : num(value);
+    if (prev !== null && prev !== undefined && Number(prev) > 0 && base >= 0) {
+        delta = ((base - num(prev)) / num(prev)) * 100;
         trend = delta > 0.05 ? 'up' : delta < -0.05 ? 'down' : 'neutral';
     }
     const good = invert ? (trend === 'down' || trend === 'neutral') : (trend === 'up' || trend === 'neutral');
     return (
-        <div className={`${CARD} min-w-0`}>
-            <div className="flex items-center gap-2 text-slate-400 text-xs mb-1.5">
-                {Icon && <Icon className="w-4 h-4 shrink-0" />}
-                <span className="truncate">{label}</span>
+        <div className="group relative min-w-0 overflow-hidden rounded-3xl border border-slate-800/90 bg-slate-950/70 p-4 shadow-[0_18px_45px_-32px_rgba(0,0,0,0.95)] transition-colors hover:border-slate-700 md:p-5">
+            <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-400/55 to-transparent" />
+            <div className="relative flex items-center gap-2 text-slate-400 text-xs mb-2">
+                {Icon && <span className="grid h-8 w-8 place-items-center rounded-xl border border-cyan-400/15 bg-cyan-400/10 text-cyan-300"><Icon className="w-4 h-4 shrink-0" /></span>}
+                <span className="truncate font-medium tracking-wide">{label}</span>
             </div>
-            <div className="text-xl md:text-2xl font-bold text-white truncate">{value}</div>
-            <div className="text-xs mt-1.5 flex items-center gap-2 flex-wrap">
+            <div className="relative text-2xl md:text-3xl font-bold tracking-tight text-white truncate">{value}</div>
+            <div className="relative text-xs mt-2 flex items-center gap-2 flex-wrap">
                 {delta !== null ? (
                     <span className={`inline-flex items-center gap-1 font-semibold ${(invert ? trend === 'down' : trend === 'up') ? 'text-emerald-400' : 'text-rose-400'}`}>
                         {trend === 'up' ? <TrendingUp className="w-3.5 h-3.5" /> : <TrendingDown className="w-3.5 h-3.5" />}
@@ -113,7 +157,7 @@ function KpiCard({ icon: Icon, label, value, prev, partial = false, invert = fal
                 ) : (
                     <span className="text-slate-500">— sin comparación</span>
                 )}
-                {prev !== null && prev !== undefined && num(prev) > 0 && <span className="text-slate-500">vs ${fmtShort(prev)}</span>}
+                {prev !== null && prev !== undefined && num(prev) > 0 && <span className="text-slate-500">vs {unit}{fmtShort(prev)}{unit === '%' ? '%' : ''}</span>}
                 {prev !== null && prev !== undefined && num(prev) === 0 && <span className="text-slate-500">· sin datos del período anterior</span>}
                 {partial && <span className="text-amber-400/90">· período en curso</span>}
             </div>
@@ -131,6 +175,138 @@ export default function AnalysisPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(null);
     const [othersOpen, setOthersOpen] = useState(false);
+    // Serie de la gráfica "Evolución" (barras; granularidad elegible, ventana propia)
+    const [gran, setGran] = useState('mes');
+    // --- Pan/zoom de la grafica "Evolucion" (pedido de Yoe 2026-09-27) ---
+    // winIdx: indice en WIN_STEPS[gran] = tamano de pagina; evoBack: cubetas hacia atras desde hoy (multiplo del tamano de pagina).
+    const WIN_STEPS = {
+        dia: [7, 14, 30, 60, 90, 180, 366],
+        semana: [4, 8, 12, 24, 52, 106],
+        mes: [3, 6, 12, 24, 36, 60],
+        anio: [3, 5, 10, 20, 0], // 0 = todos los anios con datos
+    };
+    const DEF_WIN_IDX = { dia: 2, semana: 2, mes: 2, anio: 4 };
+    const MAX_PAN = { dia: 1825, semana: 260, mes: 72, anio: 10 };
+    const [winIdx, setWinIdx] = useState({ ...DEF_WIN_IDX });
+    // back: cubetas hacia atras desde hoy para la pagina actual (multiplo del tamano de pagina)
+    const evoSavedBackRef = useRef({ dia: 0, semana: 0, mes: 0, anio: 0 }); // posicion a restaurar por pestana
+    const [evoViewTxt, setEvoViewTxt] = useState(''); // subtitulo de rango visible
+    const [evoAtHome, setEvoAtHome] = useState(true); // true = viendo el segmento de hoy
+    const granRef = useRef(gran);
+    granRef.current = gran;
+    const evoRef = useRef(null);
+    const evoInnerRef = useRef(null);
+    const evoWin = () => WIN_STEPS[gran][winIdx[gran] ?? DEF_WIN_IDX[gran]];
+    const panEvo = (dir) => evoGo(dir); // dir +1: pagina mas vieja, -1: pagina mas nueva (nunca mas alla de hoy)
+    // --- Zoom suave (punto 9, 2026-09-27): in/out con aceleración y desaceleración ---
+    // La escala visual se aplica por DOM (sin re-render), como el carrusel.
+    const evoZoomS = useRef(1);       // escala visual actual del zoom
+    const evoTxRef = useRef(0);       // translateX actual (se combina con la escala)
+    const evoZoomRaf = useRef(0);     // animación de zoom en curso
+    const evoZoomWait = useRef(null); // espera de la serie nueva tras el swap
+    const seriesRef = useRef([]);     // última serie renderizada (detectar el swap de datos)
+    const seriesKeyRef = useRef('');
+    const evoApplyTransform = () => {
+        const inner = evoInnerRef.current;
+        if (!inner) return;
+        const tx = evoTxRef.current, s = evoZoomS.current;
+        inner.style.transform = (tx || s !== 1) ? `translateX(${tx}px) scaleX(${s})` : '';
+    };
+    const evoStopZoom = () => {
+        if (evoZoomRaf.current) { cancelAnimationFrame(evoZoomRaf.current); evoZoomRaf.current = 0; }
+        evoZoomWait.current = null;
+    };
+    const easeInOut = (p) => p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2; // aceleración + desaceleración
+    const zoomEvo = (dir, fromScale) => { // dir +1: zoom out (mas cubetas), -1: zoom in (menos cubetas)
+        const steps = WIN_STEPS[gran];
+        const cur = winIdx[gran] ?? DEF_WIN_IDX[gran];
+        const next = Math.max(0, Math.min(steps.length - 1, cur + dir));
+        if (next === cur || evoZoomRaf.current || evoZoomWait.current) return;
+        evoStopAnim();
+        const startS = fromScale || 1;
+        const peak = dir === -1 ? Math.max(1.32, startS) : Math.min(1 / 1.32, startS);
+        const t0 = performance.now(), D1 = 200, D2 = 260;
+        evoZoomS.current = startS; evoApplyTransform();
+        const phase2 = (t1) => { // asentar: pico -> 1 con desaceleración
+            const step = (t) => {
+                const p = Math.min(1, (t - t1) / D2);
+                evoZoomS.current = peak + (1 - peak) * easeInOut(p);
+                evoApplyTransform();
+                if (p < 1) { evoZoomRaf.current = requestAnimationFrame(step); }
+                else { evoZoomS.current = 1; evoApplyTransform(); evoZoomRaf.current = 0; }
+            };
+            evoZoomRaf.current = requestAnimationFrame(step);
+        };
+        const waitData = () => { // esperar la serie nueva antes de asentar
+            const w = evoZoomWait.current;
+            if (!w) return;
+            const changed = seriesRef.current.length !== w.prevLen || seriesKeyRef.current !== w.prevKey;
+            if (changed || performance.now() - w.t > 1500) { evoZoomWait.current = null; phase2(performance.now()); }
+            else { evoZoomRaf.current = requestAnimationFrame(waitData); }
+        };
+        const phase1 = (t) => { // 1 -> pico con aceleración
+            const p = Math.min(1, (t - t0) / D1);
+            evoZoomS.current = startS + (peak - startS) * easeInOut(p);
+            evoApplyTransform();
+            if (p < 1) { evoZoomRaf.current = requestAnimationFrame(phase1); }
+            else {
+                evoZoomRaf.current = 0;
+                evoStopAnim();
+                evoSavedBackRef.current[granRef.current] = 0; // el zoom vuelve a hoy con el tamano nuevo
+                evoSetTx(-(evoWRef.current || 0));
+                setWinIdx((prev) => ({ ...prev, [gran]: next }));
+                evoZoomWait.current = { prevLen: seriesRef.current.length, prevKey: seriesKeyRef.current, t: performance.now() };
+                evoZoomRaf.current = requestAnimationFrame(waitData);
+            }
+        };
+        evoZoomRaf.current = requestAnimationFrame(phase1);
+    };
+    const resetEvoView = () => {
+        evoStopAnim();
+        const g = granRef.current;
+        evoSavedBackRef.current[g] = 0;
+        evoSetTx(-(evoWRef.current || 0));
+        if ((winIdx[g] ?? DEF_WIN_IDX[g]) !== DEF_WIN_IDX[g]) setWinIdx((prev) => ({ ...prev, [g]: DEF_WIN_IDX[g] }));
+        else evoRebuild(0); // ya estaba en el tamano default: recargar en hoy
+    };
+    // Scroll continuo: tira de segmentos contiguos [{ back, buckets }], ordenados de
+    // mas viejo (izquierda) a mas nuevo (derecha, hoy). back = cubetas hacia atras
+    // desde hoy (multiplo del tamano de ventana w). Sin paginas, sin snap, sin commit.
+    const [evoSegs, setEvoSegs] = useState([]);
+    const evoSegsRef = useRef([]);
+    const [evoLoading, setEvoLoading] = useState(false);
+    const [evoError, setEvoError] = useState(null); // error visible del carrusel (red/sesion): reintentable, NUNCA bloquea el gesto
+    const [evoW, setEvoW] = useState(0); // ancho del viewport en px (el strip usa pixeles exactos)
+    const evoWRef = useRef(0);
+    const evoNoMoreRef = useRef(new Set()); // backs sin historia mas vieja (no reintentar)
+    // FIX 2026-09-27: dominio Y compartido entre los segmentos cargados.
+    // Antes cada pagina auto-escalaba por separado y las barras "brincaban" al cambiar de pagina.
+    const evoYDomain = useMemo(() => {
+        let mx = 0;
+        for (const s of evoSegs) {
+            for (const b of s.buckets) {
+                const v1 = Number(b?.ventas) || 0, v2 = Number(b?.ganancia_neta) || 0;
+                if (v1 > mx) mx = v1;
+                if (v2 > mx) mx = v2;
+            }
+        }
+        if (mx <= 0) return [0, 'auto'];
+        const pw = Math.pow(10, Math.floor(Math.log10(mx)));
+        const m = mx / pw;
+        return [0, (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * pw];
+    }, [evoSegs]);
+    // FIX 2026-09-27 (eje Y fijo): el carrusel movia el eje Y junto con las barras al
+    // scrollear. Ahora el eje Y vive en una columna FIJA fuera del contenedor con
+    // transform; las paginas ya no renderizan <YAxis/>. Constantes compartidas para
+    // que los ticks queden a la misma altura que las barras:
+    //   paginas: margin.bottom=0 + XAxis height=EVO_XAXIS_H  -> area util = H - top - EVO_XAXIS_H
+    //   eje Y:   margin.bottom=EVO_XAXIS_H (sin XAxis)        -> area util identica
+    const EVO_MARGIN_TOP = 5;
+    const EVO_XAXIS_H = 60; // alto del XAxis de las paginas (etiquetas rotadas)
+    const EVO_PAGE_MARGIN = { top: EVO_MARGIN_TOP, right: 0, left: 0, bottom: 0 }; // right=0: continuidad visual entre segmentos
+    const EVO_YAXIS_MARGIN = { top: EVO_MARGIN_TOP, right: 0, left: 0, bottom: EVO_XAXIS_H };
+    const EVO_YAXIS_W = 44; // ancho reservado del eje Y (igual que antes)
+    const EVO_YCOL_W = 64;  // ancho de la columna fija del eje Y
 
     const range = useMemo(() => {
         if (periodKey === 'custom') return customFrom && customTo ? { from: customFrom, to: customTo } : null;
@@ -151,7 +327,17 @@ export default function AnalysisPage() {
             const res = await fetchWithPrev(params, business, range);
             setData(res.current); setPrevData(res.prev);
         } catch (e) {
-            setError(e?.response?.data?.error || e?.message || 'Error de análisis');
+            // FIX 2026-09-27: mensaje veraz segun el status. Un 401 es sesion
+            // muerta/expirada (el 401 tambien dispara el cierre de sesion en api.js);
+            // un 403 es falta de permiso. Verificado en lab: /api/analysis responde
+            // 200 al vendedor simulado, no es un tema de permisos.
+            const _st = e?.response?.status;
+            const _srv = e?.response?.data?.error || e?.message;
+            setError(
+                _st === 401 ? 'Tu sesión expiró o ya no es válida. Volvé a iniciar sesión.'
+                : _st === 403 ? 'No tenés permiso para ver el Análisis.'
+                : (_srv || 'Error de análisis')
+            );
         } finally {
             setLoading(false);
         }
@@ -159,18 +345,440 @@ export default function AnalysisPage() {
 
     useEffect(() => { load(); }, [load]);
 
+    // Serie de la gráfica "Evolución": depende de granularidad + negocio (+ empresa activa).
+    // Carrusel de 3 páginas (fix fluidez 2026-09-27): cada página trae n cubetas vía end/n
+    // del endpoint; el strip se traslada por píxeles y las páginas vecinas ya vienen
+    // cargadas, así el desliz es continuo, sin saltos ni recargas visibles.
+    const evoEndIso = (back) => { // end ISO para una pagina corrida `back` cubetas hacia atras
+        const g = granRef.current;
+        const now = new Date();
+        let d;
+        if (g === 'dia') d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back);
+        else if (g === 'semana') d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - back * 7);
+        else if (g === 'mes') d = new Date(now.getFullYear(), now.getMonth() - back, now.getDate());
+        else d = new Date(now.getFullYear() - back, 11, 31);
+        return iso(d);
+    };
+    // FIX 2026-09-27: distinguir ERROR de "sin datos". Un error de red/auth NO es "fin de la historia":
+    // se muestra en la UI y se puede reintentar; solo un 200 con buckets vacios marca evoNoMoreRef.
+    const evoErrMsg = (e) => {
+        const st = e?.response?.status;
+        if (st === 401) return 'Tu sesión expirada: volvé a iniciar sesión para seguir viendo el historial.';
+        if (st === 403) return 'No tenés permiso para ver el Análisis.';
+        if (!e?.response) return 'Sin conexión con el servidor. Revisá la red y tocá para reintentar.';
+        return `Error cargando la serie (${st}). Tocá para reintentar.`;
+    };
+    const fetchEvoPage = async (back, n) => {
+        const g = granRef.current;
+        const params = new URLSearchParams({ granularity: g, n: String(n) });
+        if (back > 0) params.append('end', evoEndIso(back));
+        if (business) params.append('business', business);
+        // Fase Empresas: scope por empresa activa (misma key del Sidebar)
+        try {
+            const saved = JSON.parse(localStorage.getItem('mch_active_company'));
+            if (saved?.id) params.append('company_id', String(saved.id));
+        } catch (_) { /* sin empresa activa: consolidado */ }
+        const api = (await import('../api')).default;
+        const res = await api.get('/analysis/series?' + params.toString(), { timeout: 20000 });
+        return Array.isArray(res.data?.buckets) ? res.data.buckets : [];
+    };
+    const evoPageKey = (b) => (b && b.length ? b.length + '|' + (b[0]?.key || '') + '|' + (b[b.length - 1]?.key || '') : 'empty');
+    // --- Scroll CONTINUO en "Evolucion" (rediseno 2026-09-27): sin paginas, sin snap ---
+    // La tira es UNA secuencia larga de segmentos contiguos [{ back, buckets }],
+    // ordenados de mas viejo (izquierda) a mas nuevo (derecha, hoy). back = cubetas
+    // hacia atras desde hoy (multiplo del tamano de ventana w). El viewport se mueve
+    // por pixeles con fisica pura: al soltar, el momentum con friccion lineal sigue
+    // hasta que la velocidad muere y el strip SE QUEDA EXACTAMENTE DONDE LA FISICA
+    // LO DEJO (puede quedar a mitad de una cubeta: no hay recentrado ni commit).
+    // Los bordes de la data cargada se extienden en segundo plano: prepend con
+    // flushSync + compensacion exacta de tx (el contenido no se mueve ni un pixel).
+    // Solo los limites REALES frenan en seco: hoy (back=0) y el fin del historial
+    // (el endpoint responde 200 con buckets vacios o se alcanza MAX_PAN).
+    // Pellizco = zoom (sin cambios, botones -/+); eje Y fijo (sin cambios).
+    const evoDrag = useRef(null); // gesto en curso (null = sin arrastre)
+    const evoRaf = useRef(0);     // rAF en curso (momentum o tween)
+    const evoMom = useRef(null);  // momentum activo { v } px/ms con signo, null = inactivo
+    const evoAnim = useRef(null); // tween absoluto en curso { from, target, t0, D, onDone }
+    const evoLastV0 = useRef(0);  // ultima velocidad de salida (instrumentacion lab)
+    const evoOldEndRef = useRef(false); // fin REAL del historial alcanzado (lado viejo)
+    const evoFetchOldRef = useRef(false); // fetch de segmento viejo en vuelo
+    const evoFetchNewRef = useRef(false); // fetch de segmento nuevo en vuelo
+    const evoRestoreIdxRef = useRef(0); // indice del segmento a anclar tras rebuild/medida
+    const evoGenRef = useRef(0); // generacion del rebuild (descarta respuestas viejas)
+    // --- Fisica del momentum: la desaceleracion con rozamiento le gusto a Yoe, se conserva ---
+    // CALIBRACION (perilla: EVO_MOM_A): distancia = v0^2/(2*A), duracion = v0/A.
+    const EVO_MOM_A = 0.0050;   // desaceleracion lineal px/ms^2
+    const EVO_MOM_VMIN = 0.22;  // |v| minima para entrar en momentum (px/ms)
+    const EVO_MOM_VSTOP = 0.07; // bajo esto se considera detenido: se queda ahi mismo
+    const EVO_MOM_VMAX = 9;     // tope de velocidad de salida (px/ms)
+    const EVO_EDGE_SEGS = 3;    // pre-traer cuando el viewport esta a <=3 segmentos del borde
+    const EVO_MAX_SEGS = 12;    // tope de segmentos renderizados (se descargan los lejanos)
+    const evoSetTx = (px) => { evoTxRef.current = px; evoApplyTransform(); };
+    // Bordes del strip en px: tx siempre en [lo, hi]; hi=0 (segmento mas viejo), lo=-(k-1)*W (hoy).
+    const evoBounds = () => {
+        const W = evoWRef.current;
+        const k = evoSegsRef.current.length;
+        return { lo: -(Math.max(1, k) - 1) * W, hi: 0 };
+    };
+    const evoOldestBack = () => { const s = evoSegsRef.current; return s.length ? s[0].back : 0; };
+    const evoNewestBack = () => { const s = evoSegsRef.current; return s.length ? s[s.length - 1].back : 0; };
+    const evoAtTodaySeg = () => { const s = evoSegsRef.current; return s.length > 0 && s[s.length - 1].back === 0; };
+    const evoStopInertia = () => {
+        if (evoRaf.current) { cancelAnimationFrame(evoRaf.current); evoRaf.current = 0; }
+        evoMom.current = null;
+    };
+    const evoStopAnim = () => { evoStopInertia(); evoAnim.current = null; };
+    // Clave de la serie (detectar cambios para el zoom) a partir de los segmentos.
+    const evoSegKey = (segs) => {
+        if (!segs.length) return 'vacio';
+        const first = segs[0].buckets[0]?.key || '';
+        const lastS = segs[segs.length - 1].buckets;
+        const last = lastS.length ? lastS[lastS.length - 1].key : '';
+        let n = 0;
+        for (const s of segs) n += s.buckets.length;
+        return n + '|' + first + '|' + last;
+    };
+    // Subtitulo de rango visible (usa las keys reales de los buckets en pantalla).
+    const evoFmtRange = (f, l) => {
+        const curY = new Date().getFullYear();
+        const gg = granRef.current;
+        if (gg === 'anio') return f + ' - ' + l;
+        if (gg === 'mes') return monthLabel(f) + ' - ' + monthLabel(l);
+        const fd = (kk) => {
+            const p = String(kk).split('-');
+            if (p.length < 3 || isNaN(Number(p[2]))) return String(kk);
+            return Number(p[2]) + '/' + Number(p[1]) + (Number(p[0]) !== curY ? '/' + String(p[0]).slice(2) : '');
+        };
+        return fd(f) + ' - ' + fd(l);
+    };
+    // Sincroniza subtitulo de rango, boton "Hoy" y posicion a restaurar por pestana.
+    const evoViewSync = () => {
+        const segs = evoSegsRef.current;
+        const W = evoWRef.current;
+        if (!segs.length || !W) return;
+        const k = segs.length;
+        const tx = evoTxRef.current;
+        const iL = Math.max(0, Math.min(k - 1, Math.floor(-tx / W)));
+        const iR = Math.max(0, Math.min(k - 1, Math.floor((-tx + W - 1) / W)));
+        const bL = segs[iL].buckets, bR = segs[iR].buckets;
+        const f = bL.length ? bL[0].key : '', l = bR.length ? bR[bR.length - 1].key : '';
+        const txt = f && l ? evoFmtRange(f, l) : '';
+        setEvoViewTxt(txt);
+        setEvoAtHome(segs[k - 1].back === 0 && Math.abs(tx + (k - 1) * W) < 2);
+        evoSavedBackRef.current[granRef.current] = segs[iL].back;
+    };
+    // Rebasar un tween en curso cuando el strip se extiende/recorta (continuidad visual).
+    const evoRebaseAnim = (dTx) => {
+        const a = evoAnim.current;
+        if (a) { a.from += dTx; a.target += dTx; }
+    };
+    // Tween absoluto (botones, settle). Si un prepend/unload mueve el strip a mitad
+    // del tween, from/target se rebasan: no pisa el ajuste, sin saltos.
+    const evoAnimateTo = (target, D, onDone) => {
+        const W = evoWRef.current;
+        if (!W) { if (onDone) onDone(); return; }
+        evoStopAnim();
+        const a = { from: evoTxRef.current, target, t0: performance.now(), D, onDone };
+        evoAnim.current = a;
+        const step = (t) => {
+            if (evoAnim.current !== a) return;
+            const p = Math.min(1, (t - a.t0) / a.D);
+            evoSetTx(a.from + (a.target - a.from) * easeInOut(p));
+            if (p < 1) { evoRaf.current = requestAnimationFrame(step); }
+            else { evoRaf.current = 0; evoAnim.current = null; if (a.onDone) a.onDone(); }
+        };
+        evoRaf.current = requestAnimationFrame(step);
+    };
+    // Lleva tx dentro de los bordes [lo, hi] con un tween corto (solo si quedo fuera).
+    // Si esta dentro, NO hace nada: el strip se queda donde la fisica lo dejo (sin snap).
+    const evoSettleBounds = () => {
+        const { lo, hi } = evoBounds();
+        const tx = evoTxRef.current;
+        const target = tx < lo ? lo : tx > hi ? hi : null;
+        if (target === null) return;
+        evoAnimateTo(target, 180, () => { evoEdgeCheck(); evoViewSync(); });
+    };
+    // Trae el segmento mas viejo en segundo plano y lo PREPENDE (izquierda).
+    // flushSync + tx -= W => el contenido visible no se mueve ni un pixel.
+    const evoFetchOlder = () => {
+        if (evoOldEndRef.current || evoFetchOldRef.current) return;
+        const g = granRef.current;
+        const w = evoWin();
+        if (!w) return; // anio "todos": una sola tira, no hay mas viejo
+        const nb = evoOldestBack() + w;
+        if (nb > MAX_PAN[g] || evoNoMoreRef.current.has(nb)) { evoOldEndRef.current = true; return; }
+        evoFetchOldRef.current = true;
+        fetchEvoPage(nb, w).then((b) => {
+            evoFetchOldRef.current = false;
+            if (!b.length) { // 200 vacio = fin REAL del historial: ahi si se frena en seco
+                evoNoMoreRef.current.add(nb);
+                evoOldEndRef.current = true;
+                return;
+            }
+            const W = evoWRef.current;
+            const segs = [{ back: nb, buckets: b }, ...evoSegsRef.current];
+            flushSync(() => { evoSegsRef.current = segs; setEvoSegs(segs); });
+            evoSetTx(evoTxRef.current - W);
+            evoRebaseAnim(-W);
+            evoTrimSegs();
+        }).catch((e) => { evoFetchOldRef.current = false; setEvoError(evoErrMsg(e)); });
+    };
+    // Trae el segmento mas nuevo en segundo plano y lo ANEXA (derecha). No mueve el strip.
+    const evoFetchNewer = () => {
+        if (evoFetchNewRef.current) return;
+        const w = evoWin();
+        if (!w) return;
+        const nb = evoNewestBack() - w;
+        if (nb < 0) return; // ya llegamos a hoy: el borde lo frena el gesto
+        evoFetchNewRef.current = true;
+        fetchEvoPage(nb, w).then((b) => {
+            evoFetchNewRef.current = false;
+            if (!b.length) return; // hacia lo nuevo siempre hay data hasta hoy
+            const segs = [...evoSegsRef.current, { back: nb, buckets: b }];
+            flushSync(() => { evoSegsRef.current = segs; setEvoSegs(segs); });
+            evoTrimSegs();
+        }).catch((e) => { evoFetchNewRef.current = false; setEvoError(evoErrMsg(e)); });
+    };
+    // Descarga los segmentos mas lejanos al viewport (tope EVO_MAX_SEGS) y ajusta tx.
+    const evoTrimSegs = () => {
+        const segs = evoSegsRef.current;
+        if (segs.length <= EVO_MAX_SEGS) return;
+        const W = evoWRef.current;
+        if (!W) return;
+        const c = Math.round(-evoTxRef.current / W); // segmento bajo el centro del viewport
+        let lo = c - 6, hi = c + 6;
+        if (lo < 0) { hi += -lo; lo = 0; }
+        if (hi > segs.length - 1) { lo -= hi - (segs.length - 1); hi = segs.length - 1; }
+        lo = Math.max(0, lo);
+        const dropL = lo;
+        if (dropL <= 0 && hi >= segs.length - 1) return;
+        const nsegs = segs.slice(dropL, hi + 1);
+        flushSync(() => { evoSegsRef.current = nsegs; setEvoSegs(nsegs); });
+        if (dropL > 0) { evoSetTx(evoTxRef.current + dropL * W); evoRebaseAnim(dropL * W); }
+    };
+    // Pide data cuando el viewport se acerca a un borde cargado (en drag y momentum).
+    const evoEdgeCheck = () => {
+        const segs = evoSegsRef.current;
+        const W = evoWRef.current;
+        if (!segs.length || !W) return;
+        const tx = evoTxRef.current;
+        if (-tx < EVO_EDGE_SEGS * W) evoFetchOlder(); // cerca del borde viejo
+        if (tx < -(segs.length - 1) * W + EVO_EDGE_SEGS * W) evoFetchNewer(); // cerca del borde nuevo
+    };
+    // Botones ‹ ›: desplazan UNA ventana con animacion (sin convertirla en "pagina").
+    const evoGo = (dir) => { // dir +1: mas viejo, -1: mas nuevo (nunca mas alla de hoy)
+        const W = evoWRef.current;
+        if (!W || evoRaf.current || evoDrag.current || !evoSegsRef.current.length) return;
+        evoStopAnim();
+        const { lo, hi } = evoBounds();
+        const target = Math.max(lo, Math.min(hi, evoTxRef.current + (dir === 1 ? W : -W)));
+        evoEdgeCheck(); // si quedo en un borde blando, pedir data
+        evoAnimateTo(target, 260, () => { evoEdgeCheck(); evoViewSync(); });
+    };
+    // --- Gesto tactil: arrastre incremental con rubber-band en bordes blandos ---
+    const onEvoTouchStart = (e) => {
+        evoStopAnim();
+        evoStopZoom(); evoZoomS.current = 1; evoApplyTransform();
+        if (e.touches.length === 1) {
+            const t = e.touches[0];
+            const now = performance.now();
+            evoDrag.current = { x0: t.clientX, lastX: t.clientX, lastT: now, vel: 0, moved: false, samples: [{ t: now, x: t.clientX }] };
+        } else {
+            evoDrag.current = null; // segundo dedo: el pellizco lo maneja el zoom (sin cambios)
+        }
+    };
+    const onEvoTouchMove = (e) => {
+        const d = evoDrag.current;
+        if (!d || e.touches.length !== 1) return;
+        const W = evoWRef.current;
+        if (!W || !evoSegsRef.current.length) return;
+        const t = e.touches[0];
+        const now = performance.now();
+        const dt = Math.max(1, now - d.lastT);
+        const stepX = t.clientX - d.lastX;
+        d.vel = d.vel * 0.7 + (stepX / dt) * 0.3; // px/ms suavizada
+        d.lastX = t.clientX; d.lastT = now;
+        d.samples.push({ t: now, x: t.clientX });
+        while (d.samples.length > 2 && now - d.samples[0].t > 160) d.samples.shift();
+        if (Math.abs(t.clientX - d.x0) > 5) d.moved = true;
+        if (!d.moved) return;
+        const { lo, hi } = evoBounds();
+        let tx = evoTxRef.current + stepX;
+        if (tx < lo) tx = lo + (tx - lo) * 0.25;        // rubber-band en borde blando
+        else if (tx > hi) tx = hi + (tx - hi) * 0.25;
+        evoSetTx(tx);
+        evoEdgeCheck();
+    };
+    // Velocidad de salida del gesto (ventana de ~130 ms, igual que el momentum anterior).
+    const evoReleaseVel = (d) => {
+        const sm = d.samples;
+        if (!sm || sm.length < 2) return 0;
+        const last = sm[sm.length - 1];
+        const ref = sm[0];
+        const dt = Math.max(1, last.t - ref.t);
+        return (last.x - ref.x) / dt; // px/ms con signo
+    };
+    const onEvoTouchEnd = (e) => {
+        if (e.touches.length > 0) return; // aun hay dedos (era pellizco)
+        const d = evoDrag.current;
+        evoDrag.current = null;
+        if (!d || !d.moved) return;
+        const W = evoWRef.current;
+        if (!W || !evoSegsRef.current.length) return;
+        const v0 = evoReleaseVel(d);
+        evoLastV0.current = Math.round(v0 * 1000) / 1000;
+        if (Math.abs(v0) >= EVO_MOM_VMIN) { // momentum con friccion: frena donde diga la fisica
+            evoStartMomentum(Math.max(-EVO_MOM_VMAX, Math.min(EVO_MOM_VMAX, v0)));
+            return;
+        }
+        // Gesto lento: el strip SE QUEDA donde se solto. Sin snap, sin commit.
+        // Solo se corrige si quedo fuera de los bordes duros (hoy / fin del historial).
+        evoSettleBounds();
+        evoViewSync();
+    };
+    // Momentum con friccion lineal (A se conserva: a Yoe le gusto la desaceleracion).
+    // El strip sigue con la velocidad de salida y desacelera hasta detenerse DONDE SEA.
+    // En bordes de data aun no cargada hay rubber-band y se conserva v (la data llega
+    // en segundo plano y el strip la alcanza); solo los limites REALES (hoy con back=0
+    // cargado, fin del historial confirmado) sangran velocidad.
+    const evoStartMomentum = (v0) => {
+        const W = evoWRef.current;
+        if (!W || !evoSegsRef.current.length) return;
+        evoStopAnim();
+        evoLastV0.current = v0;
+        evoEdgeCheck(); // pre-traer en la direccion del flick
+        let v = v0;
+        let lastT = performance.now();
+        evoMom.current = { v };
+        const step = (t) => {
+            if (!evoMom.current) return;
+            const dt = Math.min(50, Math.max(1, t - lastT));
+            lastT = t;
+            const dv = EVO_MOM_A * dt; // friccion lineal: rozamiento constante
+            if (Math.abs(v) <= dv + EVO_MOM_VSTOP) v = 0;
+            else v -= Math.sign(v) * dv;
+            evoMom.current.v = v;
+            let tx = evoTxRef.current + v * dt;
+            const { lo, hi } = evoBounds();
+            if (tx < lo) { // borde nuevo (hacia hoy)
+                tx = lo + (tx - lo) * 0.25; // rubber-band
+                if (evoAtTodaySeg()) v *= 0.5; // limite REAL: sangra velocidad
+            } else if (tx > hi) { // borde viejo
+                tx = hi + (tx - hi) * 0.25; // rubber-band
+                if (evoOldEndRef.current) v *= 0.5; // limite REAL: sangra velocidad
+            }
+            evoSetTx(tx);
+            evoEdgeCheck();
+            if (v === 0 || Math.abs(v) < EVO_MOM_VSTOP) {
+                evoMom.current = null;
+                evoRaf.current = 0;
+                evoSettleBounds(); // solo corrige si quedo fuera de bordes (no hay snap)
+                evoViewSync();
+                return;
+            }
+            evoRaf.current = requestAnimationFrame(step);
+        };
+        evoRaf.current = requestAnimationFrame(step);
+    };
+    // Reconstruye la tira alrededor de back0 (cambio de pestana, zoom, empresa, reintento).
+    // Trae la ventana base + una vecina a cada lado en paralelo; el resto llega por bordes.
+    const evoRebuild = useCallback(async (back0) => {
+        evoStopAnim();
+        const g = granRef.current;
+        const w = WIN_STEPS[g][winIdx[g] ?? DEF_WIN_IDX[g]];
+        const gen = ++evoGenRef.current;
+        evoOldEndRef.current = false;
+        evoNoMoreRef.current = new Set();
+        evoFetchOldRef.current = false; evoFetchNewRef.current = false;
+        setEvoLoading(true); setEvoError(null);
+        evoSegsRef.current = []; setEvoSegs([]);
+        try {
+            if (!w) { // anio "todos los anios": una sola tira con todo el historial
+                let buckets = [];
+                try { buckets = await fetchEvoPage(0, 0); }
+                catch (e) { if (gen === evoGenRef.current) setEvoError(evoErrMsg(e)); return; }
+                if (gen !== evoGenRef.current) return;
+                const segs = [{ back: 0, buckets }];
+                evoSegsRef.current = segs; setEvoSegs(segs);
+                evoRestoreIdxRef.current = 0;
+                evoSetTx(0);
+                seriesRef.current = buckets.slice(); seriesKeyRef.current = evoSegKey(segs);
+                evoViewSync();
+                return;
+            }
+            let base; // la ventana base es critica: si falla, se muestra el error (nunca vacio silencioso)
+            try { base = await fetchEvoPage(back0, w); }
+            catch (e) { if (gen === evoGenRef.current) setEvoError(evoErrMsg(e)); return; }
+            if (gen !== evoGenRef.current) return;
+            const nbOld = back0 + w, nbNew = back0 - w;
+            const [rOld, rNew] = await Promise.all([
+                nbOld <= MAX_PAN[g] ? fetchEvoPage(nbOld, w).then((b) => ({ ok: true, b })).catch((e) => ({ ok: false, e })) : Promise.resolve(null),
+                nbNew >= 0 ? fetchEvoPage(nbNew, w).then((b) => ({ ok: true, b })).catch((e) => ({ ok: false, e })) : Promise.resolve(null),
+            ]);
+            if (gen !== evoGenRef.current) return;
+            const segs = [];
+            if (rOld && rOld.ok && rOld.b.length) segs.push({ back: nbOld, buckets: rOld.b });
+            else if (rOld && rOld.ok) evoNoMoreRef.current.add(nbOld); // 200 vacio: no hay mas viejo
+            else if (rOld && !rOld.ok) setEvoError(evoErrMsg(rOld.e));
+            segs.push({ back: back0, buckets: base });
+            if (rNew && rNew.ok && rNew.b.length) segs.push({ back: nbNew, buckets: rNew.b });
+            else if (rNew && !rNew.ok) setEvoError(evoErrMsg(rNew.e));
+            evoSegsRef.current = segs; setEvoSegs(segs);
+            const idx = segs.findIndex((s) => s.back === back0);
+            evoRestoreIdxRef.current = Math.max(0, idx);
+            const W = evoWRef.current;
+            evoSetTx(W ? -evoRestoreIdxRef.current * W : 0);
+            const all = [];
+            for (const s of segs) all.push(...s.buckets);
+            seriesRef.current = all; seriesKeyRef.current = evoSegKey(segs);
+            evoViewSync();
+        } finally {
+            if (gen === evoGenRef.current) setEvoLoading(false);
+        }
+    }, [business, winIdx]);
+    // Al cambiar de pestana/empresa/zoom se reconstruye la tira (restaura su posicion).
+    useEffect(() => {
+        evoRebuild(evoSavedBackRef.current[gran] || 0);
+    }, [gran, business, winIdx, evoRebuild]);
+    // Medir el viewport: la primera vez ancla al segmento restaurado; en resize
+    // reescala tx (misma posicion visual), sin recentrar.
+    useEffect(() => {
+        const el = evoRef.current;
+        if (!el) return;
+        const measure = () => {
+            const wpx = el.clientWidth || 0;
+            const old = evoWRef.current;
+            if (wpx && wpx !== old) {
+                evoWRef.current = wpx; setEvoW(wpx);
+                if (old) evoSetTx(evoTxRef.current * (wpx / old));
+                else evoSetTx(-evoRestoreIdxRef.current * wpx);
+            }
+        };
+        measure();
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined') {
+            ro = new ResizeObserver(measure);
+            ro.observe(el);
+        }
+        return () => { if (ro) ro.disconnect(); };
+    }, [evoSegs.length]);
+
+
+
+
     // Recargar cuando cambia la empresa activa (selector del Sidebar en la MISMA pestaña,
     // vía evento custom, u otra pestaña vía evento 'storage')
     useEffect(() => {
-        const onCompanyChange = () => load();
-        const onStorage = (e) => { if (e.key === 'mch_active_company') load(); };
+        const go = () => { load(); evoRebuild(evoSavedBackRef.current[granRef.current] || 0); };
+        const onCompanyChange = () => go();
+        const onStorage = (e) => { if (e.key === 'mch_active_company') go(); };
         window.addEventListener('mch_company_changed', onCompanyChange);
         window.addEventListener('storage', onStorage);
         return () => {
             window.removeEventListener('mch_company_changed', onCompanyChange);
             window.removeEventListener('storage', onStorage);
         };
-    }, [load]);
+    }, [load, evoRebuild]);
 
     async function fetchWithPrev(params, business, range) {
         const p2 = new URLSearchParams(params);
@@ -269,54 +877,75 @@ export default function AnalysisPage() {
     ];
 
     return (
-        <div className="p-4 md:p-6 space-y-4 md:space-y-5 pb-24 max-w-[1400px]">
-            {/* Header */}
-            <div className="flex items-center gap-2 flex-wrap">
-                <BarChart3 className="w-6 h-6 text-amber-400 shrink-0" />
-                <h1 className="text-xl font-bold">Análisis</h1>
-                <span className="text-xs text-slate-500 hidden sm:inline">Resumen y análisis del negocio</span>
-                <button onClick={load} className="ml-auto p-2 rounded-lg border border-slate-700 hover:bg-slate-800" title="Recargar">
-                    {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-                </button>
-            </div>
+        <div className="relative w-full max-w-[1440px] space-y-5 overflow-hidden p-4 pb-24 md:p-6 [@media(min-width:1920px)]:max-w-[1800px] [@media(min-width:2560px)]:max-w-[2200px] [@media(min-width:3200px)]:max-w-[3400px]">
+            <div className="pointer-events-none absolute -left-40 top-0 h-80 w-80 rounded-full bg-cyan-500/10 blur-3xl" />
+            <div className="pointer-events-none absolute right-0 top-24 h-72 w-72 rounded-full bg-violet-500/10 blur-3xl" />
 
-            {/* Filtros de período */}
-            <div className="flex flex-wrap items-center gap-2">
-                {Object.entries(PERIODS).map(([k, v]) => (
-                    <button key={k} onClick={() => setPeriodKey(k)}
-                        className={`px-3 py-1.5 rounded-full text-sm border transition ${periodKey === k
-                            ? 'bg-amber-500/20 border-amber-500 text-amber-300'
-                            : 'border-slate-700 text-slate-300 hover:bg-slate-800'}`}>
-                        {v.label}
-                    </button>
-                ))}
-                <select value={business} onChange={e => setBusiness(e.target.value)}
-                    className="sm:ml-auto bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm">
-                    <option value="">Todo el negocio</option>
-                    <option value="MCH">MCH</option>
-                    <option value="M&R">M&R</option>
-                </select>
-            </div>
-            {periodKey === 'custom' && (
-                <div className="flex items-center gap-2 flex-wrap">
-                    <Calendar className="w-4 h-4 text-slate-400" />
-                    <input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)}
-                        className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm" />
-                    <ArrowRight className="w-4 h-4 text-slate-500" />
-                    <input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)}
-                        className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm" />
-                    <button onClick={load} disabled={!range}
-                        className="px-3 py-1.5 rounded-lg bg-amber-500/20 border border-amber-500 text-amber-300 text-sm disabled:opacity-40">
-                        Analizar
+            {/* Header y filtros */}
+            <section className="relative overflow-hidden rounded-3xl border border-slate-800/90 bg-gradient-to-br from-slate-950 via-slate-950 to-cyan-950/35 p-5 shadow-[0_20px_55px_-35px_rgba(34,211,238,0.55)] md:p-6">
+                <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-cyan-300/70 to-transparent" />
+                <div className="flex items-start gap-3">
+                    <div className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-300 shadow-lg shadow-cyan-500/10">
+                        <BarChart3 className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <h1 className="text-2xl font-bold tracking-tight text-white md:text-3xl">Análisis</h1>
+                            <span className="inline-flex items-center gap-1 rounded-full border border-cyan-400/20 bg-cyan-400/10 px-2 py-1 text-[10px] font-bold uppercase tracking-[0.14em] text-cyan-200"><Sparkles className="h-3 w-3" /> En vivo</span>
+                        </div>
+                        <p className="mt-1 text-sm text-slate-400">Resumen y análisis visual del negocio</p>
+                    </div>
+                    <button onClick={load} className="ml-auto grid h-10 w-10 place-items-center rounded-xl border border-slate-700 bg-slate-900/80 text-slate-300 transition hover:border-cyan-400/40 hover:bg-cyan-400/10 hover:text-cyan-200" title="Recargar">
+                        {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
                     </button>
                 </div>
-            )}
-            {range && (
-                <div className="text-xs text-slate-500">
-                    Período: {range.from} → {range.to}{business ? ` · ${business}` : ' · consolidado'}
-                    {isPartial && <span className="text-amber-400/90 ml-2">· incluye días sin transcurrir</span>}
+
+                <div className="mt-5 flex min-w-0 flex-wrap items-center gap-2 border-t border-slate-800/80 pt-4">
+                    <div className="grid min-w-0 w-full grid-cols-2 gap-1.5 rounded-2xl border border-slate-800 bg-slate-900/65 p-1.5 sm:flex sm:w-auto sm:flex-wrap">
+                        {Object.entries(PERIODS).map(([k, v]) => (
+                            <button key={k} onClick={() => {
+                                if (k !== periodKey) {
+                                    setPeriodKey(k);
+                                    setData(null);
+                                    setPrevData(null);
+                                    setError(null);
+                                }
+                            }}
+                                className={`min-w-0 rounded-xl px-3 py-2 text-xs font-semibold transition ${periodKey === k
+                                    ? 'bg-cyan-400 text-slate-950 shadow-lg shadow-cyan-500/25'
+                                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}>
+                                {v.label}
+                            </button>
+                        ))}
+                    </div>
+                    <select value={business} onChange={e => setBusiness(e.target.value)}
+                        className="min-h-10 sm:ml-auto rounded-xl border border-slate-700 bg-slate-900/80 px-3 text-sm text-slate-200 outline-none transition focus:border-cyan-400/60">
+                        <option value="">Todo el negocio</option>
+                        <option value="MCH">MCH</option>
+                        <option value="M&R">M&R</option>
+                    </select>
                 </div>
-            )}
+                {periodKey === 'custom' && (
+                    <div className="mt-3 flex items-center gap-2 flex-wrap">
+                        <Calendar className="w-4 h-4 text-cyan-300" />
+                        <input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)}
+                            className="bg-slate-900/80 border border-slate-700 rounded-xl px-3 py-2 text-sm" />
+                        <ArrowRight className="w-4 h-4 text-slate-500" />
+                        <input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)}
+                            className="bg-slate-900/80 border border-slate-700 rounded-xl px-3 py-2 text-sm" />
+                        <button onClick={load} disabled={!range}
+                            className="rounded-xl border border-cyan-400/40 bg-cyan-400/15 px-3 py-2 text-sm font-semibold text-cyan-200 transition hover:bg-cyan-400/25 disabled:opacity-40">
+                            Analizar
+                        </button>
+                    </div>
+                )}
+                {range && (
+                    <div className="mt-3 text-xs text-slate-500">
+                        Período: {range.from} → {range.to}{business ? ` · ${business}` : ' · consolidado'}
+                        {isPartial && <span className="text-amber-400/90 ml-2">· incluye días sin transcurrir</span>}
+                    </div>
+                )}
+            </section>
 
             {error && <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/40 text-rose-300 text-sm">{error}</div>}
 
@@ -337,7 +966,7 @@ export default function AnalysisPage() {
                         <KpiCard icon={Scale} label="Ganancia neta" value={`$${fmtShort(pl.ganancias_netas)}`}
                             prev={prevData?.pl?.ganancias_netas} partial={isPartial} />
                         <KpiCard icon={Scale} label="Margen neto" value={`${pl.rentabilidad_pct}%`}
-                                                    prev={prevData?.pl?.rentabilidad_pct} partial={isPartial} />
+                            prev={prevData?.pl?.rentabilidad_pct} partial={isPartial} unit="%" raw={pl.rentabilidad_pct} />
                                             </div>
 
                                             {/* EXCEL-01: Salarios pagados en el período (global y por negocio) */}
@@ -362,32 +991,79 @@ export default function AnalysisPage() {
                                                 </div>
                                             </div>
 
-                    {/* Evolución mensual: ventas vs ganancia neta */}
+                    {/* Evolución: ventas vs ganancia neta (barras, granularidad elegible) */}
                     <div className={`${CARD}`}>
-                        <div className="text-sm font-semibold text-slate-300 mb-1">Evolución mensual</div>
-                        <div className="text-xs text-slate-500 mb-3">Ventas y ganancia neta · últimos 12 meses</div>
-                        <div className="h-56 md:h-64 w-full min-w-0 -ml-2">
-                            <ResponsiveContainer width="100%" height="100%">
-                                <AreaChart data={monthly} margin={{ top: 5, right: 8, left: 0, bottom: 0 }}>
-                                    <defs>
-                                        <linearGradient id="gVentas" x1="0" y1="0" x2="0" y2="1">
-                                            <stop offset="0%" stopColor="#22d3ee" stopOpacity={0.35} />
-                                            <stop offset="100%" stopColor="#22d3ee" stopOpacity={0} />
-                                        </linearGradient>
-                                        <linearGradient id="gGan" x1="0" y1="0" x2="0" y2="1">
-                                            <stop offset="0%" stopColor="#34d399" stopOpacity={0.35} />
-                                            <stop offset="100%" stopColor="#34d399" stopOpacity={0} />
-                                        </linearGradient>
-                                    </defs>
-                                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" vertical={false} />
-                                    <XAxis dataKey="label" tick={{ fill: '#94a3b8', fontSize: 11 }} tickLine={false} axisLine={{ stroke: '#334155' }} />
-                                    <YAxis tickFormatter={fmtShort} tick={{ fill: '#94a3b8', fontSize: 11 }} tickLine={false} axisLine={false} width={44} />
-                                    <Tooltip content={<DarkTooltip />} />
-                                    <Area type="monotone" dataKey="ventas" name="Ventas" stroke="#22d3ee" strokeWidth={2} fill="url(#gVentas)" />
-                                    <Area type="monotone" dataKey="ganancia_neta" name="Ganancia neta" stroke="#34d399" strokeWidth={2} fill="url(#gGan)" />
-                                </AreaChart>
-                            </ResponsiveContainer>
+                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                            <div className="text-sm font-semibold text-slate-300">Evolución</div>
+                            <div className="ml-auto flex items-center gap-1">
+                                <button onClick={() => panEvo(1)} title="Atrás en el tiempo" className="rounded-lg border border-slate-800 px-2 py-1.5 text-xs font-bold text-slate-400 hover:bg-slate-800 hover:text-slate-100">‹</button>
+                                <button onClick={() => panEvo(-1)} disabled={evoAtHome} title="Adelante (hasta hoy)" className="rounded-lg border border-slate-800 px-2 py-1.5 text-xs font-bold text-slate-400 hover:bg-slate-800 hover:text-slate-100 disabled:opacity-30">›</button>
+                                {!evoAtHome && (<button onClick={resetEvoView} title="Volver a hoy" className="rounded-lg border border-cyan-900 px-2 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-slate-800">Hoy</button>)}
+                                <button onClick={() => zoomEvo(-1)} title="Zoom in (menos barras)" className="rounded-lg border border-slate-800 px-2 py-1.5 text-xs font-bold text-slate-400 hover:bg-slate-800 hover:text-slate-100">−</button>
+                                <button onClick={() => zoomEvo(1)} title="Zoom out (más barras)" className="rounded-lg border border-slate-800 px-2 py-1.5 text-xs font-bold text-slate-400 hover:bg-slate-800 hover:text-slate-100">+</button>
+                            </div>
+                            <div className="flex gap-1 rounded-xl border border-slate-800 bg-slate-900/65 p-1">
+                                {Object.entries(GRANS).map(([k, v]) => (
+                                    <button key={k} onClick={() => setGran(k)}
+                                        className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${gran === k
+                                            ? 'bg-cyan-400 text-slate-950 shadow'
+                                            : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'}`}>
+                                        {v.label}
+                                    </button>
+                                ))}
+                            </div>
                         </div>
+                        <div className="text-xs text-slate-500 mb-3">Ventas y ganancia neta · {evoAtHome ? GRANS[gran].sub : evoViewTxt}</div>
+                        <div className="text-[11px] text-slate-600 mb-3">Arrastra ↔ para moverte en el tiempo · pellizca o usa -/+ para zoom</div>
+                        {evoError && (
+                            <button onClick={() => evoRebuild(evoSavedBackRef.current[gran] || 0)} className="mb-2 w-full rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-left text-xs text-amber-300">
+                                {evoError} <span className="font-semibold underline">Tocar para reintentar</span>
+                            </button>
+                        )}
+                        {evoLoading && evoSegs.length === 0 ? (
+                            <div className="h-56 md:h-64 flex items-center justify-center text-slate-500 text-sm">
+                                <Loader2 className="w-5 h-5 animate-spin mr-2" /> Cargando serie…
+                            </div>
+                        ) : evoSegs.length === 0 ? (
+                            <div className="h-56 md:h-64 flex items-center justify-center text-slate-500 text-sm">Sin datos para esta vista</div>
+                        ) : (
+                            <div className="flex w-full min-w-0 -ml-2">
+                                {/* FIX 2026-09-27: eje Y FIJO fuera del area con transform del gesto.
+                                    Misma altura total y mismos margenes top/bottom que las paginas
+                                    (bottom = alto del XAxis) para alinear los ticks con las barras. */}
+                                <div style={{ width: EVO_YCOL_W, flexShrink: 0 }} className="h-56 md:h-64">
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        {/* data con una fila dummy + Bar invisible: recharts 3.x no
+                                            renderiza los ticks del YAxis con data vacia aunque el
+                                            domain sea explicito. La barra vale 0 (sin minPointSize) y
+                                            es transparente: no se ve nada, solo salen los ticks. */}
+                                        <BarChart data={[{ __yv: 0 }]} margin={EVO_YAXIS_MARGIN}>
+                                            <YAxis tickFormatter={fmtShort} tick={{ fill: '#94a3b8', fontSize: 11 }} tickLine={false} axisLine={false} width={EVO_YAXIS_W} domain={evoYDomain} />
+                                            <Bar dataKey="__yv" fill="transparent" isAnimationActive={false} />
+                                        </BarChart>
+                                    </ResponsiveContainer>
+                                </div>
+                                <div ref={evoRef} onTouchStart={onEvoTouchStart} onTouchMove={onEvoTouchMove} onTouchEnd={onEvoTouchEnd} onTouchCancel={onEvoTouchEnd} style={{ touchAction: 'pan-y' }} className="h-56 md:h-64 flex-1 min-w-0 overflow-hidden">
+                                    <div ref={evoInnerRef} className="flex h-full" style={{ willChange: 'transform', width: evoW ? evoW * evoSegs.length : '100%' }}>
+                                        {evoSegs.map((s) => (
+                                            <div key={s.back} style={{ width: evoW || '100%', flexShrink: 0 }} className="h-full">
+                                                {s.buckets && s.buckets.length > 0 ? (
+                                                    <ResponsiveContainer width="100%" height="100%">
+                                                        <BarChart data={s.buckets} margin={EVO_PAGE_MARGIN} barCategoryGap="30%">
+                                                            <CartesianGrid strokeDasharray="3 3" stroke="#334155" vertical={false} />
+                                                            <XAxis dataKey="label" tick={{ fill: '#94a3b8', fontSize: 10 }} tickLine={false} axisLine={{ stroke: '#334155' }} interval={0} angle={-35} textAnchor="end" height={EVO_XAXIS_H} />
+                                                            <Tooltip content={<EvoTooltip />} cursor={{ fill: '#1e293b55' }} />
+                                                            <Bar dataKey="ventas" name="Ventas" fill="#22d3ee" radius={[4, 4, 0, 0]} maxBarSize={44} minPointSize={3} isAnimationActive={false} />
+                                                            <Bar dataKey="ganancia_neta" name="Ganancia neta" fill="#34d399" radius={[4, 4, 0, 0]} maxBarSize={44} minPointSize={3} isAnimationActive={false} />
+                                                        </BarChart>
+                                                    </ResponsiveContainer>
+                                                ) : null}
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            </div>
+                        )}
                     </div>
 
                     {/* Cascada + Inversión mercancía */}
@@ -404,7 +1080,7 @@ export default function AnalysisPage() {
                                         <CartesianGrid strokeDasharray="3 3" stroke="#334155" vertical={false} />
                                         <XAxis dataKey="name" tick={{ fill: '#94a3b8', fontSize: 9 }} tickLine={false} axisLine={{ stroke: '#334155' }} interval={0} angle={-22} textAnchor="end" height={44} />
                                         <YAxis tickFormatter={fmtShort} tick={{ fill: '#94a3b8', fontSize: 11 }} tickLine={false} axisLine={false} width={44} />
-                                        <Tooltip content={<DarkTooltip />} cursor={{ fill: '#1e293b55' }} />
+                                        <Tooltip content={<WaterfallTooltip />} cursor={{ fill: '#1e293b55' }} />
                                         <Bar dataKey="base" stackId="w" fill="transparent" />
                                         <Bar dataKey="delta" stackId="w" name="Monto" radius={[4, 4, 0, 0]}>
                                             {waterfall.map((w, i) => (
@@ -554,7 +1230,7 @@ export default function AnalysisPage() {
                     </div>
 
                     {/* EXCEL-05: Cambios de precios del período (solo lectura) */}
-                    <PriceChangesReadOnly from={range.from} to={range.to} />
+                    {range && <PriceChangesReadOnly from={range.from} to={range.to} />}
 
                     {/* Otros movimientos (colapsable) */}
                     <div className={CARD}>

@@ -9,22 +9,32 @@ export function useNotifications() {
   const [isOnline, setIsOnline] = useState(true);
   const intervalRef = useRef(null);
   const retryCountRef = useRef(0);
+  const isOnlineRef = useRef(true);
 
-  // Fetch notifications with error handling
+  // Fetch notifications only with an authenticated session.
   const fetchNotifications = useCallback(async (silent = false) => {
+    const token = localStorage.getItem('session_token');
+    if (!token) {
+      setNotifications([]);
+      setUnreadCount(0);
+      return;
+    }
+
     if (!silent) setLoading(true);
-    setError(null);
+    if (!silent) setError(null);
     
     try {
       const res = await api.get('/notifications');
       setNotifications(res.data.notifications || []);
       setUnreadCount(res.data.unread_count || 0);
       setIsOnline(true);
+      isOnlineRef.current = true;
       retryCountRef.current = 0; // Reset retry count on success
     } catch (e) {
       // Silently handle network errors - don't spam console
       if (e.code === 'ERR_NETWORK' || e.message === 'Network Error') {
         setIsOnline(false);
+        isOnlineRef.current = false;
         // Only log first error, then silently fail
         if (retryCountRef.current === 0) {
           console.log('Backend no disponible - notificaciones offline');
@@ -41,7 +51,7 @@ export function useNotifications() {
 
   // Mark single notification as read
   const markAsRead = useCallback(async (notificationId) => {
-    if (!isOnline) return; // Skip if offline
+    if (!isOnlineRef.current) return; // Skip if offline
     
     try {
       await api.put(`/notifications/${notificationId}/read`);
@@ -55,11 +65,11 @@ export function useNotifications() {
         console.error('Error marking notification as read:', e);
       }
     }
-  }, [isOnline]);
+  }, []);
 
   // Mark all notifications as read
   const markAllAsRead = useCallback(async () => {
-    if (!isOnline) return; // Skip if offline
+    if (!isOnlineRef.current) return; // Skip if offline
     
     try {
       await api.put('/notifications/read-all');
@@ -71,7 +81,7 @@ export function useNotifications() {
         console.error('Error marking all notifications as read:', e);
       }
     }
-  }, [isOnline]);
+  }, []);
 
   // Initial fetch and polling setup
   useEffect(() => {
@@ -80,7 +90,7 @@ export function useNotifications() {
     
     // Set up polling every 30 seconds only if online
     intervalRef.current = setInterval(() => {
-      if (isOnline || retryCountRef.current < 3) {
+      if (isOnlineRef.current || retryCountRef.current < 3) {
         fetchNotifications(true); // Silent fetch (no loading state)
       }
     }, 30000);
@@ -88,12 +98,14 @@ export function useNotifications() {
     // Listen for online/offline events
     const handleOnline = () => {
       setIsOnline(true);
+      isOnlineRef.current = true;
       retryCountRef.current = 0;
       fetchNotifications();
     };
     
     const handleOffline = () => {
       setIsOnline(false);
+      isOnlineRef.current = false;
     };
     
     window.addEventListener('online', handleOnline);
@@ -106,7 +118,7 @@ export function useNotifications() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-  }, [fetchNotifications, isOnline]);
+  }, [fetchNotifications]);
 
   return {
     notifications,

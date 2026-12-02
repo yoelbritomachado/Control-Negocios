@@ -124,10 +124,13 @@ export default function InventoryPage() {
   const handleSubmit = async (formData) => {
     try {
       if (editingProduct) {
-        await updateProduct(editingProduct.id, formData);
-      } else {
-        await createProduct(formData);
-      }
+              await updateProduct(editingProduct.id, formData);
+            } else {
+              // FIX QA: pasar el inventario activo para que el server cree la fila
+              // en product_inventory (sin esto el producto nuevo queda invisible).
+              if (currentInventory) formData.append('inventory_id', currentInventory);
+              await createProduct(formData);
+            }
       handleProductUpdated();
       handleCloseForm();
     } catch (e) {
@@ -591,22 +594,22 @@ export default function InventoryPage() {
             <div className="p-3 bg-slate-800/50 rounded-xl border border-slate-700/40 min-w-0 overflow-hidden">
               <div className="text-[11px] text-slate-400 font-medium truncate">Total Unidades</div>
               <div className="text-base sm:text-xl font-bold font-mono text-white mt-1 truncate">
-                {totalUnits.toLocaleString('es-ES')} <span className="text-xs text-slate-400 font-normal">u.</span>
+                {totalUnits.toLocaleString('es-ES', { useGrouping: false })} <span className="text-xs text-slate-400 font-normal">u.</span>
               </div>
             </div>
 
             <div className="p-3 bg-slate-800/50 rounded-xl border border-slate-700/40 min-w-0 overflow-hidden">
               <div className="text-[11px] text-slate-400 font-medium truncate">Valor Total Venta</div>
-              <div className="text-base sm:text-xl font-bold font-mono text-emerald-400 mt-1 truncate" title={`$${totalSaleValue.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MN`}>
-                ${totalSaleValue.toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 0 })} <span className="text-xs text-emerald-500/70 font-normal">MN</span>
+              <div className="text-base sm:text-xl font-bold font-mono text-emerald-400 mt-1 truncate" title={`$${totalSaleValue.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })} MN`}>
+                ${totalSaleValue.toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 0, useGrouping: false })} <span className="text-xs text-emerald-500/70 font-normal">MN</span>
               </div>
             </div>
 
             {!isSeller && (
               <div className="p-3 bg-slate-800/50 rounded-xl border border-slate-700/40 min-w-0 overflow-hidden">
                 <div className="text-[11px] text-slate-400 font-medium truncate">Costo Total Estimado</div>
-                <div className="text-base sm:text-xl font-bold font-mono text-indigo-400 mt-1 truncate" title={`$${totalCostMNValue.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MN`}>
-                  ${totalCostMNValue.toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 0 })} <span className="text-xs text-indigo-400/70 font-normal">MN</span>
+                <div className="text-base sm:text-xl font-bold font-mono text-indigo-400 mt-1 truncate" title={`$${totalCostMNValue.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })} MN`}>
+                  ${totalCostMNValue.toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 0, useGrouping: false })} <span className="text-xs text-indigo-400/70 font-normal">MN</span>
                 </div>
               </div>
             )}
@@ -614,8 +617,8 @@ export default function InventoryPage() {
             {!isSeller && (
               <div className="p-3 bg-slate-800/50 rounded-xl border border-slate-700/40 min-w-0 overflow-hidden">
                 <div className="text-[11px] text-slate-400 font-medium truncate">Ganancia Potencial</div>
-                <div className="text-base sm:text-xl font-bold font-mono text-amber-400 mt-1 truncate" title={`$${Math.max(0, totalSaleValue - totalCostMNValue).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MN`}>
-                  ${Math.max(0, totalSaleValue - totalCostMNValue).toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 0 })} <span className="text-xs text-amber-400/70 font-normal">MN</span>
+                <div className="text-base sm:text-xl font-bold font-mono text-amber-400 mt-1 truncate" title={`$${Math.max(0, totalSaleValue - totalCostMNValue).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })} MN`}>
+                  ${Math.max(0, totalSaleValue - totalCostMNValue).toLocaleString('es-ES', { minimumFractionDigits: 0, maximumFractionDigits: 0, useGrouping: false })} <span className="text-xs text-amber-400/70 font-normal">MN</span>
                 </div>
               </div>
             )}

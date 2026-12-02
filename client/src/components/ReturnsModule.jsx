@@ -280,6 +280,9 @@ export default function ReturnsModule({ onClose, onSave }) {
     
     // Estados
     const [returnType, setReturnType] = useState('new_product');
+    // QA-08 (2026-12-01): la devolución siempre se grababa como efectivo, así que devolver
+    // una venta cobrada por transferencia descuadraba la caja del turno.
+    const [returnMethod, setReturnMethod] = useState('cash');
     const [searchQuery, setSearchQuery] = useState('');
     const [searchResults, setSearchResults] = useState([]);
     const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -337,7 +340,8 @@ export default function ReturnsModule({ onClose, onSave }) {
             setReturnItems(prev => [...prev, {
                 ...product,
                 quantity: 1,
-                returnPrice: product.sale_price_manual || 0
+                // QA-08: si el producto no trae precio manual la devolución valía $0
+                returnPrice: Number(product.sale_price_manual ?? product.actual_sale_price ?? product.price ?? 0) || 0
             }]);
         }
         setSearchQuery('');
@@ -404,6 +408,7 @@ export default function ReturnsModule({ onClose, onSave }) {
                     inventory_id: currentInventory
                 })),
                 total_amount: totalReturnAmount,
+                payment_method: returnMethod,
                 images: capturedImages,
                 notes: notes,
                 inventory_id: currentInventory,
@@ -646,6 +651,35 @@ export default function ReturnsModule({ onClose, onSave }) {
                         </div>
                     )}
 
+                    {/* QA-08: método por el que sale el dinero de la devolución */}
+                    <div className="space-y-3">
+                        <label className="text-sm font-semibold text-slate-300 flex items-center gap-2">
+                            <ArrowLeftRight className="w-4 h-4" />
+                            Dinero devuelto por
+                        </label>
+                        <div className="grid grid-cols-2 gap-3">
+                            {[
+                                { id: 'cash', label: 'Efectivo', hint: 'Sale de la caja del turno' },
+                                { id: 'transfer', label: 'Transferencia', hint: 'No toca la caja' }
+                            ].map(opt => (
+                                <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => setReturnMethod(opt.id)}
+                                    className={cn(
+                                        "p-3 rounded-xl border text-left transition-all",
+                                        returnMethod === opt.id
+                                            ? "bg-cyan-500/10 border-cyan-500/50 text-cyan-300"
+                                            : "bg-slate-800/50 border-slate-700 text-slate-400 hover:border-slate-600"
+                                    )}
+                                >
+                                    <p className="font-semibold">{opt.label}</p>
+                                    <p className="text-xs text-slate-400">{opt.hint}</p>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
                     {/* Captura de Evidencia */}
                     <div className="space-y-3">
                         <label className="text-sm font-semibold text-slate-300 flex items-center gap-2">
@@ -657,6 +691,12 @@ export default function ReturnsModule({ onClose, onSave }) {
                             capturedImages={capturedImages}
                             onRemoveImage={handleRemoveImage}
                         />
+                        {capturedImages.length === 0 && (
+                            <p className="text-xs text-amber-400 flex items-center gap-1">
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                La foto de evidencia es obligatoria para guardar la devolución.
+                            </p>
+                        )}
                     </div>
 
                     {/* Notas */}
@@ -682,7 +722,7 @@ export default function ReturnsModule({ onClose, onSave }) {
                     </button>
                     <button
                         onClick={() => setShowConfirmModal(true)}
-                        disabled={returnItems.length === 0 || isSubmitting}
+                        disabled={returnItems.length === 0 || capturedImages.length === 0 || isSubmitting}
                         className="flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white font-semibold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                         {isSubmitting ? (
@@ -706,7 +746,7 @@ export default function ReturnsModule({ onClose, onSave }) {
                 onClose={() => setShowConfirmModal(false)}
                 onConfirm={handleSubmit}
                 title="Confirmar Devolución"
-                message={`Estás a punto de registrar una devolución de ${returnItems.length} producto(s) por un total de $${totalReturnAmount.toFixed(2)}. ¿Deseas continuar?`}
+                message={`Estás a punto de registrar una devolución de ${returnItems.length} producto(s) por un total de $${totalReturnAmount.toFixed(2)} (${returnMethod === 'cash' ? 'efectivo' : 'transferencia'}). ¿Deseas continuar?`}
                 confirmText="Confirmar Devolución"
                 variant="warning"
             />

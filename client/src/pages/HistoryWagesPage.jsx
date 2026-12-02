@@ -86,7 +86,7 @@ export default function HistoryWagesPage() {
                 <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-secondary">
                     <CircleDollarSign className="w-4 h-4 text-violet-400" />
                     <span className="text-sm font-semibold font-mono text-violet-300">
-                        Total pagado: ${Number(summary.total_paid || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                        Total pagado: ${Number(summary.total_paid || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                     </span>
                 </div>
             </div>
@@ -100,7 +100,7 @@ export default function HistoryWagesPage() {
                             <span>Salarios pagados — {biz}</span>
                         </div>
                         <div className="text-2xl font-bold text-white font-mono">
-                            ${Number(summary.by_business?.[biz] || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                            ${Number(summary.by_business?.[biz] || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                         </div>
                     </div>
                 ))}
@@ -184,7 +184,7 @@ export default function HistoryWagesPage() {
                                     </td>
                                     <td className="py-2.5 px-3 font-semibold text-foreground">{p.worker_name || `Trabajador #${p.user_id}`}</td>
                                     <td className="py-2.5 px-3 text-right font-bold font-mono text-violet-300">
-                                        ${Number(p.amount || 0).toLocaleString('es-CU', { maximumFractionDigits: 2 })}
+                                        ${Number(p.amount || 0).toLocaleString('es-CU', { maximumFractionDigits: 2, useGrouping: false })}
                                         {p.status !== 'paid' && (
                                             <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold uppercase">pendiente</span>
                                         )}

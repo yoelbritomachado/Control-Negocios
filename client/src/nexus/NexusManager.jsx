@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useRef, useEffect, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { useCart } from '../components/CartProvider';
@@ -473,6 +473,7 @@ export const NexusManager = () => {
     createNode,
     updateNode,
     deleteNode,
+    detachNode,
     restoreNode,
     deletePermanent,
     moveNode,
@@ -545,6 +546,7 @@ export const NexusManager = () => {
   // Usamos refs para medir la altura real de cada nodo en el DOM
   const nodeRefs = useRef({});
   const nodeHeights = useRef({});
+  const [, setNodeMeasurementsVersion] = useState(0);
 
   // Convertir coordenadas
   const screenToCanvas = (screenX, screenY) => ({
@@ -1145,29 +1147,41 @@ export const NexusManager = () => {
       setConnectingFrom(node);
     };
 
-  // Función para registrar la altura de un nodo
-  const registerNodeRef = (id, el) => {
+  // Registrar el contenedor de cada nodo. La medición se sincroniza en el
+  // layout effect para que las aristas no se tracen con el fallback inicial.
+  const registerNodeRef = useCallback((id, el) => {
     if (el) {
       nodeRefs.current[id] = el;
-      // Medir la altura real del elemento
-      const height = el.getBoundingClientRect().height / zoom; // Ajustar por zoom
-      nodeHeights.current[id] = height;
+    } else {
+      // El callback ref inline se desmonta y vuelve a montar en cada render.
+      // Conservamos la última altura para no volver al fallback entre ambos pasos.
+      delete nodeRefs.current[id];
     }
-  };
+  }, []);
 
   // Obtener la altura real de un nodo (con fallback a 160)
   const getNodeHeight = (nodeId) => {
     return nodeHeights.current[nodeId] || 160;
   };
 
-  // Re-medir alturas cuando cambia el zoom o los nodos
-  useEffect(() => {
+  // Medir antes de pintar y forzar una sola actualización cuando cambie alguna
+  // altura. Mutar nodeHeights.current no renderizaba de nuevo; por eso el SVG
+  // conservaba el startY calculado con 160px hasta el primer pan/zoom.
+  useLayoutEffect(() => {
+    let measurementsChanged = false;
+
     Object.entries(nodeRefs.current).forEach(([id, el]) => {
-      if (el) {
-        const height = el.getBoundingClientRect().height / zoom;
+      if (!el) return;
+      const height = el.getBoundingClientRect().height / zoom;
+      if (Math.abs((nodeHeights.current[id] || 0) - height) > 0.5) {
         nodeHeights.current[id] = height;
+        measurementsChanged = true;
       }
     });
+
+    if (measurementsChanged) {
+      setNodeMeasurementsVersion(version => version + 1);
+    }
   }, [zoom, nodes]);
 
   // Generar path según estilo de línea
@@ -1193,6 +1207,12 @@ export const NexusManager = () => {
       parentList.forEach(pId => {
         const parent = nodes.find(p => p.id === pId);
         if (!parent) return;
+        // Invariante de negocio: una empresa nunca conecta directamente con un POS.
+        // Filtrar también en el render evita líneas fantasma si parent_ids o la caché
+        // offline contienen relaciones antiguas/corruptas, aunque parent_id sea correcto.
+        const parentType = String(parent.type || '').toLowerCase();
+        const childType = String(n.type || '').toLowerCase();
+        if (parentType === 'empresa' && ['punto_de_venta', 'punto de venta', 'pos'].includes(childType)) return;
 
         // Usar alturas reales medidas del DOM
         const parentHeight = getNodeHeight(parent.id);
@@ -1352,6 +1372,7 @@ export const NexusManager = () => {
                 }
               }}
               onDelete={() => deleteNode(node.id)}
+              onDetach={() => detachNode(node.id)}
               onTouchStart={(e) => {
                 if (isConnectingMode) {
                   e.stopPropagation();

@@ -254,6 +254,31 @@ export async function markSaleSynced(localId, serverId = null) {
   });
 }
 
+// QR-02 (2026-09-21): marca ventas pendientes como transmitidas por QR.
+// autoSync las verifica con /sales/qr-import (action=check) antes de
+// reenviarlas, para no duplicarlas si el receptor ya las asento.
+export async function markSalesQrTransmitted(localIds) {
+  const db = await openDB();
+  const tx = db.transaction('pending_sales', 'readwrite');
+  const store = tx.objectStore('pending_sales');
+
+  for (const lid of (localIds || [])) {
+    const getReq = store.get(lid);
+    getReq.onsuccess = () => {
+      const record = getReq.result;
+      if (record && record.sync_status === 'pending') {
+        record.qr_transmitted = true;
+        store.put(record);
+      }
+    };
+  }
+
+  return new Promise((resolve) => {
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => resolve(false);
+  });
+}
+
 export async function clearAllPendingOperations() {
   const db = await openDB();
   const tx = db.transaction(['pending_sales', 'pending_transfers'], 'readwrite');
@@ -601,7 +626,7 @@ export async function getPendingCounts() {
 
 export async function exportLocalDataBackup() {
   const db = await openDB();
-  const stores = ['products', 'pending_sales', 'pending_transfers', 'nexus_nodes', 'users', 'meta'];
+  const stores = ['products', 'pending_sales', 'pending_transfers', 'pending_returns', 'pending_expenses', 'expense_types', 'nexus_nodes', 'users', 'meta']; // FIX error-9 (2026-09-20): incluir todos los stores offline
   const exportData = {
     app: 'Miss Chulerías CRM',
     version: '2.9',

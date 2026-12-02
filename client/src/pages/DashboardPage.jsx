@@ -48,11 +48,12 @@ export default function DashboardPage() {
     const [data, setData] = useState(null);
     const [fromCache, setFromCache] = useState(false);
 
-    // Sincronizar selector local si cambia el inventario global de la barra superior
+    // Sincronizar selector local si cambia el inventario global de la barra superior.
+    // FIX 2026-09-26: antes el 'if (currentInventory)' bloqueaba la limpieza del
+    // inventario al cambiar de empresa -> el dashboard quedaba con datos viejos.
+    // Ahora se propaga tambien el vacio (vuelve a 'all'/global) y recarga.
     useEffect(() => {
-        if (currentInventory) {
-            setSelectedInventory(currentInventory);
-        }
+        setSelectedInventory(currentInventory || 'all');
     }, [currentInventory]);
 
     // Cargar lista de inventarios disponibles para el filtro

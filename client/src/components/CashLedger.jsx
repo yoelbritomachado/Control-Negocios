@@ -45,7 +45,7 @@ const fmtTime = (iso) => {
     } catch (_) { return ''; }
 };
 
-export default function CashLedger({ scope, period }) {
+export default function CashLedger({ scope, period, companyTick }) {
     const [bag, setBag] = useState('mn');
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -58,6 +58,11 @@ export default function CashLedger({ scope, period }) {
         try {
             const params = new URLSearchParams({ bag, period });
             if (scope) params.set('business', scope);
+            // Fase Empresas: scope por empresa activa (mismo patrón que AnalysisPage)
+            try {
+                const saved = JSON.parse(localStorage.getItem('mch_active_company'));
+                if (saved?.id != null) params.set('company_id', String(saved.id));
+            } catch (_) { /* sin empresa activa: consolidado */ }
             const res = await api.get(`/cash-control/ledger?${params.toString()}`, { timeout: 10000 });
             setData(res.data);
         } catch (e) {
@@ -67,7 +72,9 @@ export default function CashLedger({ scope, period }) {
         }
     }, [bag, scope, period]);
 
-    useEffect(() => { load(); }, [load]);
+    // companyTick: lo incrementa CashControlPage en cada cambio de empresa
+    // (mismo mecanismo que DefinitiveControl) para recargar el libro mayor.
+    useEffect(() => { load(); }, [load, companyTick]);
 
     const lines = useMemo(() => data?.lines || [], [data]);
     const running = useMemo(() => {

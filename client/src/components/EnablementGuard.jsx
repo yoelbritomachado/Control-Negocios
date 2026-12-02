@@ -10,7 +10,8 @@
  * a la caché en localStorage (`mch_inventories_cache`).
  */
 import { useEffect, useState } from 'react';
-import { Package, Truck, ArrowRight } from 'lucide-react';
+import { Package, Truck, ArrowRight, ShieldAlert, Warehouse } from 'lucide-react';
+import { useRole } from '../hooks/useRole';
 import { useCart } from './CartProvider';
 import { apiGetInventories } from '../lib/inventories';
 
@@ -32,7 +33,7 @@ export function useInventoriesList() {
     const [list, setList] = useState(() => readInventoryCache());
     useEffect(() => {
         let cancelled = false;
-        (async () => {
+        const load = async () => {
             try {
                 const data = await apiGetInventories();
                 if (!cancelled && Array.isArray(data)) {
@@ -40,8 +41,16 @@ export function useInventoriesList() {
                     writeInventoryCache(data);
                 }
             } catch (_) { /* offline: queda la caché */ }
-        })();
-        return () => { cancelled = true; };
+        };
+        load();
+        // Tras importar un .mnx o crear sedes, la lista cambia sin remontar la vista:
+        // se re-consulta al instante en vez de exigir un reload manual.
+        const onChanged = () => { load(); };
+        window.addEventListener('mch_inventories_changed', onChanged);
+        return () => {
+            cancelled = true;
+            window.removeEventListener('mch_inventories_changed', onChanged);
+        };
     }, []);
     return list;
 }
@@ -94,6 +103,52 @@ export function TransferGate({ children }) {
             title="Necesitás al menos 2 inventarios para trasladar"
             hint={`Ahora tenés ${count} inventario${count === 1 ? '' : 's'} creado${count === 1 ? '' : 's'}. Creá otro desde el menú lateral.`}
             testid="empty-state-transfers"
+        />
+    );
+}
+/**
+ * FIX (2026-09-20, errores 5/6/7): gates de ROL para acceso directo por URL.
+ * El menu lateral ya ocultaba estas vistas (adminOnly / almacOnly), pero la URL
+ * directa las renderizaba igual. Ahora muestran un empty-state amigable.
+ *
+ * - RoleGate requireAdmin: solo owner/admin (usuarios, nexus, admin/*).
+ * - RoleGate requireEditor: owner/admin o can_edit=1 (compras; espeja requireEditor del backend).
+ * - WarehouseGate: solo con inventario de tipo 'warehouse' activo (entradas; espeja almacOnly del menu).
+ * Defensivo: si el rol o la lista de inventarios aun no se conocen, no se bloquea.
+ */
+export function RoleGate({ children, requireAdmin = false, requireRealAdmin = false, requireEditor = false, feature = 'esta vista' }) {
+    const { isAdmin, isRealAdmin, user } = useRole(); // VIEW-AS: requireRealAdmin usa el rol REAL (Nexus)
+    const canEdit = user && (user.can_edit === 1 || user.canEdit === 1 || user.canEdit === true);
+    let ok = true;
+    if (requireRealAdmin) ok = !!isRealAdmin;
+    else if (requireEditor) ok = !!isAdmin || !!canEdit;
+    if (ok) return children;
+    const need = (requireAdmin || requireRealAdmin) ? 'administrador' : 'edicion';
+    return (
+        <EmptyState
+            icon={ShieldAlert}
+            title="Acceso restringido"
+            hint={feature + " requiere permisos de " + need + ". Solicita acceso al dueno o administrador."}
+            testid="empty-state-role"
+        />
+    );
+}
+
+export function WarehouseGate({ children, feature = 'Entradas' }) {
+    const { currentInventory } = useCart();
+    const list = useInventoriesList();
+    // Sin datos de inventarios: no bloquear (no sabemos el estado real).
+    if (!Array.isArray(list)) return children;
+    const found = list.find(i => String(i.id) === String(currentInventory));
+    const t = (found && found.type) || null;
+    const isWh = t ? t === 'warehouse' : currentInventory === 'alm';
+    if (isWh) return children;
+    return (
+        <EmptyState
+            icon={Warehouse}
+            title={feature + " es solo para almacen"}
+            hint="Selecciona un inventario de tipo almacen en Inventario Activo del menu lateral para usar esta vista."
+            testid="empty-state-warehouse"
         />
     );
 }

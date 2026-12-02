@@ -71,9 +71,23 @@ const [editingSession, setEditingSession] = useState(() => {
         localStorage.getItem('mch_inventory') || ''
     );
 
+    // QA-07 (2026-12-01): descuento global del ticket (descuento por producto vive en item.discount)
+    const [globalDiscount, setGlobalDiscountRaw] = useState(() => {
+        const v = Number(localStorage.getItem('mch_cart_discount') || 0);
+        return v > 0 ? v : 0;
+    });
+    const setGlobalDiscount = (v) => {
+        const n = Math.max(0, Number(v) || 0);
+        setGlobalDiscountRaw(n);
+    };
+
     useEffect(() => {
         localStorage.setItem('mch_cart', JSON.stringify(cart));
     }, [cart]);
+
+    useEffect(() => {
+        localStorage.setItem('mch_cart_discount', String(globalDiscount || 0));
+    }, [globalDiscount]);
 
     // Limpiar carrito de items con IDs temporales al iniciar
     useEffect(() => {
@@ -141,12 +155,18 @@ const [editingSession, setEditingSession] = useState(() => {
         ));
     };
 
-    const clearCart = () => setCart([]);
+    const clearCart = () => { setCart([]); setGlobalDiscountRaw(0); };
 
-    const total = cart.reduce((sum, item) => {
+    // QA-07: el bruto menos descuentos por linea, menos descuento global del ticket
+    const subtotal = cart.reduce((sum, item) => {
         const price = item.sale_price_manual || 0;
         return sum + (price * item.quantity);
     }, 0);
+    const itemDiscountTotal = cart.reduce((sum, item) => {
+        const gross = (item.sale_price_manual || 0) * (item.quantity || 0);
+        return sum + Math.min(Math.max(0, Number(item.discount) || 0), gross);
+    }, 0);
+    const total = Math.max(0, Math.round((subtotal - itemDiscountTotal - (globalDiscount || 0)) * 100) / 100);
 
     return (
         <CartContext.Provider value={{
@@ -157,6 +177,10 @@ const [editingSession, setEditingSession] = useState(() => {
             updateQuantity,
             clearCart,
             total,
+            subtotal,
+            itemDiscountTotal,
+            globalDiscount,
+            setGlobalDiscount,
             currentInventory,
             setCurrentInventory,
             savedSales,

@@ -9,7 +9,14 @@
 const path = require('path');
 const Database = require('better-sqlite3');
 
-const dbPath = path.join(__dirname, 'inventory.db');
+// FASE 4 (2026-09-26): resolver la DB igual que index.js (DB_PATH primero).
+// Antes la ruta era fija a inventory.db junto al codigo: el laboratorio
+// escribia en PRODUCCION al crear nodos empresa (incidente D1, fase3c).
+const dbPath = process.env.DB_PATH
+    ? process.env.DB_PATH
+    : process.env.RAILWAY_VOLUME_MOUNT_PATH
+    ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'inventory.db')
+    : path.join(__dirname, 'inventory.db');
 const db = new Database(dbPath);
 
 // --- 1. BUSINESS_VALUES dinámico: se alimenta de companies + MCH base ---

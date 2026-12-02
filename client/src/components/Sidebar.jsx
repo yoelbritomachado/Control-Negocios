@@ -35,6 +35,7 @@ import { BarChart3 } from 'lucide-react';
 import { DollarSign } from 'lucide-react';
 import { Database } from 'lucide-react';
 import { Grid3X3 } from 'lucide-react';
+import { ScrollText } from 'lucide-react';
 import { Plus } from 'lucide-react';
 import CreateInventoryForm from './CreateInventoryForm';
 import CreateCompanyForm from './CreateCompanyForm';
@@ -60,7 +61,7 @@ const clearOfflineDB = () => {
 
 const menuItems = [
     { id: 'analysis', label: 'Análisis', icon: BarChart3, path: '/', category: 'general' },
-    { id: 'cash-control', label: 'Control de Efectivo', icon: Wallet, path: '/control-efectivo', category: 'general' },
+    { id: 'cash-control', label: 'Control de Efectivo', icon: Wallet, path: '/control-efectivo', category: 'general', adminOnly: true },
     { id: 'inventory-value', label: 'Inventario Valorizado', icon: PackageSearch, path: '/inventario-valorizado', category: 'general' },
     { id: 'pos', label: 'Punto de Venta', icon: ShoppingCart, path: '/pos', category: 'operations' },
     { id: 'inventory', label: 'Inventario', icon: Package, path: '/inventario', category: 'management' },
@@ -83,6 +84,7 @@ const historyMenuItems = [
 
 const adminMenuItems = [
     { id: 'migration', label: 'Migración', icon: Database, path: '/admin/migracion', category: 'admin' },
+    { id: 'event-log', label: 'Registro de Sucesos', icon: ScrollText, path: '/admin/logs', category: 'admin', adminOnly: true },
 ];
 
 // Fallback offline (sin backend): sedes base conocidas.
@@ -109,8 +111,13 @@ function useIsMobile() {
     return isMobile;
 }
 
-export function Sidebar({ isDark, toggleTheme }) {
-    const [isCollapsed, setIsCollapsed] = useState(false);
+export function Sidebar({ isDark, toggleTheme, isCollapsed: isCollapsedProp, setIsCollapsed: setIsCollapsedProp }) {
+    // Estado controlado opcional: MainLayout puede elevar isCollapsed para ajustar
+    // el margen del contenido cuando la barra se colapsa/expande (fix 2026-09-26:
+    // el contenido no ganaba espacio al colapsar). Sin props, estado interno como antes.
+    const [isCollapsedState, setIsCollapsedState] = useState(false);
+    const isCollapsed = isCollapsedProp !== undefined ? isCollapsedProp : isCollapsedState;
+    const setIsCollapsed = setIsCollapsedProp || setIsCollapsedState;
     const [isMobileOpen, setIsMobileOpen] = useState(false);
     const [isInventoryOpen, setIsInventoryOpen] = useState(false);
     const [isCompanyOpen, setIsCompanyOpen] = useState(false);
@@ -121,7 +128,14 @@ export function Sidebar({ isDark, toggleTheme }) {
     const isMobile = useIsMobile();
 
     const { currentInventory, setCurrentInventory } = useCart();
-    const { isAdmin } = useRole();
+    const { isAdmin } = useRole(); // VIEW-AS 2026-09-27: el menu respeta el rol EFECTIVO (isAdmin deriva de currentRole)
+    // Tick para re-consultar inventarios sin recargar la página (p. ej. tras importar un .mnx).
+    const [inventoryTick, setInventoryTick] = useState(0);
+    useEffect(() => {
+        const onInventoriesChanged = () => setInventoryTick(t => t + 1);
+        window.addEventListener('mch_inventories_changed', onInventoriesChanged);
+        return () => window.removeEventListener('mch_inventories_changed', onInventoriesChanged);
+    }, []);
 
     // --- Estado de empresa activa (Fase Empresas) — TODO multi-empresa-nexus ---
     const [companies, setCompanies] = useState([]); // [] = aún sin datos; null = backend sin soporte
@@ -144,17 +158,32 @@ export function Sidebar({ isDark, toggleTheme }) {
     };
     const [companyLoadFailed, setCompanyLoadFailed] = useState(false);
 
-    // Cargar empresas al montar. Defensivo: 404 → solo CTA "+ Crear empresa".
+    // Cargar y sincronizar empresas. Nexus puede crear una empresa sin navegar
+    // ni desmontar el Sidebar; escuchar el evento en la misma pestaña evita que
+    // el menú siga mostrando "sin empresa" hasta una recarga manual.
     useEffect(() => {
         let cancelled = false;
-        (async () => {
+        const refreshCompanies = async (createdCompany = null) => {
             try {
                 const list = await apiGetCompanies();
                 if (cancelled) return;
                 setCompanies(list);
                 setCompaniesUnsupported(false);
-                // Si hay empresa activa guardada que ya no existe, volver al default.
-                if (list.length > 0 && !list.some(c => String(c.id) === String(activeCompany.id))) {
+                setCompanyLoadFailed(false);
+
+                const created = createdCompany?.id
+                    ? list.find(c => String(c.id) === String(createdCompany.id))
+                    : null;
+                if (created) {
+                    const belongs = Array.isArray(dynamicInventories) && dynamicInventories.some(
+                        i => String(i.id) === String(currentInventory) && String(i.company_id) === String(created.id)
+                    );
+                    setActiveCompany(created);
+                    setIsCompanyOpen(false);
+                    setIsInventoryOpen(false);
+                    if (String(created.id) !== String(activeCompany?.id) && !belongs) setCurrentInventory('');
+                    clearOfflineDB();
+                } else if (list.length > 0 && !list.some(c => String(c.id) === String(activeCompany.id))) {
                     const def = list.find(c => c.is_default) || list[0];
                     setActiveCompany(def);
                 }
@@ -166,8 +195,14 @@ export function Sidebar({ isDark, toggleTheme }) {
                     setCompanyLoadFailed(true);
                 }
             }
-        })();
-        return () => { cancelled = true; };
+        };
+        const onCompaniesChanged = (event) => { refreshCompanies(event?.detail); };
+        window.addEventListener('mch_companies_changed', onCompaniesChanged);
+        refreshCompanies();
+        return () => {
+            cancelled = true;
+            window.removeEventListener('mch_companies_changed', onCompaniesChanged);
+        };
     }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
     // --- Inventario activo: fetch con company_id (Fase Empresas) ---
@@ -195,8 +230,52 @@ export function Sidebar({ isDark, toggleTheme }) {
                         }));
                         setDynamicInventories(mapped);
                         writeInventoryCache(mapped);
-                        // Lista vacía (post-reset): limpiar cache offline para no mostrar sedes fantasma.
-                        if (data.length === 0) clearOfflineDB();
+                        // FIX E10 (2026-09-20): con empresa aun desconocida (realActiveCompanyId null,
+                        // primer render antes de cargar empresas) la lista NO es autoritativa: poblar
+                        // la lista pero NO tocar la seleccion guardada (evita que un reload en /pos
+                        // cambie el inventario a mapped[0] y redirija a /entradas).
+                        if (realActiveCompanyId == null) return;
+                        // Lista vacía confirmada por el servidor (post-reset): invalidar todo estado
+                        // local de inventario para que una sede antigua nunca reaparezca como ID crudo.
+                        if (data.length === 0) {
+                            clearOfflineDB();
+                            writeInventoryCache([]);
+                            setCurrentInventory('');
+                            for (const key of ['mch_current_inventory', 'mch_inventory_id']) {
+                                try { localStorage.removeItem(key); } catch (_) { /* noop */ }
+                            }
+                            try {
+                                const key = 'mch_last_inventory_by_company';
+                                const lastMap = JSON.parse(localStorage.getItem(key) || '{}');
+                                delete lastMap[String(realActiveCompanyId)];
+                                localStorage.setItem(key, JSON.stringify(lastMap));
+                            } catch (_) { /* noop */ }
+                            return;
+                        }
+                        // La respuesta del servidor es autoritativa. También invalida selecciones
+                        // locales obsoletas cuando hay inventarios, sin afectar inventarios actuales.
+                        const selectionExists = mapped.some(i => String(i.id) === String(currentInventory));
+                        if (currentInventory && !selectionExists) {
+                            setCurrentInventory('');
+                            for (const key of ['mch_current_inventory', 'mch_inventory_id']) {
+                                try { localStorage.removeItem(key); } catch (_) { /* noop */ }
+                            }
+                        }
+                        const cached = (() => {
+                            try { return JSON.parse(localStorage.getItem('mch_inventories_cache') || 'null'); }
+                            catch (_) { return null; }
+                        })();
+                        if (Array.isArray(cached) && cached.some(i => !mapped.some(real => String(real.id) === String(i.id)))) {
+                            writeInventoryCache(mapped);
+                        }
+                        try {
+                            const key = 'mch_last_inventory_by_company';
+                            const lastMap = JSON.parse(localStorage.getItem(key) || '{}');
+                            if (lastMap[String(realActiveCompanyId)] && !selectionExists) {
+                                delete lastMap[String(realActiveCompanyId)];
+                                localStorage.setItem(key, JSON.stringify(lastMap));
+                            }
+                        } catch (_) { /* noop */ }
                         // Regla Yoe (14-sep): empresa CON inventarios nunca queda sin activo.
                         // Si el activo actual no pertenece a esta empresa (o está vacío),
                         // auto-seleccionar: último usado en esta empresa → primero de la lista.
@@ -215,7 +294,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                 }
             })();
             return () => { cancelled = true; };
-        }, [realActiveCompanyId]);
+        }, [realActiveCompanyId, inventoryTick]);
 
     // Lista de inventarios: si el backend/devolvió una lista, la usamos (post-reset viene []);
     // si nunca hubo respuesta (offline sin caché), usamos el fallback estático.
@@ -305,7 +384,10 @@ export function Sidebar({ isDark, toggleTheme }) {
             is_default: false,
             inventories_count: 0
         };
-        setCompanies(prev => [...(Array.isArray(prev) ? prev : []), company]);
+        setCompanies(prev => [
+            ...(Array.isArray(prev) ? prev.filter(item => String(item.id) !== String(company.id)) : []),
+            company
+        ]);
         handleCompanyChange(company);
         // Reintentar carga real desde backend (por si el POST devolvió shape distinto)
         try {
@@ -361,20 +443,25 @@ export function Sidebar({ isDark, toggleTheme }) {
                 }}
             >
                 {/* Logo Section Desktop */}
-                <div className="p-5 flex items-center justify-between">
-                    <motion.div
-                        className="flex items-center gap-3"
-                        animate={{ opacity: isCollapsed ? 0 : 1 }}
-                    >
-                        <div className="relative shrink-0">
-                            <img 
-                                src="/icons/icon-192x192.png" 
-                                alt="Miss Chulerías" 
-                                className="w-10 h-10 rounded-xl object-contain shadow-md shadow-pink-500/20 bg-slate-900/50 border border-pink-500/20"
-                            />
-                            <div className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-background" />
-                        </div>
-                        {!isCollapsed && (
+                {/* FIX 2026-09-26 (flechita tactil): colapsado, el logo invisible (opacity 0)
+                    seguia ocupando 40px y empujaba el boton ">" 12px fuera del riel,
+                    dejandolo a medio salir e imposible de tocar con el dedo.
+                    Ahora: colapsado no se renderiza el logo, el boton queda centrado
+                    en el riel, con area tactil mayor y touch-action manipulation. */}
+                <div className={cn('p-5 flex items-center', isCollapsed ? 'justify-center' : 'justify-between')}>
+                    {!isCollapsed && (
+                        <motion.div
+                            className="flex items-center gap-3"
+                            animate={{ opacity: 1 }}
+                        >
+                            <div className="relative shrink-0">
+                                <img 
+                                    src="/icons/icon-192x192.png" 
+                                    alt="Miss Chulerías" 
+                                    className="w-10 h-10 rounded-xl object-contain shadow-md shadow-pink-500/20 bg-slate-900/50 border border-pink-500/20"
+                                />
+                                <div className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-background" />
+                            </div>
                             <div className="flex flex-col">
                                 <div className="flex items-baseline gap-1.5 leading-none">
                                     <span className="font-brand-hand text-2xl font-bold text-pink-500 drop-shadow-[0_0_8px_rgba(236,72,153,0.3)] tracking-wide">
@@ -388,12 +475,13 @@ export function Sidebar({ isDark, toggleTheme }) {
                                     CRM
                                 </p>
                             </div>
-                        )}
-                    </motion.div>
+                        </motion.div>
+                    )}
 
                     <button
                         onClick={toggleCollapsed}
-                        className="p-2 rounded-lg hover:bg-secondary transition-colors"
+                        aria-label={isCollapsed ? 'Expandir barra lateral' : 'Colapsar barra lateral'}
+                        className="p-3 rounded-lg hover:bg-secondary transition-colors touch-manipulation shrink-0"
                     >
                         {isCollapsed ? (
                             <ChevronRight className="w-4 h-4" />
@@ -407,10 +495,12 @@ export function Sidebar({ isDark, toggleTheme }) {
                 {/* Árbol habilitación (A): 0 empresas → SOLO CTA "+ Crear empresa" (sin lista). */}
                 <div className="px-3 mb-2">
                     <div className="relative" data-testid="company-selector">
+                        {/* FIX 2026-09-26 (flechita tactil): colapsado, tocar el icono
+                            expande la barra en vez de no hacer nada. */}
                         <button
-                            onClick={() => !isCollapsed && setIsCompanyOpen(!isCompanyOpen)}
+                            onClick={() => { if (isCollapsed) { setIsCollapsed(false); return; } setIsCompanyOpen(!isCompanyOpen); }}
                             className={cn(
-                                'w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-300',
+                                'w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-300 touch-manipulation',
                                 'bg-gradient-to-r from-emerald-500/10 to-teal-500/10 border border-emerald-500/20',
                                 'hover:border-emerald-500/40 text-left group'
                             )}
@@ -498,14 +588,16 @@ export function Sidebar({ isDark, toggleTheme }) {
                     despliegue y en el empty-state). */}
                 <div className="px-3 mb-2">
                     <div className="relative">
+                        {/* FIX 2026-09-26 (flechita tactil): colapsado, tocar el icono
+                            expande la barra en vez de no hacer nada. */}
                         <button
-                            onClick={() => { if (listIsEmpty) { setIsInventoryOpen(true); return; } !isCollapsed && setIsInventoryOpen(!isInventoryOpen); }}
+                            onClick={() => { if (isCollapsed) { setIsCollapsed(false); return; } if (listIsEmpty) { setIsInventoryOpen(true); return; } setIsInventoryOpen(!isInventoryOpen); }}
                             title={listIsEmpty ? 'Creá un inventario primero' : undefined}
                             aria-disabled={listIsEmpty}
                             data-testid="inventory-selector-toggle"
                             data-disabled={listIsEmpty ? 'true' : 'false'}
                             className={cn(
-                                'w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-300',
+                                'w-full flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all duration-300 touch-manipulation',
                                 'bg-gradient-to-r from-violet-500/10 to-purple-500/10 border border-violet-500/20',
                                 'hover:border-violet-500/40 text-left group',
                                 listIsEmpty && 'opacity-40 grayscale cursor-not-allowed hover:border-violet-500/20'
@@ -681,7 +773,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 Gestión
                             </p>
                         )}
-                        {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) && (!item.almacOnly || activeIsWarehouse)).map((item) => {
+                        {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) /* VIEW-AS 2026-09-27: filtro por rol EFECTIVO (incluido Nexus) */ && (!item.almacOnly || activeIsWarehouse)).map((item) => {
                             // Árbol habilitación (D): Inventario/Productos requiere inventario activo;
                             // Traslados requiere ≥2 inventarios. Usuarios SIEMPRE habilitado.
                             const locked = (item.id === 'inventory' && !canSell) || (item.id === 'traslados' && !canTransfer);
@@ -727,7 +819,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 Historiales
                             </p>
                         )}
-                        {historyMenuItems.filter(item => (!item.kioskOnly || !activeIsWarehouse) && (!item.adminOnly || isAdmin)).map((item) => (
+                        {historyMenuItems.filter(item => (!item.kioskOnly || !activeIsWarehouse) && (!item.adminOnly || isAdmin) /* VIEW-AS 2026-09-27: filtro por rol EFECTIVO (incluido Nexus) */).map((item) => (
                             <NavLink
                                 key={item.id}
                                 to={item.path}
@@ -1153,7 +1245,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 <p className="px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
                                     Gestión
                                 </p>
-                                {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) && (!item.almacOnly || activeIsWarehouse)).map((item) => {
+                                {menuItems.filter(item => item.category === 'management' && (!item.adminOnly || isAdmin) /* VIEW-AS 2026-09-27: filtro por rol EFECTIVO (incluido Nexus) */ && (!item.almacOnly || activeIsWarehouse)).map((item) => {
                                     // Árbol habilitación (D): Inventario requiere activo; Traslados ≥2. Usuarios SIEMPRE habilitado.
                                     const locked = (item.id === 'inventory' && !canSell) || (item.id === 'traslados' && !canTransfer);
                                     const lockedMsg = item.id === 'traslados' ? 'Necesitás al menos 2 inventarios para trasladar' : 'Seleccioná un inventario primero';
@@ -1193,7 +1285,7 @@ export function Sidebar({ isDark, toggleTheme }) {
                                 <p className="px-4 text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-3">
                                     Historiales
                                 </p>
-                                {historyMenuItems.filter(item => (!item.kioskOnly || !activeIsWarehouse) && (!item.adminOnly || isAdmin)).map((item) => (
+                                {historyMenuItems.filter(item => (!item.kioskOnly || !activeIsWarehouse) && (!item.adminOnly || isAdmin) /* VIEW-AS 2026-09-27: filtro por rol EFECTIVO (incluido Nexus) */).map((item) => (
                                     <NavLink
                                         key={item.id}
                                         to={item.path}

@@ -1,5 +1,5 @@
 # Miss Chulerías CRM — Cronología de decisiones y evolución
-*Relato documental reconstruido a partir de las conversaciones reales del perfil michusourcing (jun–sep 2026).*
+*Relato documental reconstruido a partir de las conversaciones reales del perfil michusourcing (jun–oct 2026).*
 
 ## Fase 0 — Cimientos: del Excel a la idea de CRM (27 jun – 4 ago)
 Todo empezó con los Excel de cierre mensual ("Cierre Enero v1 2026"): 3 hojas — **Registros Diarios** (433 filas × 69 columnas), **Control de Efectivo** y **Resumen y Análisis** — con los negocios MCH 1, MCH 2, M&R 1/2, Almacén MCH y Almacén M&R. El agente analizó los 29 archivos históricos, los reportes financieros mensuales (junio: ventas MCH 1.396.750 MN, ganancia neta 811.930) y el flujo paralelo MCH/Rosita. En paralelo se migraban backups legacy (.mnx) y se montaba la logística de importación desde México.
@@ -31,6 +31,10 @@ Subagentes en branches aislados: test E2E de los **3 modos de migración MNX** (
 
 ## Fase 5 — Bloques EXCEL 01-14 en paralelo (13 sep)
 Chat nuevo (el anterior saturado) con todo persistido en MASTER_TASKLIST + memoria. Reglas confirmadas: divisas **global unificado**, **redondeo a centenas ±100**, **bonos**, **validación de solapes de sesiones**. Se despachan subagentes por branch: `excel-01-salarios`, `excel-04-etiquetas`, migración del sistema viejo de Entradas como documento histórico (`excel-entradas`), con verificación de merges por el orquestador. Ese mismo día el servidor se cayó durante los merges y la tableta quedó sin conexión — reportado y atendido de inmediato. También el rediseño de /análisis (handoff desde Codex): P&L por períodos (semanal/mensual/anual/personalizado, sin exportar saldo del mes anterior: *"yo solo selecciono los periodos a analizar"*), KPIs con tendencias, cascada ventas→ganancia, gráficos atractivos, y **responsive obligatorio en toda la app**.
+
+## Propuesta — Replanteamiento funcional de Control de Efectivo (16 oct 2026)
+- Se organizó en `CONTROL_EFECTIVO_REPLANTEAMIENTO.md` la necesidad de registrar saldos reales de apertura por moneda, ajustes auditables, separar fondos operativos del admin de la tesorería privada del dueño, validar transferencias en ambas direcciones, rastrear fondos asignados a vuelos/viajes/inventario y ampliar la compra de divisas con origen, destino, comprador, fechas y tasa.
+- La propuesta se presenta por fases y queda pendiente de revisión: no aprueba ni implementa cambios. Moneda vs medio de pago para “transferencia”, roles, cuentas, transición del ledger y correspondencia exacta con el Excel requieren definición. Los estados históricos EXCEL-10/11 no se alteran.
 
 ## Resumen de decisiones de negocio de Yoe (reglas vigentes)
 1. **Almacén no vende**: recibe entradas/compras y traslada a kioscos; sin POS.

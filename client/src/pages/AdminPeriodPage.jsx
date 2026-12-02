@@ -21,7 +21,7 @@ import SwipeToConfirm from '../components/SwipeToConfirm';
  *           Redondeo a centenas del monto en MN.
  */
 
-const fmtMoney = (v) => Number(v ?? 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtMoney = (v) => Number(v ?? 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false });
 const todayStr = () => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -64,6 +64,7 @@ export default function AdminPeriodPage() {
     const [payOverlap, setPayOverlap] = useState(null);
     const [payBusy, setPayBusy] = useState(false);
     const [payMsg, setPayMsg] = useState(null);
+    const [requestingId, setRequestingId] = useState(null); // IDEMPOTENCIA front (2026-09-30): evita doble clic en Solicitar pago
 
     const loadPeriods = useCallback(async () => {
         setLoading(true);
@@ -353,7 +354,9 @@ export default function AdminPeriodPage() {
                                                     <span className="text-muted-foreground text-xs">Esperando dueño</span>
                                                 ))
                                             ) : (
-                                                <button onClick={async () => {
+                                                <button disabled={requestingId === p.id} onClick={async () => {
+                                                    if (requestingId) return; // IDEMPOTENCIA front (2026-09-30)
+                                                    setRequestingId(p.id);
                                                     try {
                                                         const res = await api.post(`/admin-periods/${p.id}/request-payment`);
                                                         if (res.data?.overlap?.message) {
@@ -364,10 +367,12 @@ export default function AdminPeriodPage() {
                                                         await loadPeriods();
                                                     } catch (e) {
                                                         setMsg({ kind: 'error', text: e.response?.data?.error || 'Error solicitando el pago.' });
+                                                    } finally {
+                                                        setRequestingId(null);
                                                     }
                                                 }}
-                                                    className="px-3 py-1.5 rounded-lg bg-amber-600/70 hover:bg-amber-600 text-white text-xs font-semibold">
-                                                    Solicitar pago
+                                                    className="px-3 py-1.5 rounded-lg bg-amber-600/70 hover:bg-amber-600 text-white text-xs font-semibold disabled:opacity-50">
+                                                    {requestingId === p.id ? 'Solicitando…' : 'Solicitar pago'}
                                                 </button>
                                             )
                                         ) : (

@@ -11,6 +11,32 @@ export default function ProductDetailModal({
   onViewGallery,
   isSeller = false
 }) {
+  const [inventoryNames, setInventoryNames] = React.useState({});
+
+  React.useEffect(() => {
+    let alive = true;
+    // FIX QA-3: resolver nombres reales de sedes para "Disponibilidad por Sede"
+    fetch('/api/inventories', { headers: (() => { const t = localStorage.getItem('session_token'); return t ? { Authorization: 'Bearer ' + t } : {}; })() })
+      .then(r => r.json())
+      .then(list => { if (alive && Array.isArray(list)) { const m = {}; list.forEach(i => { m[i.id] = i.name; }); setInventoryNames(m); } })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  // FIX QA-3: ids de sede hardcodeados ('alm','mch1','mch2') vs reales
+  // ('almacen_2','mis_ch_1_2','mis_ch_2_2') mostraban SIEMPRE 0 en el detalle.
+  const LEGACY_INV_ALIASES = { alm: 'almacen_2', mch1: 'mis_ch_1_2', mch2: 'mis_ch_2_2' };
+  const sedeRows = product && product.inventory
+    ? Object.entries(product.inventory)
+        .map(([invId, qty]) => {
+          const realId = LEGACY_INV_ALIASES[invId] || invId;
+          const fallbackLabels = { almacen_2: 'Almacén', mis_ch_1_2: 'MCH 1', mis_ch_2_2: 'MCH 2', mr_almacen_2: 'MR Almacén', mr_kiosco_1_2: 'MR Kiosco 1', mr_kiosco_2_2: 'MR Kiosco 2' };
+          return { id: realId, name: inventoryNames[realId] || fallbackLabels[realId] || realId, qty: Number(qty) || 0 };
+        })
+        .sort((a, b) => b.qty - a.qty)
+        .slice(0, 6)
+    : [];
+
   if (!isOpen || !product) return null;
 
   const stockCurrent = (product.inventory && product.inventory[currentInventory] !== undefined)
@@ -141,18 +167,15 @@ export default function ProductDetailModal({
                 Disponibilidad por Sede
               </p>
               <div className="grid grid-cols-3 gap-2">
-                <div className="p-2 bg-slate-800/80 rounded-lg text-center border border-slate-700/50">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">Almacén</span>
-                  <span className="font-mono font-bold text-sm text-cyan-400">{product.inventory['alm'] ?? 0}</span>
-                </div>
-                <div className="p-2 bg-slate-800/80 rounded-lg text-center border border-slate-700/50">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">MCH 1</span>
-                  <span className="font-mono font-bold text-sm text-emerald-400">{product.inventory['mch1'] ?? 0}</span>
-                </div>
-                <div className="p-2 bg-slate-800/80 rounded-lg text-center border border-slate-700/50">
-                  <span className="text-[10px] text-slate-400 uppercase block font-semibold">MCH 2</span>
-                  <span className="font-mono font-bold text-sm text-amber-400">{product.inventory['mch2'] ?? 0}</span>
-                </div>
+                {sedeRows.map(s => (
+                  <div key={s.id} className="p-2 bg-slate-800/80 rounded-lg text-center border border-slate-700/50">
+                    <span className="text-[10px] text-slate-400 uppercase block font-semibold truncate">{s.name}</span>
+                    <span className="font-mono font-bold text-sm text-cyan-400">{s.qty}</span>
+                  </div>
+                ))}
+                {sedeRows.length === 0 && (
+                  <div className="col-span-3 text-center text-[11px] text-slate-500">Sin stock registrado en ninguna sede</div>
+                )}
               </div>
               <div className="mt-2 text-right text-[11px] text-slate-400">
                 Stock Total Global: <strong className="text-white font-mono">{totalStock}</strong> unidades

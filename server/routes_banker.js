@@ -33,6 +33,18 @@ module.exports = function routesBanker({ db, app, logError, authenticate, requir
         )`);
     } catch (e) { console.warn("Migración EXCEL-10 (banker_deliveries):", e.message); }
 
+    // FIX 2026-11-30: las devoluciones del banquero ya existen (antes "quedaban
+    // para un Excel futuro"). Se marcan con kind='return' y amount_usd NEGATIVO,
+    // así SUM(amount_usd) baja la custodia y sube el USD disponible en caja sin
+    // tocar las dos fórmulas que ya estaban validadas.
+    try {
+        const cols = db.prepare("PRAGMA table_info(banker_deliveries)").all().map(c => c.name);
+        if (!cols.includes('kind')) {
+            db.exec("ALTER TABLE banker_deliveries ADD COLUMN kind TEXT DEFAULT 'delivery'");
+            console.log("Migración EXCEL-10b: columna kind agregada a banker_deliveries");
+        }
+    } catch (e) { console.warn("Migración EXCEL-10b (kind):", e.message); }
+
     const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
 
     const getSettingNum = (key, fallback) => {
@@ -219,6 +231,88 @@ module.exports = function routesBanker({ db, app, logError, authenticate, requir
             });
         } catch (e) {
             logError("POST /api/banker/deliveries", e);
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // Mensaje correcto para devoluciones (el de entregas decía "entregar dinero").
+    const requireReturnsOwner = (req, res, next) => {
+        if (req.user.role !== 'owner') {
+            return res.status(403).json({ error: 'Solo el Dueño puede registrar devoluciones del banquero.' });
+        }
+        next();
+    };
+
+    // ==========================================================================
+    // POST /api/banker/returns — el banquero DEVUELVE USD a la caja
+    // Inverso exacto de la entrega: amount_usd negativo → baja la custodia y
+    // sube el USD disponible en caja (las dos fórmulas suman/restan amount_usd).
+    // Solo el DUEÑO puede registrarla.
+    // ==========================================================================
+    app.post('/api/banker/returns', authenticate, requireReturnsOwner, (req, res) => {
+        try {
+            const { amount_usd, bank_name, note } = req.body || {};
+            const amount = Number(amount_usd);
+            if (!Number.isFinite(amount) || amount <= 0) {
+                return res.status(400).json({ error: 'Monto inválido: indicá cuánto USD devuelve el banquero.' });
+            }
+            const amountR = r2(amount);
+            if (amountR <= 0) {
+                return res.status(400).json({ error: 'Monto inválido: indicá cuánto USD devuelve el banquero.' });
+            }
+            const bank = String(bank_name || '').trim() || 'Banquero';
+            const noteTrim = String(note || '').trim() || null;
+
+            const now = new Date();
+            const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+            let returnId;
+            const tx = db.transaction(() => {
+                const custody = db.prepare(
+                    'SELECT COALESCE(SUM(amount_usd), 0) AS t FROM banker_deliveries'
+                ).get()?.t || 0;
+                const custodyR = r2(custody);
+                if (amountR > custodyR) {
+                    const err = new Error(
+                        `El banquero solo tiene ${custodyR} USD en custodia; pediste devolver ${amountR} USD.`
+                    );
+                    err.clientMessage = err.message;
+                    throw err;
+                }
+                const info = db.prepare(`
+                    INSERT INTO banker_deliveries (date, amount_usd, delivered_by, received_by, note, kind)
+                    VALUES (?, ?, ?, ?, ?, 'return')
+                `).run(date, -amountR, req.user.id, bank, noteTrim);
+                returnId = info.lastInsertRowid;
+            });
+            try {
+                tx();
+            } catch (txErr) {
+                if (txErr.clientMessage) {
+                    return res.status(400).json({ error: txErr.clientMessage });
+                }
+                throw txErr;
+            }
+
+            const bag = usdInCash();
+            const custody = db.prepare(
+                'SELECT COALESCE(SUM(amount_usd), 0) AS t FROM banker_deliveries'
+            ).get()?.t || 0;
+            const row = db.prepare(`
+                SELECT bd.*, u.username AS delivered_by_name
+                FROM banker_deliveries bd LEFT JOIN users u ON u.id = bd.delivered_by
+                WHERE bd.id = ?
+            `).get(returnId);
+
+            res.json({
+                success: true,
+                message: `Devolución de ${amountR} USD de ${bank} registrada.`,
+                delivery: row,
+                usd_cash: bag.saldo,
+                banker_custody: r2(custody)
+            });
+        } catch (e) {
+            logError("POST /api/banker/returns", e);
             res.status(500).json({ error: e.message });
         }
     });

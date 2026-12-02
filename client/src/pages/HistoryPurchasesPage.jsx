@@ -431,6 +431,7 @@ export default function HistoryPurchasesPage() {
                                                             <button
                                                                 onClick={() => handleReceiveTransfer(purchase.transfer_id)}
                                                                 title="Recibir y confirmar ingreso"
+                                                                aria-label="Recibir y confirmar ingreso"
                                                                 className="p-1.5 rounded-lg bg-green-500/20 text-green-400 hover:bg-green-500/30 transition-colors"
                                                             >
                                                                 <Check className="w-3.5 h-3.5" />
@@ -451,6 +452,7 @@ export default function HistoryPurchasesPage() {
                                                             <button
                                                                 onClick={() => setSelectedTransferForReversal(purchase.transfer_id)}
                                                                 title="Revertir / Cancelar traslado"
+                                                                aria-label="Revertir / Cancelar traslado"
                                                                 className="p-1.5 rounded-lg bg-purple-500/20 text-purple-400 hover:bg-purple-500/30 transition-colors"
                                                             >
                                                                 <Undo2 className="w-3.5 h-3.5" />

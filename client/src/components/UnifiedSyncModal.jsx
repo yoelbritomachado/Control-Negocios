@@ -27,13 +27,13 @@ import {
   deletePendingSale,
   savePendingSale,
   savePendingTransfer,
-  applyLocalTransferStock
+  applyLocalTransferStock,
+  markSalesQrTransmitted
 } from '../lib/localDB';
 import QRGeneratorModal from './QRGeneratorModal';
 import QRScannerModal from './QRScannerModal';
 import QRScanResultModal from './QRScanResultModal';
 import {
-  encodeMultiQR,
   prepareSaleQRPayload, 
   prepareTransferQRPayload 
 } from '../lib/qrOfflineService';
@@ -153,22 +153,50 @@ export default function UnifiedSyncModal({ isOpen, onClose, isOnline, onSyncComp
         type: 'MCH_BUNDLE',
         created_at: new Date().toISOString(),
         sales: pendingSales.map(s => ({
+          // Identidad: local_id para el marcador [QR_CODE:VTA-<local_id>] y la
+          // clave de idempotencia original para deduplicar en /api/sales.
           id: s.local_id,
+          local_id: s.local_id,
+          idempotency_key: s.idempotency_key,
+          // Inventario real: /sales/qr-import usa 'mch1' si falta.
+          inv: s.inventory_id,
+          inventory_id: s.inventory_id,
           total: s.total,
+          // Nombres que lee /sales/qr-import + forma canonica de autoSync.
           method: s.payment_method,
-          cash: s.cash_amount,
-          transfer: s.transfer_amount,
+          payment_method: s.payment_method,
+          cash_paid: s.cash_amount,
+          cash_amount: s.cash_amount,
+          trans_paid: s.transfer_amount,
+          transfer_amount: s.transfer_amount,
+          amount_received: s.amount_received,
+          change: s.change,
+          date: s.created_at,
+          created_at: s.created_at,
+          notes: s.notes || '',
           items: (s.items || []).map(i => ({
             id: i.product_id || i.id,
+            product_id: i.product_id || i.id,
             qty: i.quantity,
-            price: i.sale_price_manual || i.price
+            quantity: i.quantity,
+            price: i.sale_price_manual || i.price,
+            sale_price_manual: i.sale_price_manual || i.price,
+            name: i.name,
+            code: i.code
           }))
         })),
         transfers: pendingTransfers
       };
 
-      const payload = encodeMultiQR('BUNDLE', bundle);
-      setQrPayload(payload);
+      // QR-01 (2026-09-21): QRGeneratorModal codifica el payload una sola vez
+      // con type="BUNDLE". Se pasa el bundle original, NO frames
+      // pre-codificados: encodeMultiQR('BUNDLE', bundle) aqui producia doble
+      // codificacion y el receptor recibia un arreglo de strings en vez del
+      // paquete, por lo que nunca se importaba nada.
+      setQrPayload(bundle);
+      // Marcar las ventas como transmitidas por QR para que autoSync verifique
+      // antes de reenviarlas (evita duplicado si el receptor ya las asento).
+      await markSalesQrTransmitted(pendingSales.map(s => s.local_id));
       setQrModalOpen(true);
     } catch (err) {
       console.error(err);
@@ -376,7 +404,7 @@ export default function UnifiedSyncModal({ isOpen, onClose, isOnline, onSyncComp
                 {pendingSalesList.map((s) => (
                   <div key={s.local_id} className="p-2.5 rounded-xl bg-slate-800/40 border border-slate-700/40 flex items-center justify-between text-xs">
                     <div>
-                      <p className="font-semibold text-white">Total: ${Number(s.total || 0).toLocaleString()} <span className="text-slate-400 font-normal">({s.items?.length || 0} items)</span></p>
+                      <p className="font-semibold text-white">Total: ${Number(s.total || 0).toLocaleString('es-CU', { useGrouping: false })} <span className="text-slate-400 font-normal">({s.items?.length || 0} items)</span></p>
                       <p className="text-[10px] text-slate-400">{s.local_id} • {s.payment_method || s.method || 'efectivo'}</p>
                     </div>
                     <button

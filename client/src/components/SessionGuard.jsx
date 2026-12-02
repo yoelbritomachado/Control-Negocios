@@ -11,7 +11,7 @@ export default function SessionGuard({ children }) {
     const [currentTime, setCurrentTime] = useState(new Date());
     // KANB-F: fondo heredado de la sesión anterior en esta sede
     const [carryover, setCarryover] = useState({ amount: 0, from_session_id: null, from_session_end: null });
-    const [currentInventory, setCurrentInventory] = useState(() => localStorage.getItem('mch_current_inventory') || '');
+    const [currentInventory, setCurrentInventory] = useState(() => localStorage.getItem('mch_inventory') || localStorage.getItem('mch_current_inventory') || '');
 
     useEffect(() => {
         checkSession();
@@ -47,7 +47,7 @@ export default function SessionGuard({ children }) {
     // KANB-F: fondo dejado por la última sesión cerrada en esta sede
     const fetchCarryover = async () => {
         try {
-            const invId = localStorage.getItem('mch_current_inventory') || localStorage.getItem('mch_inventory_id') || '';
+            const invId = localStorage.getItem('mch_inventory') || localStorage.getItem('mch_current_inventory') || localStorage.getItem('mch_inventory_id') || '';
             if (!invId) return;
             setCurrentInventory(invId);
             const res = await api.get(`/sessions/carryover?inventory_id=${encodeURIComponent(invId)}`, { timeout: 3000 });
@@ -81,7 +81,8 @@ export default function SessionGuard({ children }) {
                     await api.post('/sessions/open', {
                         initial_cash: cashValue,
                         // KANB-F: registrar la sede para herencia de fondo
-                        inventory_id: localStorage.getItem('mch_current_inventory') || localStorage.getItem('mch_inventory_id') || null,
+                        inventory_id: localStorage.getItem('mch_inventory') || localStorage.getItem('mch_current_inventory') || localStorage.getItem('mch_inventory_id') || null,
+                        date: new Date().toISOString(),
                         carryover_from: isCarryoverOnly ? carryover.from_session_id : null
                     }, { timeout: 2500 });
                 } catch (netErr) {
@@ -105,7 +106,7 @@ export default function SessionGuard({ children }) {
     if (status) return children;
 
     return (
-        <div className="h-screen w-full flex flex-col items-center justify-center bg-background relative overflow-hidden">
+        <div className="min-h-screen w-full flex flex-col items-center justify-center bg-background relative overflow-y-auto py-6">
             {/* Animated Background Elements */}
             <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-primary/20 via-background to-background pointer-events-none" />
             <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[600px] bg-primary/10 blur-[120px] rounded-full pointer-events-none animate-pulse" />

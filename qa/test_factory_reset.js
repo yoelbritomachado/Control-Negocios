@@ -112,6 +112,11 @@ async function main() {
 
         const db = new Database(SANDBOX_DB);
         db.pragma('journal_mode = WAL');
+        // Auth endurecido: la API ya no cae a un usuario fallback. El test necesita un
+        // token real; se crea uno SOLO en la copia sandbox, nunca en producción.
+        const qaToken = 'qa-factory-reset-' + Date.now();
+        db.prepare("UPDATE users SET session_token = ? WHERE role = 'owner'").run(qaToken);
+        global.OWNER_TOKEN = qaToken;
         const useBackup = !process.argv.includes('--sin-backup');
 
         log('\n========== QA FACTORY RESET (SANDBOX) ==========\n');
@@ -134,6 +139,14 @@ async function main() {
             db.prepare(`INSERT INTO expenses (type, amount, description, date, payment_method) VALUES ('test', 50, 'TEST gasto QA', datetime('now'), 'cash')`).run();
             try { db.prepare(`INSERT INTO nexus_nodes (type, name, status) VALUES ('test', 'TEST node QA', 'online')`).run(); } catch (e) {}
             try { db.prepare(`INSERT INTO notifications (type, title, message, is_read, created_at) VALUES ('test', 'TEST notif', 'test', 0, datetime('now'))`).run(); } catch (e) {}
+            // Regresión reset parcial: una EMPRESA con cuentas de efectivo (FK) debe desaparecer
+            // también. Antes, cash_accounts no se borraba y el DELETE de companies fallaba.
+            try {
+                db.prepare(`INSERT INTO companies (name, logo, is_default, created_at) VALUES ('TEST Empresa QA', NULL, 1, datetime('now'))`).run();
+                const companyId = db.prepare(`SELECT id FROM companies WHERE name = 'TEST Empresa QA'`).get().id;
+                db.prepare(`INSERT INTO cash_accounts (company_id, custody, currency) VALUES (?, 'admin_fund', 'MN')`).run(companyId);
+                db.prepare(`INSERT INTO cash_accounts (company_id, custody, currency) VALUES (?, 'owner_treasury', 'MN')`).run(companyId);
+            } catch (e) { log('  (aviso) seed empresa/cash_accounts: ' + e.message); }
             // Sembrar salario de apertura (dato operativo con período que el reset DEBE borrar)
             try {
                 db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES ('admin_salary_opening_2026-09_TEST', '1234.5')`).run();
@@ -199,6 +212,8 @@ async function main() {
             nexus_nodes: db.prepare('SELECT COUNT(*) c FROM nexus_nodes').get().c,
             notifications: db.prepare('SELECT COUNT(*) c FROM notifications').get().c,
             settings: db.prepare('SELECT COUNT(*) c FROM settings').get().c,
+            companies: db.prepare('SELECT COUNT(*) c FROM companies').get().c,
+            cash_accounts: db.prepare('SELECT COUNT(*) c FROM cash_accounts').get().c,
         };
         log('  ' + JSON.stringify(after));
         assert(after.users_non_owner === 0, 'Usuarios no-dueño: 0');
@@ -216,6 +231,10 @@ async function main() {
         assert(after.sales_sessions === 0, 'sales_sessions: 0');
         assert(after.nexus_nodes === 0, 'nexus_nodes: 0');
         assert(after.notifications === 0, 'notifications: 0');
+        assert(after.companies === 0, 'companies: 0 (la empresa no sobrevive al reset)');
+        assert(after.cash_accounts === 0, 'cash_accounts: 0 (hijas de companies borradas antes del padre)');
+        const failedTables = Object.entries(resp.body.deleted || {}).filter(([, v]) => typeof v === 'string');
+        assert(failedTables.length === 0, 'ninguna tabla del reset devolvió error: ' + JSON.stringify(failedTables));
 
         // Settings: generales intactos, pero admin_salary_opening_* DEBE estar borrado
         // (dato operativo con período: si sobrevive, Control de Efectivo re-inyecta egresos fantasma)
@@ -243,6 +262,11 @@ async function main() {
 
         // --- PASO 7: la app tolera 0 inventarios ---
         log('\n[7] App tolera 0 inventarios:');
+        // El reset revoca el token del dueño a propósito: sin re-login la API debe dar 401.
+        // Para comprobar el estado vacío se emite un token nuevo en la copia sandbox.
+        const postResetToken = 'qa-post-reset-' + Date.now();
+        db.prepare("UPDATE users SET session_token = ? WHERE role = 'owner'").run(postResetToken);
+        global.OWNER_TOKEN = postResetToken;
         const inv = await req('GET', '/api/inventories');
         assert(inv.status === 200 && Array.isArray(inv.body) && inv.body.length === 0, `GET /api/inventories → [] sin crash (got ${inv.status}, len=${Array.isArray(inv.body) ? inv.body.length : 'no-array'})`);
 

@@ -102,9 +102,17 @@ module.exports = function routesAdminPeriod({ db, app, logError, authenticate, r
                 FROM sales s WHERE s.date >= ? AND s.date <= ? ${sf}`).get(start, end, ...params);
 
             // Devoluciones aprobadas (restan de ventas)
+            const retInvCond = invIds.length
+                ? `AND COALESCE(s.inventory_id, ss.inventory_id, u.inventory_id, '') IN (${invPh})`
+                : 'AND 1 = 0';
+            // QA-18 (2026-12-01): JOIN sales descartaba devoluciones sin venta (sale_id NULL).
+            // Sede atribuida por la venta o, si no hay venta, por la sesion de caja.
             const ret = db.prepare(`SELECT COALESCE(SUM(r.amount_returned),0) AS t FROM returns r
-                JOIN sales s ON s.id = r.sale_id
-                WHERE r.status = 'approved' AND r.date >= ? AND r.date <= ? ${sf}`).get(start, end, ...params);
+                LEFT JOIN sales s ON s.id = r.sale_id
+                LEFT JOIN sales_sessions ss ON ss.id = r.session_id
+                LEFT JOIN users u ON u.id = r.user_id
+                WHERE r.status = 'approved' AND r.date >= ? AND r.date <= ?
+                ${retInvCond}`).get(start, end, ...params);
             const ventasNetas = Math.max(0, (sales.gross || 0) - (ret.t || 0));
 
             // Mercancía comprada (entradas recibidas a costo)
@@ -266,6 +274,11 @@ module.exports = function routesAdminPeriod({ db, app, logError, authenticate, r
             if (business && business !== 'todos' && !BUSINESSES.includes(business)) {
                 return res.status(400).json({ error: "business inválido." });
             }
+            // IDEMPOTENCIA (2026-09-30): evita períodos duplicados por doble clic/triple envío
+            const dupPeriod = db.prepare(`SELECT id FROM admin_periods WHERE business = ? AND period_start = ? AND period_end = ?`).get(business || 'todos', from, to);
+            if (dupPeriod) {
+                return res.status(409).json({ error: `Ya existe un período cerrado para ese negocio y rango de fechas (id ${dupPeriod.id}).`, duplicate_period_id: dupPeriod.id });
+            }
             const report = buildReport(from, to, business);
             const g = report.global;
             const info = db.prepare(`
@@ -339,6 +352,12 @@ module.exports = function routesAdminPeriod({ db, app, logError, authenticate, r
                 if (wp && wp.status !== 'cancelled') {
                     return res.status(400).json({ error: `Este período ya tiene una solicitud de pago (${wp.status}).` });
                 }
+            }
+            // IDEMPOTENCIA (2026-09-30): defensa en profundidad — si ya existe una solicitud
+            // no cancelada para este usuario y fechas (p. ej. por períodos duplicados históricos), no crear otra
+            const dupWage = db.prepare(`SELECT id, status FROM wage_payments WHERE user_id = ? AND source = 'admin_period' AND period_start = ? AND period_end = ? AND status != 'cancelled' LIMIT 1`).get(req.user.id, period.period_start, period.period_end);
+            if (dupWage) {
+                return res.status(409).json({ error: `Ya existe una solicitud de pago del administrador para el período ${period.period_start} → ${period.period_end} (id ${dupWage.id}, estado ${dupWage.status}).`, duplicate_wage_payment_id: dupWage.id });
             }
 
             // EXCEL-08: validar solapes contra pagos ya cobrados — SOLO AVISA
@@ -422,18 +441,26 @@ module.exports = function routesAdminPeriod({ db, app, logError, authenticate, r
                 paidAmount = r2(roundedMN / rateUsed);
             }
 
-            const nowIso = new Date().toISOString();
+            // FIX 2026-12-01 (TZ): el resto del sistema guarda paid_at en hora LOCAL
+            // (fmtLocal) y los rangos del período son fechas locales. Aquí se usaba
+            // toISOString() (UTC) + sufijo Z: un pago hecho de noche caía en el día
+            // siguiente y se salía de la ventana del período (y de la bolsa de caja).
+            const nowIso = (() => {
+                const d = new Date(), p = (n) => String(n).padStart(2, '0');
+                return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+            })();
 
             // Actualizar el registro del pago (patrón wage_payments)
             db.prepare(`
                 UPDATE wage_payments
                 SET status = 'paid', paid_at = ?, paid_by = ?, amount = ?, currency = ?,
                     payment_method = ?, period_start = ?, period_end = ?,
-                    notes = ?
+                    notes = ?, business = COALESCE(business, ?)
                 WHERE id = ?
             `).run(nowIso, req.user.id, paidAmount, cur, method, pStart, pEnd,
                 `Pago al administrador período ${pStart} → ${pEnd} (${period.business})` +
                 (cur === 'usd' ? ` — ${roundedMN} MN a tasa ${rateUsed} = ${paidAmount} USD` : ` — ${roundedMN} MN`),
+                period.business && period.business !== 'todos' ? period.business : null,
                 wp.id);
 
             // Actualizar el período (fechas editadas por el dueño)
