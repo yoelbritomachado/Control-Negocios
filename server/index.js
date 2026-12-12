@@ -450,18 +450,29 @@ const allowedOrigins = [
     process.env.FRONTEND_URL
 ].filter(Boolean);
 
+// QA Módulo 6 (2026-12-12): antes, cualquier origen desconocido se ACEPTABA igual
+// (callback(null,true)) y solo se escribía un warning: la lista no servía de nada y
+// el log se llenaba de "permitido en desarrollo". Ahora se reconocen las familias
+// legítimas (localhost, 127.0.0.1, *.ts.net de Tailscale y la red CGNAT 100.x) y se
+// deniega el resto. Los orígenes denegados no reciben cabeceras CORS.
+const isAllowedOrigin = (origin) => {
+    if (!origin) return true;                       // mismo origen / curl
+    if (allowedOrigins.includes(origin)) return true;
+    if (process.env.FRONTEND_URL === '*') return true;
+    try {
+        const host = new URL(origin).hostname;
+        if (host === 'localhost' || host === '127.0.0.1') return true;
+        if (/\.ts\.net$/i.test(host)) return true;
+        if (/^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    } catch (_) { return false; }
+    return false;
+};
+
 app.use(cors({
     origin: function(origin, callback) {
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin) || process.env.FRONTEND_URL === '*') {
-            callback(null, true);
-        } else {
-            // FIX 2026-11-30: el mensaje decía "blocked" pero la petición SÍ se
-            // permitía (callback(null, true)), lo que ensuciaba los logs y hacía
-            // creer que había un problema de CORS inexistente.
-            console.warn('CORS origin fuera de la lista (permitido en desarrollo):', origin);
-            callback(null, true); // Allow all in development
-        }
+        if (isAllowedOrigin(origin)) return callback(null, true);
+        console.warn('CORS: origen denegado:', origin);
+        callback(null, false);
     },
     credentials: true
 }));
