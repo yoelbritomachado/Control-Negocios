@@ -121,6 +121,10 @@ export function RoleGate({ children, requireAdmin = false, requireRealAdmin = fa
     const canEdit = user && (user.can_edit === 1 || user.canEdit === 1 || user.canEdit === true);
     let ok = true;
     if (requireRealAdmin) ok = !!isRealAdmin;
+    // FIX Módulo 6 (2026-12-12): requireAdmin no se evaluaba nunca (quedaba ok=true),
+    // así que un vendedor que escribía /usuarios o /admin/fondos en la barra veía la
+    // pantalla completa de administración. Ahora el rol efectivo debe ser owner/admin.
+    else if (requireAdmin) ok = !!isAdmin;
     else if (requireEditor) ok = !!isAdmin || !!canEdit;
     if (ok) return children;
     const need = (requireAdmin || requireRealAdmin) ? 'administrador' : 'edicion';

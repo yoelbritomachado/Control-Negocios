@@ -39,14 +39,14 @@ export function useRole() {
   const [currentRole, setCurrentRole] = useState(() => {
     const eff = localStorage.getItem('mch_current_role');
     const real = localStorage.getItem('mch_user_role');
-    return eff || real || ROLES.OWNER.id; // Por defecto Owner/Admin
+    return eff || real || ROLES.SELLER.id; // FIX Módulo 6: sin rol guardado NO se asume Dueño (fail-closed)
   });
 
   // realRole = rol REAL de la DB (nunca cambia con el view-as)
   const [realRole, setRealRole] = useState(() => {
     const real = localStorage.getItem('mch_user_role');
     const eff = localStorage.getItem('mch_current_role');
-    return real || eff || ROLES.OWNER.id;
+    return real || eff || ROLES.SELLER.id; // FIX Módulo 6: fail-closed
   });
 
   const [userName, setUserName] = useState(() => {

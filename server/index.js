@@ -7862,6 +7862,18 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
         }
 
         // Si action === 'apply'
+        // QA Módulo 6 (2026-12-12): reaplicar el mismo QR volvía a SUMAR el stock al destino
+        // (20 → 22 → 25 sin descontar nunca del origen). Un lote ya recibido no se reaplica.
+        if (existingTransfer && String(existingTransfer.status) === 'received') {
+            return res.json({
+                success: true,
+                duplicate: true,
+                applied: false,
+                transferId: existingTransfer.id,
+                status: existingTransfer.status,
+                message: 'Este traslado ya fue recibido anteriormente; no se vuelve a aplicar.'
+            });
+        }
         const transaction = db.transaction(() => {
             let targetTransferId = existingTransfer ? existingTransfer.id : null;
 
@@ -7931,6 +7943,7 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
                 targetTransferId = resTrans.lastInsertRowid;
 
                 const insertItem = db.prepare('INSERT INTO transfer_items (transfer_id, product_id, quantity) VALUES (?, ?, ?)');
+                const appliedItems = [];
                 for (const item of qrData.items) {
                     let pid = item.pid || item.product_id || item.id;
                     const qty = Number(item.qty || item.quantity || 0);
@@ -7960,6 +7973,7 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
                     }
 
                     insertItem.run(targetTransferId, pid, qty);
+                    appliedItems.push({ pid, qty });
 
                     const exists = db.prepare('SELECT 1 FROM product_inventory WHERE product_id = ? AND inventory_id = ?').get(pid, qrData.tgt || 'mch1');
                     if (exists) {
@@ -7967,6 +7981,14 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
                     } else {
                         db.prepare('INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)').run(pid, qrData.tgt || 'mch1', qty);
                     }
+                }
+
+                // QA Módulo 6 (2026-12-12): el lote offline sumaba al destino y NO descontaba del
+                // origen, así que la mercancía se duplicaba en el sistema. Se descuenta el origen.
+                const srcInventory = qrData.src || 'alm';
+                const decStock = db.prepare('UPDATE product_inventory SET quantity = MAX(quantity - ?, 0) WHERE product_id = ? AND inventory_id = ?');
+                for (const { pid, qty } of appliedItems) {
+                    decStock.run(qty, pid, srcInventory);
                 }
             }
 
