@@ -1,0 +1,57 @@
+ENTREGA 03 — MODULO 1 CAJA Y SESIONES: FILTRO DE FECHAS DEL LEDGER
+Proyecto: CRM Miss Chulerias  |  Base: main 5465db8  |  02/12/2026
+Ejecutor: MichuSourcing. Auditor: Gemini.
+
+== ARCHIVO MODIFICADO ==
+
+=== RUTA: server/routes_cash_ledger.js ===
+
+Antes (lineas 33-35):
+  const startIso = new Date(year, month - 1, 1).toISOString();
+  const endIso = new Date(year, month, 0, 23, 59, 59, 999).toISOString();
+
+Ahora (lineas 33-41):
+  const [year, month] = period.split('-').map(Number);
+  // Las fechas de la DB son texto LOCAL: YYYY-MM-DD HH:MM:SS.
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const lastDay = new Date(year, month, 0).getDate();
+  const startIso = `${year}-${pad2(month)}-01 00:00:00`;
+  const endIso = `${year}-${pad2(month)}-${pad2(lastDay)} 23:59:59`;
+
+Causa raíz: `toISOString()` convierte a UTC, pero la DB guarda fechas en hora local con
+espacio (`YYYY-MM-DD HH:MM:SS`). En noviembre Kentucky está en UTC−4 antes del cambio de hora
+y UTC−5 después. El límite inicial pasaba a `2026-11-01T04:00:00Z`: al comparar texto,
+`2026-11-01 06:27:58` va ANTES que ese límite porque espacio < `T`. Así se pierde el día 1.
+El límite superior UTC `2026-12-01T04:59:59Z` deja pasar una venta del 01/12.
+
+== PRUEBA QUE FALLA SI REGRESA EL BUG ==
+
+=== RUTA: qa/test_caja_ledger_periodo.mjs ===
+
+API real en sandbox aislado (Node v24, DB copiada de producción, usuario QA propio,
+puerto 3103). Noviembre 2026:
+
+  Antes del cambio (SQL con limites UTC): 26 ventas / 1.256.000; 1 venta de diciembre
+  colada en noviembre; 2 ventas del 1/11 perdidas.
+  Verdad por fecha en DB:           27 ventas / 1.369.650.
+  Despues (GET ledger, bolsa mn):   13 dias con ventas; total 1.369.650;
+                                    incluye 01/11 y excluye diciembre.
+
+Test de regresion: assert total==1.369.650, incluye 01/11, no incluye diciembre,
+mes vacio (2027-02) devuelve cero y periodo sin formato YYYY-MM devuelve 400.
+Corrió con exit 0. Primera corrida falló porque escogí febrero 2026 como supuesto
+mes vacío: la base tiene 28 días con ventas ahí. Corregí el fixture al mes 2027-02,
+que tiene 0 ventas verificadas por SQL.
+
+Producción intacta: ventas 1991, sesiones 8, gastos 2, divisas 1, usuarios 1
+(antes y despues iguales; consulta read-only).
+
+== QUÉ NECESITO VALIDAR ==
+
+1. ¿El límite de mes en texto local es coherente para todas las tablas del ledger,
+   incluidas las que tienen fechas ISO-T legadas? ¿Debemos normalizar por tipo?
+2. ¿El total de noviembre (1.369.650) y el rechazo de diciembre son consistentes
+   con el modelo de bolsa, o puede haber doble conteo en algún otro tipo de fila?
+3. ¿Apruebas este cambio y el de la entrega 02 juntos o solicitas correcciones?
+
+FIN DE ENTREGA 03

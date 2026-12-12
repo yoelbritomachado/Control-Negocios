@@ -31,8 +31,23 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
             }
 
             const [year, month] = period.split('-').map(Number);
-            const startIso = new Date(year, month - 1, 1).toISOString();
-            const endIso = new Date(year, month, 0, 23, 59, 59, 999).toISOString();
+            // QA-CAJA-02/04 (auditoría ChatGPT): el mes debe existir (1..12) y el año es de 4
+            // dígitos; antes "2026-13" pasaba el regex y producía un rango sin sentido.
+            if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
+                return res.status(400).json({ error: "period inválido: use un año 2000-2100 y un mes 01-12." });
+            }
+            // QA-CAJA-02 (2026-12-02): las fechas de la DB son texto LOCAL ("YYYY-MM-DD HH:MM:SS").
+            // Construirlas con toISOString() las convertía a UTC (en Kentucky, UTC-4/-5 según fecha):
+            // el día 1 quedaba fuera (el espacio ordena antes que la 'T') y colaba filas del mes
+            // siguiente. Medido en noviembre 2026: 26 ventas/1.256.000 en vez de 27/1.369.650.
+            const pad2 = (n) => String(n).padStart(2, '0');
+            const startIso = `${year}-${pad2(month)}-01 00:00:00`;
+            // QA-CAJA-06 (auditoría ChatGPT): intervalo SEMIABIERTO [inicio, inicio del mes
+            // siguiente). Un tope inclusivo "23:59:59" descartaba las fechas ISO del último día
+            // ("2026-11-30T23:59:59.000Z"), porque 'T' ordena después del espacio.
+            const nextY = month === 12 ? year + 1 : year;
+            const nextM = month === 12 ? 1 : month + 1;
+            const endExclusive = `${nextY}-${pad2(nextM)}-01 00:00:00`;
 
             // Sedes del negocio (mismo criterio que /api/cash-control: legacy '1.0' → MCH)
             let invIds = null;
@@ -57,8 +72,10 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
             const beforeCond = "date < ?";
             const salesB = db.prepare(`
                 SELECT
-                    COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash,
-                    COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total ELSE 0 END), 0) AS transfer
+                    COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total
+                                      WHEN payment_method = 'mixed' THEN COALESCE(cash_amount, 0) ELSE 0 END), 0) AS cash,
+                    COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total
+                                      WHEN payment_method = 'mixed' THEN COALESCE(transfer_amount, 0) ELSE 0 END), 0) AS transfer
                 FROM sales s WHERE ${beforeCond}${invF('s')}
             `).get(startIso, ...invP) || {};
             const injB = db.prepare(`
@@ -82,7 +99,7 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                 FROM returns r
                 LEFT JOIN sales_sessions ss ON ss.id = r.session_id
                 LEFT JOIN users u ON u.id = r.user_id
-                WHERE r.payment_method = 'cash' AND ${beforeCond}${originF}
+                WHERE r.payment_method = 'cash' AND r.status = 'approved' AND ${beforeCond}${originF}
             `).get(startIso, ...invP) || {};
             const cpB = db.prepare(`
                 SELECT cp.currency,
@@ -98,10 +115,14 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
             const cpEurB = cpB.find(r => r.currency === 'EUR') || { mn: 0, divisas: 0 };
 
             let opening = 0;
+            // QA-CAJA-07: el saldo inicial solo puede apoyarse en sesiones ANTERIORES al período.
+            // Antes tomaba la primera sesión de toda la historia sin filtrar la fecha, así que un
+            // período previo al arranque del negocio heredaba un fondo inicial del futuro.
+            let firstSession = null;
             if (bag === 'mn') {
-                const firstSession = hasInv
-                    ? db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE inventory_id IN (${invPh}) ORDER BY start_time ASC LIMIT 1`).get(...invP)
-                    : db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions ORDER BY start_time ASC LIMIT 1`).get();
+                firstSession = hasInv
+                    ? db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE start_time < ? AND inventory_id IN (${invPh}) ORDER BY start_time ASC LIMIT 1`).get(startIso, ...invP)
+                    : db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE start_time < ? ORDER BY start_time ASC LIMIT 1`).get(startIso);
                 opening = r2((firstSession?.ic || 0) + (salesB.cash || 0) + (injB.total || 0) - (expB.cash || 0) - (retB.total || 0) - (cpUsdB.mn || 0) - (cpEurB.mn || 0));
             } else if (bag === 'transfer') {
                 opening = r2((salesB.transfer || 0) - (expB.transfer || 0));
@@ -147,9 +168,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                     : `SUM(CASE WHEN s.payment_method = 'transfer' THEN s.total WHEN s.payment_method = 'mixed' THEN COALESCE(s.transfer_amount, 0) ELSE 0 END)`;
                 const rows = db.prepare(`
                     SELECT date(s.date) AS d, ${sumExpr} AS t, COUNT(*) AS n
-                    FROM sales s WHERE s.date >= ? AND s.date <= ?${invF('s')}
+                    FROM sales s WHERE s.date >= ? AND s.date < ?${invF('s')}
                     GROUP BY d HAVING t != 0 ORDER BY d ASC
-                `).all(startIso, endIso, ...invP);
+                `).all(startIso, endExclusive, ...invP);
                 rows.forEach(r => push(r.d + 'T23:59:59.000Z', 'venta', r.t, `${r.n} venta(s) en el día`));
             }
 
@@ -158,9 +179,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                 const rows = db.prepare(`
                     SELECT ci.amount, ci.created_at, ci.concept, ss.inventory_id, ci.user_id
                     FROM cash_injections ci JOIN sales_sessions ss ON ss.id = ci.session_id
-                    WHERE ci.created_at >= ? AND ci.created_at <= ?${invF('ss')}
+                    WHERE ci.created_at >= ? AND ci.created_at < ?${invF('ss')}
                     ORDER BY ci.created_at ASC
-                `).all(startIso, endIso, ...invP);
+                `).all(startIso, endExclusive, ...invP);
                 rows.forEach(r => push(r.created_at, 'inyeccion', r.amount,
                     `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.concept || 'Inyección'}`));
             }
@@ -175,9 +196,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                     FROM expenses e
                     LEFT JOIN sales_sessions ss ON ss.id = e.session_id
                     LEFT JOIN users u ON u.id = e.user_id
-                    WHERE e.date >= ? AND e.date <= ? AND (${expr}) != 0${originF}
+                    WHERE e.date >= ? AND e.date < ? AND (${expr}) != 0${originF}
                     ORDER BY e.date ASC
-                `).all(startIso, endIso, ...invP);
+                `).all(startIso, endExclusive, ...invP);
                 rows.forEach(r => push(r.date, 'gasto', -Math.abs(r.part),
                     `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.type}${r.description ? ' · ' + r.description : ''}`));
             }
@@ -190,9 +211,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                     LEFT JOIN sales_sessions ss ON ss.id = r.session_id
                     LEFT JOIN users u ON u.id = r.user_id
                     WHERE r.payment_method = 'cash' AND r.status = 'approved'
-                      AND r.date >= ? AND r.date <= ?${originF}
+                      AND r.date >= ? AND r.date < ?${originF}
                     ORDER BY r.date ASC
-                `).all(startIso, endIso, ...invP);
+                `).all(startIso, endExclusive, ...invP);
                 rows.forEach(r => push(r.date, 'devolucion', -Math.abs(r.amount_returned),
                     `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.type || 'Devolución'}`));
             }
@@ -204,9 +225,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                     FROM currency_purchases cp
                     LEFT JOIN sales_sessions ss ON ss.id = cp.session_id
                     LEFT JOIN users u ON u.id = cp.user_id
-                    WHERE cp.date >= ? AND cp.date <= ?${originF}
+                    WHERE cp.date >= ? AND cp.date < ?${originF}
                     ORDER BY cp.date ASC
-                `).all(startIso, endIso, ...invP);
+                `).all(startIso, endExclusive, ...invP);
                 rows.forEach(r => {
                     const amt = bag === 'mn' ? -Math.abs(r.amount_mn || 0)
                         : (String(r.currency).toUpperCase() === bag.toUpperCase() ? (r.amount_divisas || 0) : 0);
@@ -217,14 +238,21 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
             }
 
             // 7) Pagos de salario pagados (mn / usd según moneda del pago)
+            // QA-CAJA-08 (auditoría ChatGPT): sin filtro de empresa el pago de un vendedor de
+            // M&R restaba caja de MCH. Se atribuye por sede del usuario (mismo criterio que el
+            // resto del ledger) y por la sede de la sesión cuando existe.
             if (bag === 'mn' || bag === 'usd') {
+                const userF = hasInv ? ` AND COALESCE(u.inventory_id, '') IN (${invPh})` : '';
                 const rows = db.prepare(`
                     SELECT wp.amount, wp.currency, wp.source, wp.paid_at, wp.requested_at, u.username
-                    FROM wage_payments wp JOIN users u ON u.id = wp.user_id
+                    FROM wage_payments wp
+                    JOIN users u ON u.id = wp.user_id
+                    LEFT JOIN sales_sessions ss ON ss.id = wp.session_id
                     WHERE wp.status = 'paid' AND COALESCE(wp.currency, 'mn') = ?
-                      AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) <= ?
+                      AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) < ?
+                      ${userF}
                     ORDER BY COALESCE(wp.paid_at, wp.requested_at) ASC
-                `).all(bag, startIso, endIso);
+                `).all(bag, startIso, endExclusive, ...invP);
                 rows.forEach(r => push(r.paid_at || r.requested_at, 'pago_salario', -Math.abs(r.amount),
                     `${r.username || '—'}${r.source ? ' · ' + r.source : ''}`));
             }
@@ -245,6 +273,15 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate }) 
                 total_income: r2(lines.filter(l => l.amount > 0).reduce((a, l) => a + l.amount, 0)),
                 total_expense: r2(lines.filter(l => l.amount < 0).reduce((a, l) => a + l.amount, 0)),
                 count: lines.length,
+                // QA-CAJA-09 (auditoría ChatGPT): el cierre solo es auditable si el saldo inicial
+                // está anclado. Se declara de dónde sale y se marca como estimado cuando no hay
+                // ancla explícita del dueño, para no presentar como "cerrado" un saldo heredado.
+                opening_anchor: {
+                    source: bag !== 'mn' ? 'derived' : (openingDelta !== 0 ? 'override' : (firstSession ? 'first_session' : 'none')),
+                    initial_cash: bag === 'mn' ? r2(firstSession?.ic || 0) : 0,
+                    has_override: openingDelta !== 0
+                },
+                closing_is_estimate: bag === 'mn' ? !(openingDelta !== 0 || firstSession) : false,
                 lines
             });
         } catch (e) {

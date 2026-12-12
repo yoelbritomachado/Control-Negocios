@@ -189,6 +189,73 @@ const businessOfInventory = (invId) => {
 };
 const isValidBusiness = (b) => allowedBusinesses().includes(String(b));
 
+// --- QA-CAJA-04 (auditoría ChatGPT, 02/12/2026) ---
+// Una sola fuente de verdad para el arqueo de una sesión y para validar importes.
+// Antes la fórmula del efectivo estaba copiada en /sessions/available-cash,
+// /currency-purchase, /sessions/close, /sessions/send-for-review y el auto-cierre de
+// medianoche; cualquier divergencia mostraba dos cifras del mismo turno y, en el
+// auto-cierre, ignoraba la parte en efectivo de los gastos mixtos.
+class MoneyError extends Error {
+    constructor(message, status = 400) { super(message); this.status = status; this.expose = true; }
+}
+
+const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+// Acepta números o texto numérico ("1200", "1200.5"); rechaza NaN/Infinity,
+// negativos, booleanos y objetos ANTES de cualquier escritura.
+const parseMoney = (value, field, { required = false } = {}) => {
+    if (value === undefined || value === null || value === '') {
+        if (required) throw new MoneyError(`Falta ${field}.`);
+        return null;
+    }
+    if (typeof value === 'boolean' || typeof value === 'object') {
+        throw new MoneyError(`${field} debe ser un número.`);
+    }
+    const n = typeof value === 'number' ? value : Number(String(value).trim().replace(',', '.'));
+    if (!Number.isFinite(n)) throw new MoneyError(`${field} debe ser un número finito.`);
+    if (n < 0) throw new MoneyError(`${field} no puede ser negativo.`);
+    if (Math.abs(n) > 1e12) throw new MoneyError(`${field} fuera de rango.`);
+    return r2(n);
+};
+
+// Redondeo estricto a centenas (100 en 100). Se usa en salarios y precios masivos.
+const roundToHundreds = (value) => Math.round((Number(value) || 0) / 100) * 100;
+
+// Arqueo canónico de una sesión: fondo + inyecciones + ventas efectivo
+// − gastos efectivo − devoluciones − compras de divisas.
+const computeSessionCash = (session) => {
+    if (!session) throw new MoneyError('Sesión inválida.');
+    const sales = db.prepare(`
+        SELECT COALESCE(SUM(cash_amount), 0) AS cash,
+               COALESCE(SUM(transfer_amount), 0) AS transfer
+        FROM sales WHERE session_id = ?
+    `).get(session.id) || {};
+    const expenses = db.prepare(`
+        SELECT COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)), 0) AS cash,
+               COALESCE(SUM(COALESCE(amount_transfer, CASE WHEN payment_method = 'transfer' THEN amount ELSE 0 END)), 0) AS transfer
+        FROM expenses WHERE session_id = ?
+    `).get(session.id) || {};
+    const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
+    const currencyPurchases = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
+    const injections = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(session.id)?.t || 0;
+
+    const breakdown = {
+        initial_cash: r2(session.initial_cash || 0),
+        injections: r2(injections),
+        cash_sales: r2(sales.cash || 0),
+        cash_expenses: r2(expenses.cash || 0),
+        cash_returns: r2(cashReturns),
+        currency_purchases: r2(currencyPurchases),
+        transfer_sales: r2(sales.transfer || 0),
+        transfer_expenses: r2(expenses.transfer || 0),
+    };
+    breakdown.available = r2(breakdown.initial_cash + breakdown.injections + breakdown.cash_sales
+        - breakdown.cash_expenses - breakdown.cash_returns - breakdown.currency_purchases);
+    breakdown.transfer_available = r2(breakdown.transfer_sales - breakdown.transfer_expenses);
+    return breakdown;
+};
+
+
 try {
     const invCols = db.prepare("PRAGMA table_info(inventories)").all().map(c => c.name);
     if (!invCols.includes('business')) {
@@ -2707,12 +2774,19 @@ app.get('/api/sessions/injections', (req, res) => {
 // Close Session & Calculate Wages
 app.post('/api/sessions/close', async (req, res) => {
     try {
-        const { declared_cash, notes, leftover_cash, cash_delivered, date } = req.body;
+        const { notes, date } = req.body;
         const sessionTime = await nowIso(date);
         const userId = req.user.id;
 
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
+
+        // QA-CAJA-04 (auditoría ChatGPT): validación monetaria ANTES de cualquier escritura.
+        // Un valor NaN/Infinity/negativo/malformado ya no puede llegar a un INSERT.
+        const declaredCash = parseMoney(req.body.declared_cash, 'declared_cash');
+        const declaredLeftoverInput = parseMoney(req.body.leftover_cash, 'leftover_cash');
+        const requestedDelivery = parseMoney(req.body.cash_delivered, 'cash_delivered');
+        const registerDeficit = req.body.register_deficit === true;
 
         // Calculate Sales Totals
         const salesData = db.prepare(`
@@ -2720,16 +2794,6 @@ app.post('/api/sessions/close', async (req, res) => {
                 COALESCE((SELECT SUM(total) FROM sales WHERE session_id = ?), 0) as total_sales,
                 COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
             `).get(session.id, session.id);
-
-        // Calculate Sales by Payment Method
-        const salesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(total), 0) as total
-            FROM sales
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
 
         // Calculate Expenses Totals
         const expensesData = db.prepare(`
@@ -2739,78 +2803,63 @@ app.post('/api/sessions/close', async (req, res) => {
             WHERE session_id = ?
         `).get(session.id);
 
-        // Calculate Expenses by Payment Method
-        const expensesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(amount), 0) as total
-            FROM expenses
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
+        const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+        const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0; // 5% of profit
 
-        const totalProfit = salesData.total_sales - salesData.total_cost;
-        const wage = totalProfit > 0 ? (totalProfit * 0.05) : 0; // 5% of profit
+        // QA-CAJA-04: arqueo desde la única fuente de verdad (misma cifra que
+        // /api/sessions/available-cash, /metrics y el envío a revisión).
+        const cash = computeSessionCash(session);
+        const cashSales = cash.cash_sales;
+        const transferSales = cash.transfer_sales;
+        const cashExpenses = cash.cash_expenses;
+        const transferExpenses = cash.transfer_expenses;
+        const totalInjections = cash.injections;
+        const finalCash = cash.available;
+        const finalTransfer = cash.transfer_available;
 
-        // SES-02/03: liquidación de salario en el cierre (opcional, solo cierre directo)
-        const { wage_withdrawal } = req.body || {};
-        const wantWageWithdrawal = !!wage_withdrawal;
-        let wageSettled = 0;   // pagado desde el efectivo de esta sesión
-        let wageDeferred = 0;  // diferido a caja central (queda pendiente como hoy)
-        let wagePaymentId = null;
-
-        // Calculate final cash to deliver
-        // Efectivo en ventas - Gastos en efectivo
-        // Los pagos mixtos se distribuyen por importe real, no por el método principal.
-        const paymentTotals = db.prepare(`
-            SELECT
-                COALESCE(SUM(cash_amount), 0) AS cash_total,
-                COALESCE(SUM(transfer_amount), 0) AS transfer_total
-            FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-        const transferSales = paymentTotals.transfer_total || 0;
-        const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-        const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
-        
-        // Injections (aportes al turno, separados de ventas)
-        const injectionsData = db.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM cash_injections WHERE session_id = ?").get(session.id);
-        const totalInjections = injectionsData.total || 0;
-
-        // Devoluciones en efectivo (dinero ya devuelto al cliente, resta de la caja)
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-
-        // Compras de divisas del turno (dinero MN entregado a cambio de divisas)
-        const cashCurrencyPurchases = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
-
-        // finalCash = Fondo inicial + Inyecciones + Ventas efectivo - Gastos efectivo - Devoluciones - Compras de divisas
-        // (consistente con GET /api/sessions/available-cash)
-        const finalCash = (session.initial_cash || 0) + totalInjections + cashSales - cashExpenses - cashReturns - cashCurrencyPurchases;
-        const finalTransfer = transferSales - transferExpenses;
+        // QA-CAJA-04: un efectivo negativo no se puede "ocultar" entregando cero.
+        // El cierre ordinario se bloquea; con register_deficit:true se asienta el déficit
+        // explícitamente en las notas y en la respuesta (queda auditable).
+        if (finalCash < 0 && !registerDeficit) {
+            return res.status(409).json({
+                error: `El efectivo calculado es negativo (${finalCash.toFixed(2)}). Regulariza la caja o registra el déficit explícitamente (register_deficit: true).`,
+                deficit: Math.abs(finalCash),
+                calculated_cash: finalCash
+            });
+        }
 
         // SES-02: si pidió liquidar el salario, validar contra el efectivo disponible (server-side, nunca confiar en el cliente)
         // Salario liquidable = salario de esta sesión + acumulado pendiente de sesiones previas ya cerradas/aprobadas
+        const { wage_withdrawal } = req.body || {};
+        const wantWageWithdrawal = !!wage_withdrawal;
         const prevPending = db.prepare(`
             SELECT COALESCE(SUM(wage_amount), 0) as total
             FROM sales_sessions
             WHERE user_id = ? AND id != ? AND status = 'closed'
                 AND wage_payment_id IS NULL
         `).get(userId, session.id).total || 0;
-        const withdrawableWage = wage + Math.max(0, prevPending);
+        const withdrawableWage = r2(wage + Math.max(0, prevPending));
 
+        // QA-CAJA-04: la liquidación se CALCULA acá y se ESCRIBE dentro de la transacción del
+        // cierre. Antes escribía antes del UPDATE de la sesión, así que un fallo posterior
+        // dejaba pagos de salario registrados sin cierre (o al revés).
+        let wageSettled = 0;   // pagado desde el efectivo de esta sesión
+        let wageDeferred = 0;  // diferido a caja central (queda pendiente como hoy)
+        let wagePaymentId = null;
+        let settledPrev = [];
+        let currentSettled = 0;
+        let prevUnpaid = [];
         if (wantWageWithdrawal && withdrawableWage > 0) {
             // Nunca liquidar más que el efectivo disponible en caja
             const availableForWage = Math.max(0, finalCash);
             const settleTarget = Math.min(withdrawableWage, availableForWage);
-
-            const userRow = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
 
             // QA-T19 (2026-12-01): antes el cierre liquidaba el salario ACUMULADO (sesiones
             // previas + actual) en UN solo wage_payment atado a la sesion que cierra. Las
             // sesiones previas quedaban con wage_payment_id NULL, asi que su salario seguia
             // contando como "pendiente" para siempre (riesgo de pago doble y arqueo inflado).
             // Ahora se salda sesion por sesion, de la mas vieja a la mas nueva.
-            const prevUnpaid = db.prepare(`
+            prevUnpaid = db.prepare(`
                 SELECT id, wage_amount FROM sales_sessions
                 WHERE user_id = ? AND id != ? AND status = 'closed'
                   AND wage_payment_id IS NULL AND wage_amount > 0
@@ -2818,65 +2867,126 @@ app.post('/api/sessions/close', async (req, res) => {
             `).all(userId, session.id);
 
             let remainingWage = settleTarget;
-            const settledPrev = [];
             for (const ps of prevUnpaid) {
-                const amt = Math.round((ps.wage_amount || 0) * 100) / 100;
+                const amt = r2(ps.wage_amount || 0);
                 if (amt > 0 && amt <= remainingWage + 0.005) {
-                    remainingWage = Math.round((remainingWage - amt) * 100) / 100;
+                    remainingWage = r2(remainingWage - amt);
                     settledPrev.push({ id: ps.id, amount: amt });
                 }
             }
-            const currentSettled = Math.min(wage, Math.max(0, remainingWage));
-            wageSettled = Math.round((settledPrev.reduce((a, s) => a + s.amount, 0) + currentSettled) * 100) / 100;
-            wageDeferred = Math.round((withdrawableWage - wageSettled) * 100) / 100;
+            currentSettled = Math.min(wage, Math.max(0, remainingWage));
+            wageSettled = r2(settledPrev.reduce((a, s) => a + s.amount, 0) + currentSettled);
+            wageDeferred = r2(withdrawableWage - wageSettled);
+        }
 
-            const insPaid = db.prepare(`
-                INSERT INTO wage_payments (user_id, session_id, amount, paid_at, paid_by, notes, paid_from_session)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            `);
-            const markPaid = db.prepare(`UPDATE wage_payments SET payment_method = 'cash', status = 'paid', source = 'session_close' WHERE id = ?`);
-            const linkSession = db.prepare('UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?');
+        // Calculate ACCUMULATED WAGE (all unpaid sessions) BEFORE updating this session
+        const accumulatedWages = db.prepare(`
+            SELECT 
+                COALESCE(SUM(wage_amount), 0) as total_pending_wage,
+                COUNT(*) as pending_sessions
+            FROM sales_sessions 
+            WHERE user_id = ?
+                AND (status = 'closed' OR status = 'pending_review')
+                AND wage_payment_id IS NULL
+                AND wage_amount > 0
+        `).get(userId);
 
-            // 1) Saldo de sesiones anteriores incluido en esta liquidacion
-            for (const ps of settledPrev) {
-                try {
+        // KANB-F: el efectivo total es calculado y JAMÁS editable; la liquidación del salario
+        // es un desglose del destino: se resta de lo que el admin recibe, no del total en caja.
+        // QA-CAJA-03/04 (auditoría ChatGPT): una sola fuente de verdad para el reparto del cajón.
+        // Orden obligatorio: primero sale el salario liquidado, después la entrega (redondeada a
+        // centenas) y el remanente se deriva de lo que sobra. Así nunca puede aparecer más dinero
+        // repartido que el efectivo calculado, y el redondeo no se come plata.
+        const declaredLeftover = declaredLeftoverInput != null && declaredLeftoverInput > 0 ? declaredLeftoverInput : 0;
+        const cashAfterWage = r2(Math.max(0, finalCash - wageSettled));
+        let deliveredCash;
+        if (declaredLeftover > 0) {
+            const desiredLeftover = Math.min(declaredLeftover, cashAfterWage);
+            deliveredCash = r2(Math.max(0, cashAfterWage - desiredLeftover));
+        } else if (requestedDelivery != null) {
+            deliveredCash = r2(Math.min(requestedDelivery, cashAfterWage));
+        } else {
+            deliveredCash = cashAfterWage;
+        }
+
+        // SES-04: el redondeo a centenas aplica al importe que se entrega, pero NUNCA puede
+        // asentar más dinero del que existe en el cajón (auditoría: 60 en caja asentaba 100).
+        // Si el redondeo excede el efectivo disponible, se entrega el efectivo exacto.
+        const roundedCash = r2(Math.min(roundToHundreds(deliveredCash), cashAfterWage));
+        const roundingAdjustment = r2(roundedCash - deliveredCash);
+        // El remanente SIEMPRE se deriva del importe ya redondeado: el remanente declarado es una
+        // intención, no un dato contable. Cuadre exigido: salario + entregado + remanente = efectivo.
+        const leftoverFinal = r2(Math.max(0, finalCash - wageSettled - roundedCash));
+        const deficit = finalCash < 0 ? r2(Math.abs(finalCash)) : 0;
+        const notesFinal = deficit > 0
+            ? `${notes ? String(notes).trim() + ' ' : ''}[Déficit de caja registrado: $${deficit.toFixed(2)}]`
+            : (notes || '');
+
+        // FASE A: settlement automático de la ENTREGA de efectivo kiosco→caja por divisa.
+        // La sesión vive en una sede (inventory_id) que pertenece a un negocio (inventories.business);
+        // alm (Almacén MCH) → MCH, alm_mr (Almacén M&R) → M&R. El settlement source='auto' es el
+        // movimiento REAL; NO es doble contabilización (no se suma como ingreso extra: ya está en
+        // ventas del período).
+        const sessionInv = db.prepare('SELECT business FROM inventories WHERE id = ?')
+            .get(session.inventory_id || '');
+        const sessionBusiness = sessionInv?.business || businessOfInventory(session.inventory_id);
+        const autoDeliveries = [];
+
+        // QA-CAJA-04 (auditoría ChatGPT): TODO el cierre —liquidación de salario, asiento de
+        // entrega y UPDATE de la sesión— ocurre en UNA transacción. Antes, si algo fallaba
+        // después de insertar el salario, quedaba un pago registrado sin cierre (o al revés).
+        const closeTx = db.transaction(() => {
+            if (wantWageWithdrawal && (wageSettled > 0 || wageDeferred > 0)) {
+                const userRow = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
+                const insPaid = db.prepare(`
+                    INSERT INTO wage_payments (user_id, session_id, amount, paid_at, paid_by, notes, paid_from_session)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                `);
+                const markPaid = db.prepare(`UPDATE wage_payments SET payment_method = 'cash', status = 'paid', source = 'session_close' WHERE id = ?`);
+                const linkSession = db.prepare('UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?');
+
+                // 1) Saldo de sesiones anteriores incluido en esta liquidación
+                for (const ps of settledPrev) {
                     const insP = insPaid.run(userId, ps.id, ps.amount, sessionTime, req.user.id,
                         `Liquidado en cierre de sesion #${session.id} (saldo de sesion #${ps.id})`, session.id);
                     markPaid.run(insP.lastInsertRowid);
                     linkSession.run(insP.lastInsertRowid, ps.id);
-                } catch (wErr) {
-                    logError("Wage settlement insert (prev session)", wErr, { userId, session_id: ps.id, amount: ps.amount });
-                    throw wErr;
                 }
-            }
 
-            // 2) Salario de la sesion que se cierra
-            if (currentSettled > 0) {
-                // Nota: insert en dos pasos (insert + update) - con el INSERT de 10 columnas
-                // better-sqlite3 v12 disparo SQLITE_CONSTRAINT_FOREIGNKEY de forma espuria.
-                try {
+                // 2) Salario de la sesión que se cierra (insert + update en dos pasos: con el
+                // INSERT de 10 columnas, better-sqlite3 v12 disparaba un FK espurio).
+                if (currentSettled > 0) {
                     const insW = insPaid.run(userId, session.id, currentSettled, sessionTime, req.user.id,
                         `Liquidado en cierre de sesion #${session.id}`, session.id);
                     markPaid.run(insW.lastInsertRowid);
                     wagePaymentId = insW.lastInsertRowid;
-                } catch (wErr) {
-                    logError("Wage settlement insert", wErr, { userId, session_id: session.id, wageSettled: currentSettled });
-                    throw wErr;
+                    linkSession.run(wagePaymentId, session.id);
                 }
-            }
-            if (wageDeferred > 0) {
-                // Diferido a caja central: queda pendiente de pago como hoy
-                const insD = db.prepare(`
+                // QA-SAL-02 (auditoría ChatGPT): la deuda diferida conserva SIEMPRE su sesión de
+                // origen. Antes se creaba un único pago pendiente atado a la sesión que cierra
+                // mientras las sesiones anteriores seguían sin vincular: su salario se podía
+                // reclamar otra vez (duplicación). Ahora cada sesión impaga recibe su propio
+                // pago pendiente y queda ligada a él, así que /api/wages/request la rechaza.
+                const insPending = db.prepare(`
                     INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status, source)
                     VALUES (?, ?, ?, 'cash', 'pending', 'session_close')
-                `).run(userId, session.id, wageDeferred);
-                wagePaymentId = wagePaymentId || insD.lastInsertRowid;
-            }
-            if (wagePaymentId) {
-                linkSession.run(wagePaymentId, session.id);
-            }
-            if (wageSettled > 0 || wageDeferred > 0) {
-                // Notificar a admins
+                `);
+                for (const ps of prevUnpaid) {
+                    if (settledPrev.some(s => s.id === ps.id)) continue;
+                    const amount = r2(ps.wage_amount || 0);
+                    if (amount <= 0) continue;
+                    const insD = insPending.run(userId, ps.id, amount);
+                    linkSession.run(insD.lastInsertRowid, ps.id);
+                }
+                const deferredCurrent = r2(Math.max(0, wage - currentSettled));
+                if (deferredCurrent > 0) {
+                    const insC = insPending.run(userId, session.id, deferredCurrent);
+                    if (!wagePaymentId) {
+                        wagePaymentId = insC.lastInsertRowid;
+                        linkSession.run(wagePaymentId, session.id);
+                    }
+                }
+
                 const adminsW = db.prepare("SELECT id FROM users WHERE role = 'admin' OR role = 'owner'").all();
                 const insNotif = db.prepare(`
                     INSERT INTO notifications (user_id, type, title, message, data)
@@ -2895,93 +3005,57 @@ app.post('/api/sessions/close', async (req, res) => {
                         JSON.stringify({ session_id: session.id, settled: wageSettled, deferred: wageDeferred, wage_payment_id: wagePaymentId, settled_previous_sessions: settledPrev }));
                 }
             }
-        }
 
-        // Calculate ACCUMULATED WAGE (all unpaid sessions) BEFORE updating this session
-        const accumulatedWages = db.prepare(`
-            SELECT 
-                COALESCE(SUM(wage_amount), 0) as total_pending_wage,
-                COUNT(*) as pending_sessions
-            FROM sales_sessions 
-            WHERE user_id = ?
-                AND (status = 'closed' OR status = 'pending_review')
-                AND wage_payment_id IS NULL
-                AND wage_amount > 0
-        `).get(userId);
+            // QA-T19 (2026-12-01): el asiento de entrega kiosco→caja registraba deliveredCash
+            // (antes del redondeo) mientras la sesión guardaba rounded_cash: la caja central
+            // quedaba descuadrada por el ajuste. Se asienta el efectivo REALMENTE entregado.
+            if (roundedCash > 0) {
+                db.prepare(`
+                    INSERT INTO cash_deliveries (date, business, currency, amount, note, source, session_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'auto', ?, ?)
+                `).run(sessionTime, sessionBusiness, 'mn', roundedCash,
+                    `Settlement automático cierre sesión #${session.id} (efectivo entregado kiosco→caja)`,
+                    String(session.id), sessionTime);
+                autoDeliveries.push({ currency: 'mn', amount: roundedCash });
+            }
+            // Nota: las transferencias del cierre van a la bolsa 'transfer' del negocio (no son
+            // entrega física de caja); el flujo del cierre no maneja efectivo USD, por eso solo 'mn'.
 
-        // KANB-F: el efectivo total es calculado y JAMÁS editable; la liquidación del salario
-        // es un desglose del destino: se resta de lo que el admin recibe, no del total en caja.
-        // Base de entrega según destino elegido (el total de caja es calculado, no editable);
-        // la liquidación del salario se descuenta acá, en el servidor, del efectivo a entregar.
-        const deliveredBase = (leftover_cash != null && leftover_cash > 0) ? Math.max(0, finalCash - leftover_cash) : (cash_delivered != null ? cash_delivered : finalCash);
-        const deliveredCash = Math.max(0, deliveredBase - wageSettled);
-
-        // SES-04: redondeo del pago final a centenas (±$50). El total de caja queda histórico;
-        // el ajuste es un desglose del destino: si termina en <50 se redondea hacia abajo (el
-        // vendedor absorbe la diferencia como propina/diferencia de caja); si termina en >=50,
-        // hacia arriba (el admin pone la diferencia).
-        const roundedCash = Math.round(deliveredCash / 100) * 100;
-        const roundingAdjustment = roundedCash - deliveredCash;
-
-        // FASE A: settlement automático de la ENTREGA de efectivo kiosco→caja por divisa.
-        // La sesión vive en una sede (inventory_id) que pertenece a un negocio (inventories.business);
-        // alm (Almacén MCH) → MCH, alm_mr (Almacén M&R) → M&R. El settlement source='auto' es el
-        // movimiento REAL; NO es doble contabilización (no se suma como ingreso extra: ya está en
-        // ventas del período).
-        const sessionInv = db.prepare('SELECT business FROM inventories WHERE id = ?')
-            .get(session.inventory_id || '');
-        const sessionBusiness = sessionInv?.business || businessOfInventory(session.inventory_id);
-        const insDeliveryAuto = db.prepare(`
-            INSERT INTO cash_deliveries (date, business, currency, amount, note, source, session_id, created_at)
-            VALUES (?, ?, ?, ?, ?, 'auto', ?, ?)
-        `);
-        const autoDeliveries = [];
-        // QA-T19 (2026-12-01): el asiento de entrega kiosco->caja registraba deliveredCash (antes
-        // del redondeo a centenas) mientras la sesion guardaba rounded_cash: la caja central
-        // quedaba descuadrada por el ajuste. Se asienta el efectivo REALMENTE entregado.
-        const settledDeliveryCash = roundedCash > 0 ? roundedCash : deliveredCash;
-        if (settledDeliveryCash > 0) {
-            insDeliveryAuto.run(sessionTime, sessionBusiness, 'mn', settledDeliveryCash,
-                `Settlement automático cierre sesión #${session.id} (efectivo entregado kiosco→caja)`,
-                String(session.id), sessionTime);
-            autoDeliveries.push({ currency: 'mn', amount: settledDeliveryCash });
-        }
-        // Nota: las transferencias del cierre van a la bolsa 'transfer' del negocio (no son entrega
-        // física de caja); el flujo del cierre no maneja efectivo USD, por eso solo se registra 'mn'.
-
-        db.prepare(`
-            UPDATE sales_sessions
-            SET end_time = ?,
-                declared_cash = ?,
-                total_sales = ?,
-                total_cost = ?,
-                total_profit = ?,
-                wage_amount = ?,
-                status = 'closed',
-                notes = ?,
-                leftover_cash = ?,
-                cash_delivered = ?,
-                wage_settled = ?,
-                wage_deferred = ?,
-                rounded_cash = ?,
-                rounding_adjustment = ?
-            WHERE id = ?
-        `).run(
-            sessionTime,
-            declared_cash || 0,
-            salesData.total_sales,
-            salesData.total_cost,
-            totalProfit,
-            wage,
-            notes || '',
-            leftover_cash || 0,
-            deliveredCash,
-            wageSettled,
-            wageDeferred,
-            roundedCash,
-            roundingAdjustment,
-            session.id
-        );
+            db.prepare(`
+                UPDATE sales_sessions
+                SET end_time = ?,
+                    declared_cash = ?,
+                    total_sales = ?,
+                    total_cost = ?,
+                    total_profit = ?,
+                    wage_amount = ?,
+                    status = 'closed',
+                    notes = ?,
+                    leftover_cash = ?,
+                    cash_delivered = ?,
+                    wage_settled = ?,
+                    wage_deferred = ?,
+                    rounded_cash = ?,
+                    rounding_adjustment = ?
+                WHERE id = ?
+            `).run(
+                sessionTime,
+                declaredCash ?? 0,
+                salesData.total_sales,
+                salesData.total_cost,
+                totalProfit,
+                wage,
+                notesFinal,
+                leftoverFinal,
+                roundedCash,
+                wageSettled,
+                wageDeferred,
+                roundedCash,
+                roundingAdjustment,
+                session.id
+            );
+        });
+        closeTx();
 
         res.json({ 
             success: true, 
@@ -2996,12 +3070,14 @@ app.post('/api/sessions/close', async (req, res) => {
             },
             // QA-T19: arqueo explicito - lo contado por el cajero contra lo calculado por el sistema
             arqueo: {
-                declared_cash: declared_cash != null && declared_cash !== '' ? Number(declared_cash) : null,
+                declared_cash: declaredCash,
                 calculated_cash: finalCash,
-                difference: (declared_cash != null && declared_cash !== '') ? Math.round((Number(declared_cash) - finalCash) * 100) / 100 : null,
+                difference: declaredCash != null ? r2(declaredCash - finalCash) : null,
                 wage_settled: wageSettled,
+                wage_deferred: wageDeferred,
                 cash_delivered: roundedCash,
-                leftover_cash: leftover_cash || 0
+                leftover_cash: leftoverFinal,
+                deficit
             },
             business_settlement: {
                 business: sessionBusiness,
@@ -3040,22 +3116,22 @@ app.post('/api/sessions/close', async (req, res) => {
                     cash: finalCash,
                     transfer: finalTransfer,
                     total: finalCash + finalTransfer,
-                    leftover_cash: leftover_cash || 0,
-                    cash_delivered: cash_delivered || Math.max(0, finalCash - (leftover_cash || 0))
+                    leftover_cash: leftoverFinal,
+                    cash_delivered: roundedCash
                 }
             }
         });
 
     } catch (e) {
         logError("Close Session", e);
-        res.status(500).json({ error: e.message });
+        res.status(e.status || 500).json({ error: e.message });
     }
 });
 
 // Send Session for Review (Seller)
 app.post('/api/sessions/send-for-review', async (req, res) => {
     try {
-        const { declared_cash, notes, date } = req.body;
+        const { notes, date } = req.body;
         const reviewTime = await nowIso(date);
         const userId = req.user.id;
         const username = req.user.username || 'Vendedor';
@@ -3063,22 +3139,15 @@ app.post('/api/sessions/send-for-review', async (req, res) => {
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
+        // QA-CAJA-04: validación monetaria antes de escribir.
+        const declaredCash = parseMoney(req.body.declared_cash, 'declared_cash');
+
         // Calculate Sales Totals
         const salesData = db.prepare(`
             SELECT 
                 COALESCE((SELECT SUM(total) FROM sales WHERE session_id = ?), 0) as total_sales,
                 COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
             `).get(session.id, session.id);
-
-        // Calculate Sales by Payment Method
-        const salesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(total), 0) as total
-            FROM sales
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
 
         // Calculate Expenses Totals
         const expensesData = db.prepare(`
@@ -3088,36 +3157,18 @@ app.post('/api/sessions/send-for-review', async (req, res) => {
             WHERE session_id = ?
         `).get(session.id);
 
-        // Calculate Expenses by Payment Method
-        const expensesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(amount), 0) as total
-            FROM expenses
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
+        const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+        const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
 
-        const totalProfit = salesData.total_sales - salesData.total_cost;
-        const wage = totalProfit > 0 ? (totalProfit * 0.05) : 0;
-
-        // Los pagos mixtos se distribuyen por importe real, no por el método principal.
-        const paymentTotals = db.prepare(`
-            SELECT
-                COALESCE(SUM(cash_amount), 0) AS cash_total,
-                COALESCE(SUM(transfer_amount), 0) AS transfer_total
-            FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-        const transferSales = paymentTotals.transfer_total || 0;
-        const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-        const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
-
-        // Devoluciones en efectivo (dinero ya devuelto al cliente, resta de la caja)
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-
-        const finalCash = cashSales - cashExpenses - cashReturns;
-        const finalTransfer = transferSales - transferExpenses;
+        // QA-CAJA-04: arqueo desde la única fuente de verdad. El envío a revisión debe dar
+        // EXACTAMENTE lo mismo que el modal del POS (available-cash) y que el cierre.
+        const cash = computeSessionCash(session);
+        const cashSales = cash.cash_sales;
+        const transferSales = cash.transfer_sales;
+        const cashExpenses = cash.cash_expenses;
+        const transferExpenses = cash.transfer_expenses;
+        const finalCash = cash.available;
+        const finalTransfer = cash.transfer_available;
 
         // Calculate ACCUMULATED WAGE (all unpaid sessions) BEFORE updating this session
         const accumulatedWages = db.prepare(`
@@ -3145,7 +3196,7 @@ app.post('/api/sessions/send-for-review', async (req, res) => {
             WHERE id = ?
         `).run(
             reviewTime,
-            declared_cash || 0,
+            declaredCash ?? 0,
             salesData.total_sales,
             salesData.total_cost,
             totalProfit,
@@ -3213,7 +3264,7 @@ app.post('/api/sessions/send-for-review', async (req, res) => {
 
     } catch (e) {
         logError("Send Session for Review", e);
-        res.status(500).json({ error: e.message });
+        res.status(e.status || 500).json({ error: e.message });
     }
 });
 
@@ -3324,16 +3375,37 @@ app.post('/api/wages/request', (req, res) => {
             return res.status(400).json({ error: "El salario de esta sesión ya fue solicitado." });
         }
 
-        // Create payment request
-        const result = db.prepare(`
-            INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status)
-            VALUES (?, ?, ?, ?, 'pending')
-        `).run(userId, session_id, amount || session.wage_amount, payment_method || 'cash');
+        // QA-SAL-01 (auditoría ChatGPT): el monto NO lo decide el cliente. Se usa el salario
+        // persistido de la sesión (importe pendiente exacto). El redondeo a centenas del salario
+        // es una política que se resuelve en el módulo 3, no en este parche de seguridad.
+        const requestedAmount = parseMoney(amount, 'amount');
+        const maxWage = r2(session.wage_amount || 0);
+        const payableAmount = maxWage;
+        if (requestedAmount != null && requestedAmount > maxWage + 0.005) {
+            return res.status(400).json({
+                error: `El monto solicitado ($${requestedAmount.toFixed(2)}) supera el salario pendiente ($${maxWage.toFixed(2)}).`,
+                max_wage: maxWage,
+                payable_amount: payableAmount
+            });
+        }
+        // QA-SAL-02: una sesión no puede tener dos solicitudes (aunque el vínculo se haya perdido).
+        const pendingDup = db.prepare("SELECT id FROM wage_payments WHERE session_id = ? AND status = 'pending'").get(session_id);
+        if (pendingDup) {
+            return res.status(400).json({ error: "El salario de esta sesión ya tiene una solicitud pendiente.", wage_payment_id: pendingDup.id });
+        }
+        const method = payment_method === 'transfer' ? 'transfer' : 'cash';
 
-        // Link payment to session
-        db.prepare(`
-            UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?
-        `).run(result.lastInsertRowid, session_id);
+        // Create payment request + link, atomically.
+        const requestTx = db.transaction(() => {
+            const result = db.prepare(`
+                INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status)
+                VALUES (?, ?, ?, ?, 'pending')
+            `).run(userId, session_id, payableAmount, method);
+            db.prepare(`UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?`)
+                .run(result.lastInsertRowid, session_id);
+            return result.lastInsertRowid;
+        });
+        const paymentId = requestTx();
 
         // Create notification for admins
         const user = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
@@ -3348,12 +3420,12 @@ app.post('/api/wages/request', (req, res) => {
             insertNotification.run(
                 admin.id,
                 'Solicitud de pago de salario',
-                `${user?.username || 'Vendedor'} solicita pago de $${(amount || session.wage_amount).toFixed(2)}`,
+                `${user?.username || 'Vendedor'} solicita pago de $${payableAmount.toFixed(2)}`,
                 JSON.stringify({ 
-                    wage_payment_id: result.lastInsertRowid,
+                    wage_payment_id: paymentId,
                     session_id: session_id,
                     seller_id: userId,
-                    amount: amount || session.wage_amount
+                    amount: payableAmount
                 })
             );
         }
@@ -3361,12 +3433,13 @@ app.post('/api/wages/request', (req, res) => {
         res.json({ 
             success: true, 
             message: 'Solicitud de pago enviada',
-            wage_payment_id: result.lastInsertRowid
+            wage_payment_id: paymentId,
+            amount: payableAmount
         });
 
     } catch (e) {
         logError("Request Wage Payment", e);
-        res.status(500).json({ error: e.message });
+        res.status(e.status || 500).json({ error: e.message });
     }
 });
 
@@ -3898,58 +3971,30 @@ app.get('/api/sessions/metrics', (req, res) => {
             WHERE session_id = ?
         `).get(session.id);
 
-        // Calculate Expenses by Payment Method
-        const expensesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(amount), 0) as total
-            FROM expenses
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
-
         // Current session calculations
-        const totalProfit = salesData.total_sales - salesData.total_cost;
-        const currentWage = totalProfit > 0 ? (totalProfit * 0.05) : 0;
+        const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+        const currentWage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
 
-        // Los pagos mixtos se distribuyen por importe real, no por el método principal.
-        const paymentTotals = db.prepare(`
-            SELECT
-                COALESCE(SUM(cash_amount), 0) AS cash_total,
-                COALESCE(SUM(transfer_amount), 0) AS transfer_total
-            FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-        const transferSales = paymentTotals.transfer_total || 0;
+        // QA-CAJA-04: arqueo desde la única fuente de verdad (computeSessionCash).
+        const cash = computeSessionCash(session);
+        const cashSales = cash.cash_sales;
+        const transferSales = cash.transfer_sales;
         // QA-T6 (2026-12-01): 'other' sumaba el total de las ventas mixtas COMPLETO, cuando su
         // parte en efectivo/transferencia ya está contada en cashSales/transferSales: la suma
         // cash+transfer+other daba 15600 sobre un total real de 9600. Ahora es el residual no
         // atribuible (total - desglose) para que cash + transfer + other == total.
-        const otherSales = Math.max(0, Math.round((
-            (salesData.total_sales || 0) - (cashSales || 0) - (transferSales || 0)
-        ) * 100) / 100);
-        // QA-T9 (2026-12-01): los gastos MIXTOS quedaban fuera de ambas columnas (se agrupaba
-        // por payment_method exacto) mientras sí sumaban a total_expenses: el POS mostraba
-        // $600 de gasto pero solo restaba $400 del efectivo. Ahora se parte por desglose real.
-        const expSplit = db.prepare(`
-            SELECT
-                COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)), 0) AS cash,
-                COALESCE(SUM(COALESCE(amount_transfer, CASE WHEN payment_method = 'transfer' THEN amount ELSE 0 END)), 0) AS transfer
-            FROM expenses WHERE session_id = ?
-        `).get(session.id) || { cash: 0, transfer: 0 };
-        const cashExpenses = expSplit.cash || 0;
-        const transferExpenses = expSplit.transfer || 0;
-
-        // Devoluciones en efectivo (dinero ya devuelto al cliente, resta de la caja)
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
+        const otherSales = Math.max(0, r2((salesData.total_sales || 0) - (cashSales || 0) - (transferSales || 0)));
+        // QA-T9 (2026-12-01): los gastos MIXTOS quedaban fuera de ambas columnas.
+        const cashExpenses = cash.cash_expenses;
+        const transferExpenses = cash.transfer_expenses;
 
         // KANB-F: Inyecciones de efectivo durante el turno
-        const metricsInjections = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(session.id)?.t || 0;
-        const cashCurrencyPurchasesMetrics = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
+        const metricsInjections = cash.injections;
+        const cashCurrencyPurchasesMetrics = cash.currency_purchases;
 
         // Efectivo disponible en caja = fondo inicial + inyecciones + ventas - gastos - devoluciones - divisas
-        const finalCash = (session.initial_cash || 0) + metricsInjections + cashSales - cashExpenses - cashReturns - cashCurrencyPurchasesMetrics;
-        const finalTransfer = transferSales - transferExpenses;
+        const finalCash = cash.available;
+        const finalTransfer = cash.transfer_available;
 
         // Calculate ACCUMULATED WAGE (all unpaid sessions)
         const accumulatedWages = db.prepare(`
@@ -4046,6 +4091,11 @@ app.post('/api/expenses', (req, res) => {
         if (method === 'mixed') {
             cashPart = parseFloat(amount_cash) || 0;
             transferPart = parseFloat(amount_transfer) || 0;
+            if (cashPart < 0 || transferPart < 0) {
+                // QA-CAJA-03 (auditoría ChatGPT, P0): con cash negativo y transferencia mayor
+                // se cumplía la suma y el efectivo disponible SUBÍA. Se rechaza el desglose.
+                return res.status(400).json({ error: "Las porciones del pago mixto no pueden ser negativas." });
+            }
             if (cashPart <= 0 && transferPart <= 0) {
                 return res.status(400).json({ error: "En pago mixto debés indicar el desglose (efectivo y/o transferencia)." });
             }
@@ -4335,38 +4385,16 @@ app.get('/api/sessions/available-cash', authenticate, (req, res) => {
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(req.user.id);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
-        const paymentTotals = db.prepare(`
-            SELECT COALESCE(SUM(cash_amount), 0) AS cash_total FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-
-        const cashExpenses = db.prepare(`
-            SELECT COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)), 0) AS t FROM expenses WHERE session_id = ? AND payment_method IN ('cash','mixed')
-        `).get(session.id).t || 0;
-
-        const cashReturns = db.prepare(`
-                    SELECT COALESCE(SUM(amount_returned), 0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'
-                `).get(session.id)?.t || 0;
-
-                const cashPurchases = db.prepare(`
-                    SELECT COALESCE(SUM(amount_mn), 0) AS t FROM currency_purchases WHERE session_id = ?
-                `).get(session.id)?.t || 0;
-
-                // Inyecciones de efectivo: el admin puede dar más fondo durante el turno (cuentan como ingreso de la sesión)
-                const injections = db.prepare(`
-                    SELECT COALESCE(SUM(amount), 0) AS t FROM cash_injections WHERE session_id = ?
-                `).get(session.id)?.t || 0;
-
-                // Disponible = Fondo inicial + Inyecciones + Ventas efectivo - Gastos - Devoluciones - Compras de divisas
-                const available = (session.initial_cash || 0) + injections + cashSales - cashExpenses - cashReturns - cashPurchases;
-                res.json({ success: true, available, breakdown: {
-                    initial_cash: session.initial_cash || 0,
-                    injections: injections,
-                    cash_sales: cashSales,
-                    cash_expenses: cashExpenses,
-                    cash_returns: cashReturns,
-                    currency_purchases: cashPurchases
-                }});
+        // QA-CAJA-04: arqueo desde la única fuente de verdad (computeSessionCash).
+        const breakdown = computeSessionCash(session);
+        res.json({ success: true, available: breakdown.available, breakdown: {
+            initial_cash: breakdown.initial_cash,
+            injections: breakdown.injections,
+            cash_sales: breakdown.cash_sales,
+            cash_expenses: breakdown.cash_expenses,
+            cash_returns: breakdown.cash_returns,
+            currency_purchases: breakdown.currency_purchases
+        }});
     } catch (e) {
         logError("Available Cash", e);
         res.status(500).json({ error: e.message });
@@ -4378,23 +4406,18 @@ app.post('/api/currency-purchase', authenticate, (req, res) => {
     try {
         const { amount_divisas, cost_per_divisa, currency, payment_method, reason } = req.body;
         const userId = req.user.id;
-        const amountDivisas = parseFloat(amount_divisas) || 0;
-        const unitCost = parseFloat(cost_per_divisa) || 0;
-        if (amountDivisas <= 0 || unitCost <= 0) return res.status(400).json({ error: "Cantidad y costo de la divisa deben ser mayores a 0." });
+        // QA-CAJA-04: validación monetaria previa a cualquier escritura.
+        const amountDivisas = parseMoney(amount_divisas, 'amount_divisas', { required: true });
+        const unitCost = parseMoney(cost_per_divisa, 'cost_per_divisa', { required: true });
+        if (!(amountDivisas > 0) || !(unitCost > 0)) return res.status(400).json({ error: "Cantidad y costo de la divisa deben ser mayores a 0." });
 
-        const totalMn = amountDivisas * unitCost;
+        const totalMn = r2(amountDivisas * unitCost);
 
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
-        // Validate available cash
-        const paymentTotals = db.prepare("SELECT COALESCE(SUM(cash_amount),0) AS t FROM sales WHERE session_id = ?").get(session.id);
-        const cashSales = paymentTotals.t || 0;
-        const cashExpenses = db.prepare("SELECT COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)),0) AS t FROM expenses WHERE session_id = ? AND payment_method IN ('cash','mixed')").get(session.id).t || 0;
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-        const cashPurchases = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
-                const sessionInjections = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(session.id)?.t || 0;
-                const available = (session.initial_cash || 0) + sessionInjections + cashSales - cashExpenses - cashReturns - cashPurchases;
+        // Validate available cash contra el arqueo canónico.
+        const available = computeSessionCash(session).available;
 
         if (totalMn > available) {
             return res.status(400).json({ error: `Efectivo insuficiente. Disponible: $${available.toFixed(2)} MN, la compra requiere $${totalMn.toFixed(2)} MN.` });
@@ -5280,25 +5303,28 @@ app.get('/api/cash-control', authenticate, requireAdmin, (req, res) => {
             ? openSessions.filter(s => inCashScope(s.inventory_id))
             : openSessions;
         const circulating = bizCirculating.map(s => {
-            const inj = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(s.id).t || 0;
-            // QA-05: incluye la parte en efectivo de las ventas mixtas (antes se omitia).
-            const cashSales = db.prepare("SELECT COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE COALESCE(cash_amount, 0) END),0) AS t FROM sales WHERE session_id = ? AND payment_method IN ('cash','mixed')").get(s.id).t || 0;
-            const exp = db.prepare("SELECT COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)),0) AS t FROM expenses WHERE session_id = ? AND payment_method IN ('cash','mixed')").get(s.id).t || 0;
-            const ret = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(s.id).t || 0;
-            const cp = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(s.id).t || 0;
+            // QA-CAJA-10 (auditoría ChatGPT): esta copia manual del arqueo era la última que
+            // quedaba fuera de computeSessionCash(). Ahora el efectivo circulante sale de la
+            // MISMA función canónica que el cierre, la compra de divisas y el envío a revisión.
+            const full = db.prepare("SELECT * FROM sales_sessions WHERE id = ?").get(s.id);
+            const c = computeSessionCash(full);
             return {
                 session_id: s.id,
                 user_id: s.user_id,
                 inventory_id: s.inventory_id,
                 start_time: s.start_time,
-                circulating_cash: (s.initial_cash || 0) + inj + cashSales - exp - ret - cp
+                circulating_cash: r2(c.available)
             };
         });
 
         // Totales consolidados
+        // QA-CAJA-05 (auditoría ChatGPT): el resumen legacy omitía las compras de divisas en los
+        // egresos, así que su closing_balance no coincidía con la bolsa mn (diferencia medida:
+        // $1.750). Se restan igual que en computeBags.
+        const totalCurrencyPurchasesMn = (currencyPurchases || []).reduce((a, c) => a + (Number(c.mn_spent) || 0), 0);
         const totalIncomeCash = (sales.cash || 0) + (injections.total || 0);
-        const totalExpenseCash = (expenses.cash || 0) + (returnsCash.cash || 0);
-        const closingBalance = openingBalance + totalIncomeCash - totalExpenseCash;
+        const totalExpenseCash = (expenses.cash || 0) + (returnsCash.cash || 0) + totalCurrencyPurchasesMn;
+        const closingBalance = r2(openingBalance + totalIncomeCash - totalExpenseCash);
 
         // Control Definitivo: breakdown por bolsas de moneda (auto-herencia del mes anterior).
         // Para range=month, las bolsas cubren el mes calendario completo (hasta ahora si es el mes en curso);
@@ -5406,7 +5432,7 @@ app.get('/api/cash-control', authenticate, requireAdmin, (req, res) => {
                 range: range || 'month',
                 start: startIso,
                 end: endIso,
-                label: range === 'today' ? 'Hoy' : range === 'week' ? 'Esta semana' : range === 'year' ? 'Este año' : range === 'custom' ? 'Personalizado' : 'Mes en curso'
+                label: range === 'today' ? 'Hoy' : range === 'week' ? 'Esta semana' : range === 'year' ? 'Este año' : range === 'custom' ? 'Personalizado' : range === 'all' ? 'Todo el histórico' : range === 'last_month' ? 'Mes anterior' : 'Mes en curso'
             },
             bags,
             opening_balance: openingBalance,
@@ -10643,25 +10669,13 @@ function autoCloseMidnightSessions() {
                        COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
             `).get(session.id, session.id);
 
-            const paymentTotals = db.prepare(`
-                SELECT COALESCE(SUM(cash_amount), 0) AS cash_total,
-                       COALESCE(SUM(transfer_amount), 0) AS transfer_total
-                FROM sales WHERE session_id = ?
-            `).get(session.id);
-            const cashSales = paymentTotals.cash_total || 0;
-            const transferSales = paymentTotals.transfer_total || 0;
+            const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+            const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
 
-            const expensesByMethod = db.prepare(`
-                SELECT payment_method, COALESCE(SUM(amount), 0) as total
-                FROM expenses WHERE session_id = ? GROUP BY payment_method
-            `).all(session.id);
-            const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-            const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
-
-            const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-
-            const totalProfit = salesData.total_sales - salesData.total_cost;
-            const wage = totalProfit > 0 ? (totalProfit * 0.05) : 0;
+            // QA-CAJA-11 (auditoría ChatGPT): el auto-cierre también usa el arqueo canónico.
+            // Antes era el único camino que no llamaba a computeSessionCash(); ahora el efectivo
+            // calculado queda registrado en el arqueo y en la notificación al admin.
+            const sessionCash = computeSessionCash(session);
 
             const seller = db.prepare("SELECT username FROM users WHERE id = ?").get(session.user_id);
             const closeTx = db.transaction(() => {
@@ -10691,6 +10705,9 @@ function autoCloseMidnightSessions() {
                     seller_name: seller?.username || 'Vendedor',
                     total_sales: salesData.total_sales,
                     wage: wage,
+                    calculated_cash: r2(sessionCash.available),
+                    cash_sales: r2(sessionCash.cash_sales),
+                    transfer_sales: r2(sessionCash.transfer_sales),
                     auto_closed: true
                 });
                 const insertNotification = db.prepare(`
@@ -13541,8 +13558,18 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
 });
 
 // Health check endpoint
+// QA-CAJA-12 (auditoría ChatGPT): cuando corre en sandbox el health declara QUÉ base está
+// sirviendo. Sin esto, un servidor viejo en el mismo puerto pasaba el chequeo y las pruebas
+// corrían contra otra cosa. En producción la respuesta no cambia.
 app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+    const payload = { status: 'ok', timestamp: new Date().toISOString() };
+    if (process.env.MCH_QA_SANDBOX === '1') {
+        payload.sandbox = true;
+        payload.db_path = dbPath;
+        payload.pid = process.pid;
+        payload.run_id = process.env.MCH_QA_RUN_ID || null;
+    }
+    res.json(payload);
 });
 
 // Serve static frontend in both Production and Local Network mode

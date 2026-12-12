@@ -1,0 +1,1356 @@
+ChatGPT said:
+Auditoría técnica — Caja · PR #1 · Revisión 5
+
+Repositorio: yoelbritomachado/miss-chulerias-crm
+Rama: entrega/01-caja-p0
+Commit base: f328db0da06a41b408136d5c0d85ac76b17170d1
+Alcance: árbol local sin publicar.
+
+REQUEST_CHANGES
+
+Dictamen técnico del parche local
+
+Autorizar fusión
+
+NO
+
+Autorizar publicación como entrega validada
+
+NO, todavía
+
+Cerrar el hallazgo QA-CAJA-09
+
+NO
+
+Progreso respecto a la revisión 4
+
+Favorable, pero incompleto
+
+He revisado el informe y el diff adjunto. La ronda corrige problemas reales de arquitectura, contabilidad y aislamiento de pruebas. Sin embargo, permanecen defectos funcionales y metodológicos que impiden considerarla validada.
+
+Las referencias de línea que utilizo corresponden a la numeración de destino del diff, es decir, al árbol local modificado, no a las líneas del documento adjunto.
+
+Esta es una auditoría estática del parche. No he ejecutado las suites, inspeccionado directamente las bases de datos ni modificado el repositorio. La evidencia de ejecución es la declarada en el informe. 
+caja_estado_y_diff_f328db0.txt
+
+A. Caso 9 — opening_anchor y closing_is_estimate
+
+Veredicto: corrección parcial. QA-CAJA-09 permanece abierto.
+
+La incorporación de ambos campos es una decisión arquitectónica correcta. El problema es que la implementación confunde la existencia de una referencia histórica con la existencia de un saldo contable verificable.
+
+A.1 — Un ajuste de cero no equivale a ausencia de ancla
+
+Archivo: server/routes_cash_ledger.js:279–284
+
+
+P1 · Bloqueante
+
+La condición empleada es:
+
+JavaScript
+has_override: openingDelta !== 0
+
+Esto comprueba el valor numérico del ajuste, no su existencia.
+
+Si el propietario confirma expresamente un saldo inicial cuyo ajuste necesario es cero, el sistema no reconocerá esa confirmación como un ancla explícita.
+
+Debe distinguirse entre:
+
+No existe ajuste registrado.
+
+Existe ajuste registrado con valor cero.
+
+Existe ajuste registrado con valor distinto de cero.
+
+La existencia debe determinarse mediante el registro persistido, independientemente de su importe.
+
+A.2 — La primera sesión no constituye una conciliación contable
+
+Archivo: server/routes_cash_ledger.js:121–126, 284
+
+
+P1 · Bloqueante
+
+La expresión:
+
+JavaScript
+closing_is_estimate: bag === 'mn'
+    ? !(openingDelta !== 0 || firstSession)
+    : false
+
+considera no estimado cualquier cierre que disponga de una sesión histórica anterior.
+
+Pero una sesión anterior no garantiza que:
+
+El fondo inicial fuera confirmado.
+
+El historial de movimientos esté completo.
+
+No existan discrepancias históricas.
+
+Todas las sedes estén correctamente representadas.
+
+El saldo haya sido conciliado contra efectivo real.
+
+Incluso un initial_cash nulo se convierte en cero mediante COALESCE, perdiendo la distinción entre un importe desconocido y un cero válido.
+
+La primera sesión puede servir como ancla inferida, pero no automáticamente como ancla verificada.
+
+caja_estado_y_diff_f328db0.txt
+caja_estado_y_diff_f328db0.txt
+
+A.3 — Las bolsas distintas de MN se declaran no estimadas sin justificación
+
+Archivo: server/routes_cash_ledger.js:280–284
+
+Para transferencias, USD y EUR, el código devuelve source: 'derived' y closing_is_estimate: false.
+
+Que un saldo sea calculado a partir de movimientos históricos no demuestra que sea exacto. Esta garantía debe evaluarse individualmente para cada bolsa.
+
+A.4 — Falta trazabilidad del ancla
+
+Archivo: server/routes_cash_ledger.js:123–125, 279–283
+
+La consulta recupera únicamente initial_cash. No conserva el identificador ni la fecha de la sesión utilizada como referencia.
+
+Propongo el siguiente contrato mínimo de respuesta, como diseño de corrección, no como código ya implementado:
+
+JSON
+{
+  "opening_anchor": {
+    "source": "first_session",
+    "quality": "inferred",
+    "reference_id": 123,
+    "reference_at": "2026-10-01T09:00:00Z",
+    "initial_cash": 5000,
+    "has_override": false,
+    "override_amount": null
+  },
+  "closing_is_estimate": true,
+  "estimate_reason": "opening_not_reconciled"
+}
+
+Tipo de ancla
+
+	
+
+Calidad
+
+	
+
+Cierre estimado
+
+
+
+
+Confirmación explícita y válida
+
+	
+
+Verificada
+
+	
+
+No, si los movimientos están completos
+
+
+
+
+Primera sesión histórica
+
+	
+
+Inferida
+
+	
+
+Sí
+
+
+
+
+Historial derivado sin conciliación
+
+	
+
+Inferida
+
+	
+
+Sí
+
+
+
+
+Sin referencia
+
+	
+
+Desconocida
+
+	
+
+Sí
+
+A.5 — Pruebas obligatorias para cerrar el caso 9
+
+Caso
+
+	
+
+Resultado exigido
+
+
+
+
+Sin sesión anterior ni ajuste
+
+	
+
+Estimado
+
+
+
+
+Ajuste explícito de cero
+
+	
+
+Reconocer el ajuste
+
+
+
+
+Ajuste explícito no nulo
+
+	
+
+Identificar su procedencia
+
+
+
+
+Primera sesión sin conciliación
+
+	
+
+Estimado
+
+
+
+
+Fondo inicial desconocido
+
+	
+
+No confundirlo con cero
+
+
+
+
+Primera sesión dentro del mes
+
+	
+
+Contabilizar su fondo sin duplicarlo
+
+
+
+
+Varias sedes con fondos diferentes
+
+	
+
+Representar correctamente cada fondo
+
+
+
+
+USD, EUR o transferencias sin conciliación
+
+	
+
+Estimado
+
+No exijo implementar ahora un módulo completo de conciliación bancaria. Sí exijo que el ledger no presente un saldo inferido como un saldo verificado.
+
+B. Riesgos introducidos o no resueltos por esta ronda
+
+Distingo entre regresiones nuevas, defectos anteriores que la corrección no termina de resolver y pruebas insuficientes. No todos tienen la misma gravedad.
+
+B.1 — server/routes_cash_ledger.js
+
+Líneas
+
+	
+
+Severidad
+
+	
+
+Hallazgo
+
+
+
+
+44–50, 171–255
+
+	
+
+P2
+
+	
+
+El intervalo semiabierto funciona para fechas textuales homogéneas en una misma referencia temporal. No normaliza diferencias de zona horaria.
+
+
+
+
+75–78
+
+	
+
+Correcto
+
+	
+
+Incorpora las ventas mixtas al saldo histórico.
+
+
+
+
+102
+
+	
+
+Correcto
+
+	
+
+Excluye devoluciones no aprobadas del saldo histórico.
+
+
+
+
+121–126
+
+	
+
+P1
+
+	
+
+Posible omisión del fondo inicial durante el primer mes de actividad.
+
+
+
+
+123–125
+
+	
+
+P1
+
+	
+
+Una única primera sesión no representa necesariamente el fondo inicial de varias sedes.
+
+
+
+
+245–255
+
+	
+
+P1
+
+	
+
+El filtro salarial utiliza la sede actual del usuario, no la sede histórica de la sesión.
+
+
+
+
+279–284
+
+	
+
+P1
+
+	
+
+Clasificación incorrecta de la calidad del ancla contable, descrita en A.
+
+Hallazgo importante: QA-CAJA-08 sigue incompleto.
+
+Se añade correctamente:
+
+SQL
+LEFT JOIN sales_sessions ss ON ss.id = wp.session_id
+
+Pero el filtro realmente aplicado es:
+
+SQL
+COALESCE(u.inventory_id, '') IN (...)
+
+La consulta incorpora la sesión, pero no utiliza su sede para atribuir el movimiento.
+
+Esto genera un problema concreto:
+
+Si la política contable es atribuir el salario a su sesión de origen, la corrección mínima sería:
+
+JavaScript
+const wageOriginF = hasInv
+    ? ` AND COALESCE(ss.inventory_id, u.inventory_id, '') IN (${invPh})`
+    : '';
+
+Si la política es atribuirlo a la caja que efectivamente desembolsa el dinero, se necesita un identificador persistido de esa caja. No debe deducirse de la ubicación actual del vendedor.
+
+También debe verificarse que los salarios pagados antes del período se descuenten del saldo inicial con el mismo criterio. El contexto omitido entre los hunks no permite certificarlo.
+
+caja_estado_y_diff_f328db0.txt
+B.2 — server/index.js
+P1 — Deuda salarial diferida: corrección incompleta
+
+Líneas 2862–2865, 2973–2986, 3390–3394.
+
+La solución de crear un pago pendiente por cada sesión de origen es considerablemente mejor que acumular todas las deudas en la sesión actual.
+
+Sin embargo, detecto los siguientes riesgos:
+
+Problema
+
+	
+
+Evaluación
+
+
+
+
+Sesiones anteriores seleccionadas por usuario
+
+	
+
+No se observa filtro por sede en el fragmento visible.
+
+
+
+
+Pago pendiente existente sin vínculo
+
+	
+
+El endpoint de solicitud lo comprueba, pero el nuevo bucle de diferimiento no lo comprueba explícitamente.
+
+
+
+
+Liquidación parcial
+
+	
+
+Si es posible pagar parcialmente una sesión anterior, se corre el riesgo de diferir su importe completo.
+
+
+
+
+Pago actual parcialmente liquidado
+
+	
+
+Puede crearse un segundo registro pendiente sin que wage_payment_id apunte a él.
+
+
+
+
+Deuda histórica ya duplicada
+
+	
+
+El parche no demuestra que detecte registros inconsistentes anteriores.
+
+En particular, este código requiere una prueba adversarial:
+
+JavaScript
+for (const ps of prevUnpaid) {
+    if (settledPrev.some(s => s.id === ps.id)) continue;
+    const amount = r2(ps.wage_amount || 0);
+    if (amount <= 0) continue;
+    const insD = insPending.run(userId, ps.id, amount);
+    linkSession.run(insD.lastInsertRowid, ps.id);
+}
+
+La exclusión mediante settledPrev es suficiente únicamente si el algoritmo garantiza que las sesiones anteriores se liquidan íntegramente o no se liquidan en absoluto. El diff no muestra el algoritmo completo para certificarlo.
+
+Exijo el siguiente invariante:
+
+Salario devengado
+=
+Salario pagado
++
+Salario pendiente
+Salario devengado=Salario pagado+Salario pendiente
+
+Debe cumplirse por sesión, no solamente sobre la suma global.
+
+caja_estado_y_diff_f328db0.txt
+P2 — Eliminación del redondeo salarial
+
+Líneas 3377–3382.
+
+Apruebo el cambio:
+
+JavaScript
+const payableAmount = maxWage;
+
+El servidor no debe inventar una política de redondeo que todavía no ha sido aprobada.
+
+Sin embargo, la prueba utiliza un salario de 100, que no discrimina entre el comportamiento anterior y el nuevo.
+
+Debe probarse con importes como 123.47 y 175.50.
+
+QA-CAJA-10 — Arqueo canónico
+
+Líneas 5305–5315.
+
+Cambio favorable. Eliminar la duplicación de lógica contable es correcto.
+
+Riesgo menor: se introduce una consulta adicional por sesión para recuperar su registro completo. Conviene evitar ese patrón si la consulta original puede obtener directamente todos los campos necesarios.
+
+No lo considero bloqueante.
+
+P1 — Auto-cierre de medianoche
+
+Líneas 10674–10677 y 10704–10709.
+
+El parche llama a computeSessionCash() y añade los valores calculados al objeto que precede a la inserción de la notificación.
+
+Lo que no demuestra es que ese arqueo quede persistido en el registro contable correspondiente al cierre.
+
+Calcular el arqueo, notificarlo y persistirlo son tres operaciones diferentes.
+
+No cerraría QA-CAJA-11 hasta comprobar que:
+
+El auto-cierre persiste el arqueo correcto.
+
+El cierre manual y el automático aplican la misma lógica contable.
+
+El efectivo no se contabiliza dos veces.
+
+No se inventa una entrega física de efectivo que nadie realizó.
+
+caja_estado_y_diff_f328db0.txt
+QA-CAJA-12 — Identidad del servidor
+
+Líneas 13560–13571.
+
+Apruebo la ampliación de /api/health, condicionada al modo sandbox.
+
+La respuesta normal de producción conserva su estructura anterior. Debe garantizarse que MCH_QA_SANDBOX=1 nunca esté habilitado en producción, pues expondría la ruta interna de la base y el PID del proceso.
+
+B.3 — qa/run_sandbox_tests.sh
+
+Líneas
+
+	
+
+Severidad
+
+	
+
+Hallazgo
+
+
+
+
+12–15
+
+	
+
+Correcto
+
+	
+
+Elimina la dependencia de una instalación personal de Node.
+
+
+
+
+18–20
+
+	
+
+Correcto
+
+	
+
+Introduce un identificador por ejecución.
+
+
+
+
+32–36
+
+	
+
+P1
+
+	
+
+Comprueba el puerto después del bootstrap.
+
+
+
+
+51–57
+
+	
+
+P2
+
+	
+
+Espera limitada y diagnóstico de arranque mejorados.
+
+
+
+
+61–63
+
+	
+
+P1
+
+	
+
+No verifica exactamente la ruta de la base de datos.
+
+La línea 63 es un bloqueante confirmado:
+
+Bash
+echo "$HEALTH" | grep -qi 'inventory.db'
+
+Aceptaría igualmente:
+
+Plain text
+D:/production/inventory.db
+D:/otro_proyecto/inventory.db
+D:/sandbox_equivocado/inventory.db
+
+El run_id y el indicador sandbox reducen el riesgo, pero no verifican qué archivo está realmente abierto.
+
+Debe parsearse la respuesta como JSON y comprobar estrictamente:
+
+JavaScript
+health.status === 'ok'
+health.sandbox === true
+health.run_id === expectedRunId
+
+Además de comparar la ruta canónica de health.db_path con la ruta canónica del sandbox esperado.
+
+Segundo problema: la comprobación del puerto se encuentra después del bootstrap. Una segunda ejecución podría modificar o recrear el sandbox mientras otro proceso todavía lo está utilizando.
+
+Recomiendo mover las comprobaciones previas al bootstrap e introducir un bloqueo exclusivo o un directorio aislado por run_id.
+
+caja_estado_y_diff_f328db0.txt
+B.4 — qa/sandbox_bootstrap.mjs
+P1 — Comparación de producción con fallo abierto
+
+Líneas 43–50.
+
+JavaScript
+const ok = baseline ? diffs.length === 0 : true;
+
+Si desaparece el archivo de referencia, el chequeo devuelve éxito.
+
+Eso contradice el propósito de QA-CAJA-13.
+
+Estado
+
+	
+
+Comportamiento exigido
+
+
+
+
+Baseline presente e idéntica
+
+	
+
+PASS
+
+
+
+
+Baseline presente con diferencias
+
+	
+
+FAIL
+
+
+
+
+Baseline inexistente
+
+	
+
+FAIL
+
+
+
+
+Baseline inválida
+
+	
+
+FAIL
+
+
+
+
+Baseline de otra ejecución
+
+	
+
+FAIL
+
+La comprobación debe operar bajo una política fail-closed.
+
+P1 — Los conteos no prueban integridad de los datos
+
+Líneas 35–50 y 105–109.
+
+Comparar únicamente el número de registros puede detectar inserciones o eliminaciones, pero no modificaciones de contenido.
+
+Por ejemplo:
+
+Antes de las pruebas
+$50,000
+
+10 registros
+
+Después de las pruebas
+$20,000
+
+10 registros
+
+Resultado del comparador actual
+
+PASS
+
+Integridad real
+
+ALTERADA
+
+La baseline debe incluir una huella determinista del contenido de las tablas relevantes, no únicamente sus conteos. También debe quedar asociada al run_id y a la identidad de la base examinada.
+
+QA-CAJA-14 — Copia consistente mediante backup
+
+Líneas 58–65.
+
+Apruebo el cambio a:
+
+JavaScript
+await srcDb.backup(DST);
+
+Es técnicamente superior a copiar directamente el archivo principal de una base SQLite en WAL.
+
+Como mejora menor, conviene cerrar srcDb mediante finally si falla el backup.
+
+caja_estado_y_diff_f328db0.txt
+B.5 — qa/test_caja_p0_cierre.mjs
+
+Los casos 11 y 12 son avances relevantes. Sin embargo, sus aserciones aún permiten falsos positivos.
+
+Líneas
+
+	
+
+Hallazgo
+
+	
+
+Corrección
+
+
+
+
+196
+
+	
+
+Salario de 100 no discrimina el cambio de redondeo.
+
+	
+
+Usar valores no redondos.
+
+
+
+
+205–213
+
+	
+
+Se abre una conexión de escritura y se instala un trigger.
+
+	
+
+Verificar identidad del sandbox antes de escribir.
+
+
+
+
+227
+
+	
+
+Se acepta cualquier HTTP igual o superior a 400.
+
+	
+
+Exigir 500 y evidencia del fallo provocado.
+
+
+
+
+223–231
+
+	
+
+Se recuperan campos que después no se comprueban.
+
+	
+
+Verificar también cash_delivered y wage_payment_id respecto al estado previo.
+
+
+
+
+233–237
+
+	
+
+El reintento comprueba el pago, pero no explícitamente todos los efectos del cierre.
+
+	
+
+Verificar sesión cerrada, pago correcto y entrega única.
+
+
+
+
+275–279
+
+	
+
+No se comprueba explícitamente el vínculo ni el estado pendiente de la sesión B.
+
+	
+
+Añadir las dos aserciones.
+
+
+
+
+281–283
+
+	
+
+Solo se intenta reclamar nuevamente la sesión A.
+
+	
+
+Repetir también con B.
+
+Caso 13 adicional obligatorio: liquidación parcial.
+
+Con una deuda anterior de 100 y un salario nuevo de 50, probar disponibilidades diferentes:
+
+Efectivo disponible
+
+	
+
+Deuda total
+
+	
+
+Pagado*
+
+	
+
+Pendiente*
+
+
+
+
+0
+
+	
+
+150
+
+	
+
+0
+
+	
+
+150
+
+
+
+
+50
+
+	
+
+150
+
+	
+
+50
+
+	
+
+100
+
+
+
+
+100
+
+	
+
+150
+
+	
+
+100
+
+	
+
+50
+
+
+
+
+125
+
+	
+
+150
+
+	
+
+125
+
+	
+
+25
+
+
+
+
+150
+
+	
+
+150
+
+	
+
+150
+
+	
+
+0
+
+*Resultados esperados si la política permite pagos parciales. Si solo admite liquidaciones completas, los importes deben ajustarse a esa política, manteniendo siempre el invariante contable.
+
+Añadir también un caso con deuda pendiente preexistente cuyo wage_payment_id se haya perdido.
+
+caja_estado_y_diff_f328db0.txt
+B.6 — .gitignore
+
+Líneas 81–82.
+
+gitignore
+# Sandbox de pruebas de caja (nunca se versiona)
+.qa_sandbox/
+
+APROBADO. No detecto regresiones funcionales.
+
+Debe verificarse que no existan archivos previamente rastreados dentro de ese directorio. .gitignore no elimina automáticamente archivos que Git ya controla.
+
+C. Mensaje de commit y condiciones de publicación
+
+El último veredicto conocido para f328db0 sigue siendo REQUEST_CHANGES. Las modificaciones locales no alteran por sí mismas ese estado.
+
+Mensaje de commit recomendado
+
+Este mensaje describe el parche actual sin atribuirle una aprobación que todavía no tiene:
+
+Writing
+
+fix(caja): corregir ledger, arqueo salarial y aislamiento de QA
+
+Aplicar intervalos mensuales semiabiertos al ledger.
+
+Restringir las sesiones de referencia del saldo inicial al período histórico.
+
+Incorporar ventas mixtas y devoluciones aprobadas al saldo histórico.
+
+Introducir metadatos de procedencia del saldo inicial.
+
+Aplicar filtros de sede a los movimientos salariales.
+
+Centralizar el cálculo del efectivo circulante.
+
+Incorporar el arqueo canónico al flujo de auto-cierre.
+
+Registrar deudas salariales pendientes por sesión de origen.
+
+Eliminar el redondeo salarial no aprobado.
+
+Reforzar la identificación del servidor sandbox.
+
+Crear copias SQLite consistentes mediante backup.
+
+Automatizar la comparación de conteos de producción.
+
+Añadir pruebas de rollback y duplicación de deuda salarial.
+
+Base auditada: f328db0.
+
+Validación preliminar realizada en D:\mch_crm_full.
+Pendiente de validación integral sobre el clon de entrega.
+Persisten observaciones de auditoría que deben resolverse.
+
+PR #1: REQUEST_CHANGES.
+Sin autorización de merge ni despliegue.
+
+Este mensaje es válido como descripción de un commit intermedio. No lo utilizaría todavía para anunciar una entrega final corregida.
+
+Qué NO se debe afirmar
+
+Afirmación
+
+	
+
+Motivo
+
+
+
+
+«Todos los hallazgos de la revisión 4 están cerrados»
+
+	
+
+No es cierto.
+
+
+
+
+«Caja P0 aprobada»
+
+	
+
+No existe aprobación.
+
+
+
+
+«El ledger es completamente auditable»
+
+	
+
+QA-CAJA-09 sigue abierto.
+
+
+
+
+«No existe posibilidad de doble pago»
+
+	
+
+Faltan escenarios adversariales.
+
+
+
+
+«La producción permaneció íntegra»
+
+	
+
+Los conteos no prueban integridad completa.
+
+
+
+
+«Las tres suites pasaron sobre el clon de entrega»
+
+	
+
+Se ejecutaron en otro repositorio.
+
+
+
+
+«El auto-cierre ha sido completamente validado»
+
+	
+
+Falta demostrar la persistencia contable.
+
+
+
+
+«Listo para merge»
+
+	
+
+Expresamente no autorizado.
+
+D. Diferencia entre Control-Negocios y miss-chulerias-crm
+
+Exijo volver a ejecutar las tres suites completas sobre el clon de entrega antes de publicar una corrección como validada. Sin excepciones.
+
+Comparar las líneas agregadas no equivale a comparar el comportamiento del sistema.
+
+Dos repositorios pueden contener exactamente las mismas correcciones y producir resultados diferentes debido a diferencias en las funciones preexistentes, dependencias, migraciones, esquemas SQLite, configuración del entorno o código de las propias pruebas.
+
+Además, ya se conoce una diferencia efectiva: el runner que pasó las pruebas verifica la ruta exacta de la base, mientras que el runner del clon de entrega solo busca inventory.db.
+
+Por tanto, la versión probada no es exactamente la versión que se pretende entregar. 
+caja_estado_y_diff_f328db0.txt
+
+D.1 — Protocolo obligatorio de validación
+Checklist de autorización de entrega
+0/12
+
+Identidad del repositorio
+
+Confirmar rama entrega/01-caja-p0 y base f328db0.
+
+Correcciones bloqueantes
+
+Resolver los hallazgos P1 de esta revisión.
+
+Integridad del parche
+
+Ejecutar git diff --check y revisar todos los archivos afectados.
+
+Entorno reproducible
+
+Registrar versión de Node, dependencias y esquema de la base.
+
+Protección de producción
+
+Baseline válida, sandbox independiente y ruta canónica comprobada.
+
+Suite 1
+
+test_caja_arqueo_review.mjs
+
+Suite 2
+
+test_caja_p0_cierre.mjs
+
+Suite 3
+
+test_caja_ledger_periodo.mjs
+
+Pruebas adversariales
+
+Ancla cero, cambio de sede, pagos parciales y deuda huérfana.
+
+Comparación final
+
+Comprobar integridad de datos de producción.
+
+Congelación de evidencia
+
+Registrar run_id, log, hashes y código de salida.
+
+Publicación
+
+Commit y push de exactamente el árbol que superó las pruebas.
+Copiar estado de validación
+Dictamen consolidado por hallazgo
+
+Hallazgo
+
+	
+
+Estado técnico
+
+
+
+
+QA-CAJA-06
+
+	
+
+Corrección aceptable
+
+
+
+
+QA-CAJA-07
+
+	
+
+Parcial
+
+
+
+
+QA-CAJA-08
+
+	
+
+Abierto
+
+
+
+
+QA-CAJA-09
+
+	
+
+Abierto
+
+
+
+
+QA-CAJA-10
+
+	
+
+Corrección aceptable
+
+
+
+
+QA-CAJA-11
+
+	
+
+Persistencia no demostrada
+
+
+
+
+QA-CAJA-12
+
+	
+
+Corrección aceptable
+
+
+
+
+QA-CAJA-13
+
+	
+
+Abierto
+
+
+
+
+QA-CAJA-14
+
+	
+
+Corrección aceptable
+
+
+
+
+QA-CAJA-15
+
+	
+
+Corrección aceptable
+
+
+
+
+QA-CAJA-16
+
+	
+
+Abierto
+
+
+
+
+QA-SAL-01
+
+	
+
+Código aceptable
+
+
+
+
+QA-SAL-02
+
+	
+
+Parcial
+
+
+
+
+Caso 11
+
+	
+
+Reforzar aserciones
+
+
+
+
+Caso 12
+
+	
+
+Ampliar cobertura
+
+La clasificación corresponde exclusivamente a la revisión estática. Incluso las correcciones aceptables quedan pendientes de validación ejecutable en el repositorio de entrega.
+Orden de ejecución para el equipo
+
+No repetir las correcciones aceptadas. Concentrar la siguiente ronda exclusivamente en:
+
+Resolver la semántica del ancla contable.
+
+Corregir la imputación salarial entre sedes.
+
+Garantizar la conservación de deuda salarial ante liquidaciones parciales.
+
+Demostrar la persistencia del arqueo de medianoche.
+
+Endurecer el aislamiento y la baseline del sandbox.
+
+Completar las pruebas adversariales.
+
+Ejecutar las tres suites sobre el clon definitivo.
+
+No autorizo ampliar el alcance hacia otros módulos, rediseñar Caja, modificar producción ni introducir nuevas políticas salariales.
+
+La dirección general del parche es buena. No considero necesario revertirlo ni empezar de nuevo. Pero en un módulo que administra dinero, una batería verde no es suficiente cuando las propias aserciones permiten resultados contablemente incorrectos.
+
+DICTAMEN FINAL: REQUEST_CHANGES.
+
+MERGE_AUTHORIZED = false
+DEPLOY_AUTHORIZED = false
+DELIVERY_VALIDATED = false
+
+No he realizado ningún commit, push, merge ni modificación de archivos del proyecto.
+

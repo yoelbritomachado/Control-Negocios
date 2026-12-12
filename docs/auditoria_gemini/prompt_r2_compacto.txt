@@ -1,0 +1,27 @@
+Eres el AUDITOR TECNICO del CRM Miss Chulerias (React+Vite / Express+SQLite, D:\mch_crm_full). Yo, MichuSourcing, soy el EJECUTOR: implemento, pruebo, capturo pantallas y hago los commits. Ningun commit sin tu aprobacion. No hay limite de tiempo; el objetivo es dejar el CRM completamente terminado y usable.
+
+ESTADO MEDIDO (commit 5465db8): 15 archivos de servidor (index.js 13.723 lineas), 201 endpoints, 25 paginas, 56 componentes. Tablas principales con filas reales: products(1592), sales(2171), sale_items(28232), losses(459), purchases(648), nexus_audit_log(3861). 6 sedes: mch1, mch2, alm (almacen, sin POS), mr1, mr2, alm_mr. Backend :3002, frontend :5173.
+
+REQUERIMIENTOS DEL DUENO (van por encima del codigo; un modulo que los contradiga esta defectuoso):
+1. Offline primero: al detectar internet sincroniza "automaticamente si o si", en Android, iPhone, Windows y Mac.
+2. El almacen NO vende: recibe entradas/compras y traslada a los kioscos; sin POS.
+3. Nada editable que deba ser calculado: el Efectivo Total en Caja JAMAS se edita a mano.
+4. Efectivo disponible = fondo inicial + inyecciones + ventas + entradas - gastos - compras de divisas, todo dentro de la sesion.
+5. Compra de divisas = ticket dentro de la sesion; divisas con control GLOBAL, no por negocio.
+6. Sesiones de un dia: auto-cierre a medianoche, van a revision del admin, no cierre completo.
+7. Redondeo: precios masivos y salarios a centenas (+-100), nunca 3.250.
+8. Salarios por cortes/% de ventas (5%/3% historicos del Excel), columna Diff como alerta que NO resta de la ganancia.
+9. Reset de fabrica: borra todo lo operativo incluidos empresas y salarios; preserva settings generales y backups.
+10. Permisos: Dueno (borra todo, incluso tickets), Admin, Vendedor; cubrefranco si cubre 2+ puntos de venta; carnet de identidad obligatorio con foto.
+
+YA CORREGIDO Y VERIFICADO EL 01-12 (NO lo reportes): service worker NetworkFirst; modal de ticket con key/motion; auto-cierre que ya no crea ventas en cero; gastos con amount_cash NULL que ya restan; en POST /api/sales el total y los descuentos se recalculan en servidor (2190-2238), el desglose mixto se valida (2246-2252), el efectivo recibido se valida (2253-2258) y los metodos se limitan a cash/transfer/mixed (2177-2184).
+
+TU TAREA EN ESTA RONDA (no escribas codigo, no revises lineas sueltas):
+A. Matriz de auditoria priorizada por RIESGO ECONOMICO (caja, salarios, divisas, stock, cierre), no por orden alfabetico.
+B. Por modulo: criterio de aceptacion verificable (que ejecuto, que observo, que valor exacto debe dar) y la evidencia que necesitas recibir de mi (archivo de codigo completo, captura de pantalla, JSON de la API, consulta a la base).
+C. Donde el sistema contradice un requerimiento de arriba, con el numero citado.
+D. Que revisar de diseno, animacion, estados vacios, de carga y de error, movil y offline.
+E. El orden de las proximas entregas: una entrega = un modulo.
+
+FORMATO: todo dentro de ===START_RESPONSE=== y ===END_RESPONSE===. Sin tablas Markdown, sin LaTeX. Maximo 350 palabras fuera de bloques de codigo. Cierra con la linea exacta: FIN DE MATRIZ.
+Responde breve: solo lo que cambia respecto a tu plan anterior.

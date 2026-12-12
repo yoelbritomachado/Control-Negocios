@@ -1,0 +1,391 @@
+===============================================================================
+ENTREGA 01 — LINEA BASE DE AUDITORIA DEL CRM MISS CHULERIAS
+Proyecto: D:\mch_crm_full  |  Commit de referencia: 5465db8 (rama main)
+Emisor: MichuSourcing (ejecutor). Auditor: Gemini.
+Fecha: 02/12/2026
+===============================================================================
+
+## 0. QUE ES ESTE DOCUMENTO
+
+No es codigo. Es la linea base medida del sistema contra la cual se va a auditar
+modulo por modulo. Todo lo que sigue fue extraido del repositorio en el commit
+indicado, no de memoria ni de suposicion. Sirve para que el auditor decida el
+ORDEN de la auditoria y pida despues, por modulo, el codigo y las capturas que
+necesite.
+
+## 1. ROLES DEL CICLO
+
+- Dueno / decision final: Yoe.
+- Auditor tecnico (inteligencia y criterio): Gemini, en su modelo y nivel de
+  esfuerzo mas alto. Detecta defectos, define criterios de aceptacion y aprueba.
+- Ejecutor (mano de obra): MichuSourcing. Implementa en local, prueba, captura
+  pantallas, entrega codigo y hace los commits. Rectifica siempre contra Gemini.
+
+## 2. STACK Y SUPERFICIE
+
+- Backend: Node/Express, puerto 3002, SQLite server/inventory.db (better-sqlite3).
+- Frontend: React + Vite + Tailwind, puerto 5173 (acceso por Tailscale).
+- 15 archivos de servidor, 201 endpoints HTTP, 25 paginas, 56 componentes.
+- NLedger de efectivo por empresa y moneda (cash_company_ledger_*).
+
+## 3. ARCHIVOS DE SERVIDOR (lineas reales)
+
+- server/index.js                              13723 lineas
+- server/entry_docs.js                          1217 lineas
+- server/routes_admin_period.js                  507 lineas
+- server/cash_company_ledger_service.js          426 lineas
+- server/routes_cash_company_ledger.js           385 lineas
+- server/routes_banker.js                        319 lineas
+- server/cash_fx_service.js                      310 lineas
+- server/routes_bonuses.js                       275 lineas
+- server/routes_prices_bulk.js                   271 lineas
+- server/routes_cash_ledger.js                   255 lineas
+- server/cash_company_ledger_schema.js           220 lineas
+- server/import_legacy_entradas.js               143 lineas
+- server/company_bridge.js                       103 lineas
+- server/check_db.js                              40 lineas
+- server/setup_test_entradas2.js                  14 lineas
+
+## 4. ENDPOINTS (201, extraidos del codigo)
+
+GET     /api/entry-docs                                [entry_docs.js]
+POST    /api/entry-docs                                [entry_docs.js]
+GET     /api/entry-docs/:id                            [entry_docs.js]
+PATCH   /api/entry-docs/:id                            [entry_docs.js]
+DELETE  /api/entry-docs/:id                            [entry_docs.js]
+POST    /api/entry-docs/:id/apply                      [entry_docs.js]
+POST    /api/entry-docs/:id/archive                    [entry_docs.js]
+PUT     /api/entry-docs/:id/items                      [entry_docs.js]
+PATCH   /api/entry-docs/:id/items/:itemId/resolve      [entry_docs.js]
+POST    /api/entry-docs/:id/void                       [entry_docs.js]
+POST    /api/entry-docs/drafts                         [entry_docs.js]
+GET     /                                              [index.js]
+GET     /api/admin/check-mnx                           [index.js]
+GET     /api/admin/check-mnx-old                       [index.js]
+POST    /api/admin/csv-historial/import                [index.js]
+GET     /api/admin/csv-historial/status                [index.js]
+POST    /api/admin/extract-local-mnx                   [index.js]
+POST    /api/admin/migrate-legacy                      [index.js]
+POST    /api/admin/mnx/import-modular                  [index.js]
+GET     /api/admin/mnx/status                          [index.js]
+POST    /api/admin/mnx/upload-inspect                  [index.js]
+POST    /api/admin/upload-mnx                          [index.js]
+POST    /api/admin/upload-mnx-old                      [index.js]
+GET     /api/analysis                                  [index.js]
+GET     /api/analysis/series                           [index.js]
+PATCH   /api/auth/2fa                                  [index.js]
+GET     /api/auth/me                                   [index.js]
+GET     /api/auth/security-config                      [index.js]
+POST    /api/auth/security-config                      [index.js]
+POST    /api/auth/send-otp                             [index.js]
+POST    /api/auth/switch-role                          [index.js]
+POST    /api/auth/verify-otp                           [index.js]
+DELETE  /api/backup/:filename                          [index.js]
+POST    /api/backup/create                             [index.js]
+GET     /api/backup/download/:filename                 [index.js]
+GET     /api/backup/list                               [index.js]
+POST    /api/backup/restore                            [index.js]
+POST    /api/backup/restore/:filename                  [index.js]
+POST    /api/backup/selective-reset                    [index.js]
+GET     /api/backups/last                              [index.js]
+GET     /api/cash-control                              [index.js]
+GET     /api/cash-control/admin-salary                 [index.js]
+PUT     /api/cash-control/admin-salary                 [index.js]
+GET     /api/cash-control/bag-opening-override         [index.js]
+PUT     /api/cash-control/bag-opening-override         [index.js]
+POST    /api/cash-control/physical-count               [index.js]
+GET     /api/cash-control/physical-counts              [index.js]
+POST    /api/cash-deliveries                           [index.js]
+GET     /api/cash-deliveries                           [index.js]
+GET     /api/companies                                 [index.js]
+POST    /api/companies                                 [index.js]
+PUT     /api/companies/:id                             [index.js]
+PUT     /api/companies/:id/logo                        [index.js]
+POST    /api/currency-purchase                         [index.js]
+DELETE  /api/currency-purchases/:id                    [index.js]
+GET     /api/dashboard/stats                           [index.js]
+GET     /api/expense-types                             [index.js]
+POST    /api/expense-types                             [index.js]
+PUT     /api/expense-types/:id                         [index.js]
+DELETE  /api/expense-types/:id                         [index.js]
+POST    /api/expenses                                  [index.js]
+DELETE  /api/expenses/:id                              [index.js]
+POST    /api/external-income                           [index.js]
+POST    /api/factory-reset                             [index.js]
+GET     /api/health                                    [index.js]
+GET     /api/history/currency-purchases                [index.js]
+GET     /api/history/losses                            [index.js]
+GET     /api/history/purchases                         [index.js]
+GET     /api/history/sales                             [index.js]
+DELETE  /api/history/sales/:id                         [index.js]
+PUT     /api/history/sales/:id                         [index.js]
+GET     /api/history/sales/:id/detail                  [index.js]
+DELETE  /api/history/sessions/:id                      [index.js]
+GET     /api/inventories                               [index.js]
+POST    /api/inventories                               [index.js]
+POST    /api/inventory-counts                          [index.js]
+GET     /api/inventory-counts                          [index.js]
+GET     /api/inventory-value                           [index.js]
+POST    /api/inventory/adjustment                      [index.js]
+POST    /api/login                                     [index.js]
+POST    /api/logs                                      [index.js]
+GET     /api/logs                                      [index.js]
+GET     /api/logs/files                                [index.js]
+GET     /api/mermas                                    [index.js]
+POST    /api/mermas                                    [index.js]
+DELETE  /api/mermas/:id                                [index.js]
+GET     /api/nexus/deleted-nodes                       [index.js]
+POST    /api/nexus/deleted-nodes/:id/restore           [index.js]
+GET     /api/nexus/nodes                               [index.js]
+POST    /api/nexus/nodes                               [index.js]
+PATCH   /api/nexus/nodes/:id                           [index.js]
+DELETE  /api/nexus/nodes/:id                           [index.js]
+POST    /api/nexus/nodes/:id/archive                   [index.js]
+POST    /api/nexus/nodes/:id/detach                    [index.js]
+POST    /api/nexus/nodes/:id/restore                   [index.js]
+GET     /api/notifications                             [index.js]
+PUT     /api/notifications/:id/read                    [index.js]
+PUT     /api/notifications/read-all                    [index.js]
+GET     /api/price-changes                             [index.js]
+GET     /api/product-tags                              [index.js]
+POST    /api/product-tags                              [index.js]
+PUT     /api/product-tags/:id                          [index.js]
+DELETE  /api/product-tags/:id                          [index.js]
+GET     /api/products                                  [index.js]
+POST    /api/products                                  [index.js]
+PUT     /api/products/:id                              [index.js]
+DELETE  /api/products/:id                              [index.js]
+PUT     /api/products/:id/tag                          [index.js]
+POST    /api/products/bulk-delete                      [index.js]
+GET     /api/products/sync                             [index.js]
+POST    /api/products/unify                            [index.js]
+GET     /api/purchases                                 [index.js]
+POST    /api/purchases                                 [index.js]
+PUT     /api/purchases/:id                             [index.js]
+GET     /api/purchases/:id                             [index.js]
+DELETE  /api/purchases/:id                             [index.js]
+POST    /api/register                                  [index.js]
+POST    /api/returns                                   [index.js]
+POST    /api/returns/:id/approve                       [index.js]
+POST    /api/returns/:id/reject                        [index.js]
+GET     /api/returns/pending                           [index.js]
+POST    /api/sales                                     [index.js]
+DELETE  /api/sales/:id                                 [index.js]
+POST    /api/sales/qr-import                           [index.js]
+POST    /api/sessions/:id/approve                      [index.js]
+GET     /api/sessions/available-cash                   [index.js]
+GET     /api/sessions/carryover                        [index.js]
+POST    /api/sessions/close                            [index.js]
+GET     /api/sessions/currency-purchases               [index.js]
+POST    /api/sessions/inject-cash                      [index.js]
+GET     /api/sessions/injections                       [index.js]
+DELETE  /api/sessions/injections/:id                   [index.js]
+GET     /api/sessions/metrics                          [index.js]
+POST    /api/sessions/open                             [index.js]
+GET     /api/sessions/pending-count                    [index.js]
+GET     /api/sessions/pending-review                   [index.js]
+POST    /api/sessions/send-for-review                  [index.js]
+GET     /api/sessions/status                           [index.js]
+GET     /api/settings                                  [index.js]
+PUT     /api/settings                                  [index.js]
+GET     /api/time-source                               [index.js]
+PUT     /api/time-source                               [index.js]
+GET     /api/transfers                                 [index.js]
+POST    /api/transfers                                 [index.js]
+GET     /api/transfers/:id                             [index.js]
+PUT     /api/transfers/:id                             [index.js]
+POST    /api/transfers/:id/receive                     [index.js]
+POST    /api/transfers/:id/reject                      [index.js]
+GET     /api/transfers/:id/reversal-check              [index.js]
+POST    /api/transfers/:id/revert                      [index.js]
+POST    /api/transfers/qr-import                       [index.js]
+GET     /api/users                                     [index.js]
+POST    /api/users                                     [index.js]
+GET     /api/users/:id                                 [index.js]
+PATCH   /api/users/:id                                 [index.js]
+DELETE  /api/users/:id                                 [index.js]
+PATCH   /api/users/profile/me                          [index.js]
+POST    /api/users/upload-media                        [index.js]
+POST    /api/wage-requests                             [index.js]
+GET     /api/wage-requests                             [index.js]
+PATCH   /api/wage-requests/:id/review                  [index.js]
+GET     /api/wage-requests/pending-count               [index.js]
+POST    /api/wages/:id/pay                             [index.js]
+GET     /api/wages/diff                                [index.js]
+GET     /api/wages/history                             [index.js]
+GET     /api/wages/my-summary                          [index.js]
+GET     /api/wages/pending                             [index.js]
+POST    /api/wages/request                             [index.js]
+GET     /api/admin-periods                             [routes_admin_period.js]
+POST    /api/admin-periods/:id/pay                     [routes_admin_period.js]
+POST    /api/admin-periods/:id/request-payment         [routes_admin_period.js]
+POST    /api/admin-periods/close                       [routes_admin_period.js]
+GET     /api/admin-periods/overlap-check               [routes_admin_period.js]
+GET     /api/admin-periods/preview                     [routes_admin_period.js]
+GET     /api/admin-periods/rate                        [routes_admin_period.js]
+GET     /api/banker/deliveries                         [routes_banker.js]
+POST    /api/banker/deliveries                         [routes_banker.js]
+POST    /api/banker/returns                            [routes_banker.js]
+GET     /api/banker/summary                            [routes_banker.js]
+POST    /api/bonuses/check                             [routes_bonuses.js]
+GET     /api/bonuses/settings                          [routes_bonuses.js]
+PUT     /api/bonuses/settings                          [routes_bonuses.js]
+GET     /api/bonuses/status                            [routes_bonuses.js]
+POST    /api/cash-company/v1/adjustments               [routes_cash_company_ledger.js]
+GET     /api/cash-company/v1/balances                  [routes_cash_company_ledger.js]
+POST    /api/cash-company/v1/fx-requests               [routes_cash_company_ledger.js]
+GET     /api/cash-company/v1/fx-requests               [routes_cash_company_ledger.js]
+POST    /api/cash-company/v1/fx-requests/:id/approve   [routes_cash_company_ledger.js]
+POST    /api/cash-company/v1/fx-requests/:id/attest    [routes_cash_company_ledger.js]
+GET     /api/cash-company/v1/operations                [routes_cash_company_ledger.js]
+POST    /api/cash-company/v1/operations                [routes_cash_company_ledger.js]
+GET     /api/cash-company/v1/period-summary            [routes_cash_company_ledger.js]
+POST    /api/cash-company/v1/reconciliations           [routes_cash_company_ledger.js]
+POST    /api/cash-company/v1/transfers                 [routes_cash_company_ledger.js]
+GET     /api/cash-control/ledger                       [routes_cash_ledger.js]
+GET     /api/prices/batches                            [routes_prices_bulk.js]
+GET     /api/prices/batches/:batchId                   [routes_prices_bulk.js]
+POST    /api/prices/bulk                               [routes_prices_bulk.js]
+GET     /api/prices/bulk-preview                       [routes_prices_bulk.js]
+GET     /api/prices/categories                         [routes_prices_bulk.js]
+GET     /api/prices/history                            [routes_prices_bulk.js]
+
+## 5. PAGINAS DEL FRONTEND (25)
+
+- client/src/pages/AdminPeriodPage.jsx
+- client/src/pages/AnalysisPage.jsx
+- client/src/pages/BankerCustodyPage.jsx
+- client/src/pages/CashControlPage.jsx
+- client/src/pages/DashboardPage.jsx
+- client/src/pages/EntradasHistorial.jsx
+- client/src/pages/EntradasPage.jsx
+- client/src/pages/EventLogPage.jsx
+- client/src/pages/HistoryCurrencyPage.jsx
+- client/src/pages/HistoryMermasPage.jsx
+- client/src/pages/HistoryPage.jsx
+- client/src/pages/HistoryPurchasesPage.jsx
+- client/src/pages/HistorySalesPage.jsx
+- client/src/pages/HistoryWagesPage.jsx
+- client/src/pages/InventoryPage.jsx
+- client/src/pages/InventoryValuePage.jsx
+- client/src/pages/LegacyHistoryPage.jsx
+- client/src/pages/LoginPage.jsx
+- client/src/pages/MermasPage.jsx
+- client/src/pages/POSPage.jsx
+- client/src/pages/PricesPage.jsx
+- client/src/pages/PurchasesPage.jsx
+- client/src/pages/SettingsPage.jsx
+- client/src/pages/TrasladosPage.jsx
+- client/src/pages/UsersPage.jsx
+
+## 6. COMPONENTES (56)
+
+- AlertModal.jsx | BonusCelebration.jsx | BonusProgress.jsx | BonusSettingsPanel.jsx
+- BurstFeedback.jsx | CartContext.jsx | CartProvider.jsx | CashLedger.jsx
+- ConfirmModal.jsx | ConnectionIndicator.jsx | CreateCompanyForm.jsx | CreateInventoryForm.jsx
+- CurrencyPurchaseModal.jsx | Dashboard.jsx | EnablementGuard.jsx | ExpenseTypesConfig.jsx
+- FactoryResetFlow.jsx | FundsDistribution.jsx | Gallery.jsx | Header.jsx
+- HeaderActionButton.jsx | ImagePickerWithCamera.jsx | InventoryHealth.jsx | InventoryModal.jsx
+- InventorySelector.jsx | MainLayout.jsx | MichuAssistantModal.jsx | MigrationTool.jsx
+- POSLayout.jsx | PaymentModal.jsx | ProductDetailModal.jsx | ProductForm.jsx
+- ProductGrid.jsx | ProductTable.jsx | ProductThumbnail.jsx | ProfileModal.jsx
+- PurchaseSection.jsx | QRGeneratorModal.jsx | QRScanResultModal.jsx | QRScannerModal.jsx
+- ReturnsModule.jsx | SafeImage.jsx | SalesChart.jsx | SearchBar.jsx
+- SearchDropdown.jsx | SessionGuard.jsx | SettingsModal.jsx | Sidebar.jsx
+- Sidebar.jsx.bak_20260922_eventlog | StatCard.jsx | SwipeToConfirm.jsx | TopProductsCard.jsx
+- TransferReversalModal.jsx | UnifiedSyncModal.jsx | WageRequestsPanel.jsx | entradas
+
+## 7. BASE DE DATOS: TABLAS Y FILAS REALES
+
+## Tablas de server/inventory.db (PRAGMA read-only, con filas actuales)
+
+### Núcleo POS/Ventas
+- **products** (1592) — catálogo (POS, inventario, offline cache). **product_images** (0) — galería. **product_inventory** (620) — stock por sede. **inventories** (6: mch1, mch2, alm, mr1, mr2, alm_mr) — sedes con columna business.
+- **sales** (2171, con idempotency_key) + **sale_items** (28232) — POS/ventas. **sales_sessions** (1) — sesiones de caja. **cash_injections** — fondo inicial/inyecciones de sesión.
+
+### Compras/Traslados/Devoluciones/Mermas
+- **purchases** (648) + **purchase_items** (5270) — compras de mercancía. **transfers** (1) + **transfer_items** (2) — traslados entre sedes. **returns** (0) — devoluciones con evidencia (DEV-04/06). **losses** (459) — mermas.
+
+### Entradas (almacén)
+- **entry_docs** (4) + **entry_doc_items** (246) — documentos de entrada, columna source DEFAULT 'legacy' + legacy_ref idempotente.
+
+### Dinero / Cash-control
+- **cash_physical_counts** (columna business) — conteos físicos por bolsa/negocio/moneda. **cash_deliveries** — entregas de efectivo al admin. **external_income** — ingresos externos. **currency_purchases** — compras de divisas (descuentan caja). **expenses** (payment_method, amount_cash, amount_transfer) + **expense_types** (4, seed) — gastos.
+
+### Salarios / Períodos / Banquero / Bonus
+- **wage_payments** (source: 'session_close' | 'admin_period') — pagos de salarios. **wage_requests** — solicitudes de pago del vendedor/admin. **admin_periods** — períodos cerrados del admin (EXCEL-07). **banker_deliveries** — entregas de USD al custodio (EXCEL-10). **bonuses** — bonos gamificados (EXCEL-12).
+
+### Precios / Tags
+- **price_changes** — historial por producto (EXCEL-05). **price_batches** — lotes de aumentos/rebajas masivos (EXCEL-06). **product_tags** (1: 'Misceláneas' seed) + **product_tag_map** — etiquetas (EXCEL-04).
+
+### Sistema / Multi-empresa / Nexus
+- **settings** (7) — RATE_USD_MN, thresholds de bonus, BANKER_THRESHOLD, admin salary, flags (incl. flag once-only que factory-reset no borra). **system_config** (4) — config interna. **companies** (1) — multi-empresa (sin DELETE). **users** (2) — usuarios y roles. **blacklisted_emails** — bloqueo de registros. **notifications** (2) — campanita. **inventory_counts** — conteos de inventario.
+- **nexus_nodes** (12) + **nexus_audit_log** (3861) — canvas Nexus y su auditoría.
+
+Nota: **sales_sessions** guarda sesión activa/histórica; los saldos de bolsas del Control de Efectivo NO tienen tabla propia de saldo — son calculados (ledger routes_cash_ledger.js) con conteos físicos + override auditado.
+
+## 8. REGLAS DE NEGOCIO VERIFICADAS EN CODIGO
+
+## Reglas de negocio hardcodeadas (verificadas en código)
+
+- **Comisión/salario vendedor 5%**: `totalProfit * 0.05` — index.js:2379, 2677, 3467, 9015, 10502. Variante salarios: 5% de VENTAS del corte (no de ganancia) en /api/wages/diff — index.js:3164-3166 `formula = r2v(salesCorte * 0.05)`.
+- **Redondeo a centenas (±50)**: pago final de cierre `roundedCash = Math.round(deliveredCash / 100) * 100` — index.js:2504-2508 (SES-04). Pago admin: `Math.round(amt / 100) * 100` antes de convertir — index.js:4922-4923. Precios bulk: mínimo y múltiplo de 100 — routes_prices_bulk.js:11 `Math.max(100, Math.round(n/100)*100)`.
+- **Tasa USD**: settings `RATE_USD_MN` default 550 — index.js:9226, 9312, seed :10214. Usada en conversión de pagos admin en USD (descuenta de caja USD, no MN) y análisis.
+- **Bonus thresholds (EXCEL-12, routes_bonuses.js:51-54)**: SELLER_BONUS_THRESHOLD=30000 CUP ventas/día → SELLER_BONUS_AMOUNT=1000; ADMIN_BONUS_THRESHOLD=40000 salario acumulado/mes → ADMIN_BONUS_AMOUNT=5000. Configurables en settings; hook post-venta + verificación al abrir app.
+- **BANKER_THRESHOLD** default 1000 (routes_banker.js:91): cuando saldo USD de bolsa ≥ umbral, should_deliver=true y se muestra aviso; entrega solo DUEÑO, transaccional, valida monto ≤ USD disponible.
+- **Medianoche = corte de sesión**: auto-cierre programado — index.js:9070 `new Date(y, m, d+1, 0, 0, 5)` (00:00:05 para no competir con el borde); sesiones abiertas se envían a revisión automática con nota 'Auto-cierre medianoche' (:8987-9053). Regla fijada: la sesión dura menos de un día, nunca más.
+- **Idempotencia de ventas (POS-02)**: columna `sales.idempotency_key` con índice único — index.js:1960, 1969-1971, 2062-2063; POST duplicado falla silenciosamente y devuelve la venta original.
+- **source de wage_payments**: 'session_close' (pago al aprobar cierre, index.js:2447-2458) vs 'admin_period' (pago de período admin, EXCEL-09; usado por overlap-check :4232-4241). Overlap NO bloquea, solo informa (decisión del dueño).
+- **source de entry_docs**: TEXT DEFAULT 'legacy' (entry_docs.js:13); importador idempotente legacy_ref con índice único parcial (import_legacy_entradas.js:59-74).
+- **Business MCH vs M&R (Fase A)**: BUSINESS_VALUES=['MCH','M&R'] — index.js:91. Mapa sede→negocio: mch1/mch2/alm→MCH; mr1/mr2/alm_mr→M&R (:96-98, businessOfInventory :100). Migración idempotente agrega columna business a inventories y cash_physical_counts (default 'MCH') :112-122; sedes M&R auto-insertadas :215-234. Cada bolsa de Control de Efectivo es por negocio+moneda.
+- **Reglas fijas acordadas (MASTER_TASKLIST 'REGLAS DE NEGOCIO FIJAS')**: Efectivo Total en Caja es valor CALCULADO, jamás editable; destino al cerrar es binario (entregar todo al admin O dejar todo de fondo); fondo heredado a próxima apertura de la sede (no reversible); inyecciones y fondo inicial son parte de la caja; sesiones abiertas = dinero circulante NO entra al saldo final hasta cierre+aprobación; compras de divisas descuentan de caja al momento; NO existe DELETE /api/companies (index.js:8756); saldo inicial de bolsa auto-heredado del ledger con ajuste ± solo Dueño (bag-opening-override con set_by/set_at/note).
+- **Roles**: owner (dueño) > admin > seller. checkAdmin/requireAdmin (:373/:387) para gestión; requireEditor (:394) para editor de contenido; requireOwner solo en pago admin-period y entregas al banquero. Seller: ve POS, sus salarios (my-summary), historiales de venta/mermas/traslados; NO ve gestión de usuarios, cierres de período, banquero, salarios ajenos ni divisas.
+
+## Propuesta futura (no vigente)
+
+`docs/CONTROL_EFECTIVO_REPLANTEAMIENTO.md` documenta un rediseño funcional pendiente de revisión y aprobación expresa del dueño. No reemplaza estas reglas verificadas ni autoriza cambios. En particular, la herencia de saldos, el ajuste de apertura actual y los flujos de sesión/compra de divisas siguen siendo el comportamiento documentado hasta una decisión e implementación aprobadas.
+
+## 9. BACKLOG DECLARADO COMO NO IMPLEMENTADO
+
+- DEV-06: auditoría de devoluciones (ticket pendiente en sesión para aprobación/rechazo de Dueño/Admin en arqueo).
+- SES-02: integrar el salario del vendedor al modal de cierre (acumulado + checkbox "Solicitar cobro") — WageRequestsPanel existe pero no está integrado.
+- SES-03: liquidación del salario desde el efectivo del turno (descontar o diferir a caja central).
+- SES-04: redondeo a centenas ±$100 + desglose del pago por administración (en parte ya entró al bloque EXCEL-01, pendiente cerrar).
+- Control de Efectivo definitivo por moneda (MN/USD/EUR/Transferencias con saldos por columna, según el Excel de Yoe) — parcial (Fase A backend hecha, faltan las hojas 2 y 3 del Excel).
+- EXP-01: gastos offline (IndexedDB) y EXP-02: gastos con pago híbrido efectivo/transferencia/mixto.
+- UI-01: indicador móvil de conexión WiFi en el header; UI-02: notificaciones con deep linking.
+- Origen de fecha configurable (server/internet/dispositivo) — en espera de VPS.
+- Segunda parte del backlog EXCEL dictada por audio (Hoja 2 "Control de Efectivo" y Hoja 3 "Resumen y Análisis"): NO implementada aún por decisión expresa de Yoe.
+- Parser de mensajes de WhatsApp de Yaisel (control de efectivo diario): explícitamente pausado — "Lo del parser de mensajes WhatsApp de Yaisel no lo haremos por ahora" (retomable vía mini-app Telegram o /control-efectivo del CRM).
+- Rediseño completo de /análisis con gráficos (boceto aprobado vía Codex): implementación iniciada pero sin cerrar al 13-14/09.
+- Seguridad de los documentos de identidad (DNI/frente/dorso) subidos de usuarios: "eso tenemos que verlo después".
+- Posiciones de nodos del Nexus guardadas por dispositivo (pedido el 28/08, estado no confirmado como terminado).
+- Reproductor/formateador del reporte diario de cierre en Telegram: "la idea que tenía era otra... nada, lo dejamos para después, lo seguimos desarrollando después".
+
+## 10. LO QUE SE PIDE AL AUDITOR EN ESTA ENTREGA
+
+1. Una MATRIZ DE AUDITORIA priorizada por riesgo economico, no por orden
+   alfabetico ni por tamano de archivo. Un error en caja, salarios, divisas,
+   cierre de periodo o stock cuesta dinero real; un margen mal puesto en una
+   tarjeta no.
+2. Para cada modulo de la matriz: criterios de aceptacion verificables (que se
+   ejecuta, que se observa, que valor exacto debe dar) y la evidencia que
+   necesita recibir (codigo del archivo, captura de pantalla, respuesta JSON de
+   la API, tabla de la base).
+3. Los puntos donde el sistema actual CONTRADICE una regla del apartado 8 o del
+   apartado 9. Si un comportamiento y su regla escrita no coinciden, dilo con la
+   regla citada.
+4. Los vacios de diseno y de animacion que se deban revisar aparte del codigo
+   funcional (estados vacios, estados de carga, mensajes de error, feedback de
+   exito, comportamiento movil y offline).
+5. El orden de las entregas siguientes. Cada entrega sera UN modulo, en un solo
+   archivo .txt con rutas exactas, mas las capturas que pidas.
+
+## 11. LIMITES DECLARADOS DEL EJECUTOR
+
+- No se sube nada a Drive que contenga .env, claves, contrasenas ni datos
+  personales de usuarios reales.
+- Las capturas se toman del sistema vivo; los datos de prueba se revierten.
+- Ningun commit se hace sin aprobacion del auditor sobre esa entrega.
+
+=== FIN DE ENTREGA 01 ===

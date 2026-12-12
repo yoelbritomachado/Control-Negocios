@@ -1,0 +1,2 @@
+Analyzing operational risk priorities
+Gemini dijo
