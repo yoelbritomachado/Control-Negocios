@@ -61,17 +61,17 @@ Vara de medición: `docs/auditoria_gemini/requerimientos_yoe.md` (prioridad sobr
 ## Módulo 4 — Stock, Almacén, Traslados, Mermas, Devoluciones, Banquero (PR #4, pendiente)
 
 - [x] POS bloqueado en `alm` (guard `isWarehouseInventory` en `/sessions/open` y `/api/sales`, test 23/23) y `alm_mr`
-- [ ] Entradas, compras, traslados `alm`→kiosco (suma/resta exacta)
-- [ ] Mermas descuentan y revierten al borrar
-- [ ] Devoluciones restauran stock y disminuyen caja
-- [ ] Flujo banquero/custodio (fondo, entregas, devoluciones)
+- [x] Entradas, compras, traslados `alm`→kiosco (suma/resta exacta, 26/26)
+- [x] Mermas descuentan y revierten al borrar (6→5 al crear, 5→6 al borrar)
+- [x] Devoluciones restauran stock y disminuyen caja (evidencia obligatoria)
+- [x] Flujo banquero/custodio (fondo, entregas, devoluciones): privacidad y ciclo del fondo en `qa/test_fondo_ciclo.js` 20/20
 - [ ] PR #4 + aprobación ChatGPT
 
 ## Módulo 5 — Permisos, Usuarios y Reset de Fábrica (PR #5, pendiente)
 
-- [ ] Roles Dueño/Admin/Vendedor sin escalada; cubrefranco ≥2 sedes
-- [ ] Carnet obligatorio con foto
-- [ ] Reset de fábrica en sandbox (preserva settings y backups)
+- [x] Roles Dueño/Admin/Vendedor sin escalada (23/23: vendedor bloqueado en 7 rutas, no se asciende; cubrefranco sigue como etiqueta de Nexus con 2+ sedes)
+- [x] Carnet obligatorio con foto (número y foto exigidos en API y en UsersPage; no se puede borrar la foto)
+- [x] Reset de fábrica en sandbox (P0 corregido: abortaba siempre por FK; ahora borra operación y fondos, preserva settings, usuarios y respaldos — 9/9)
 - [ ] PR #5 + aprobación ChatGPT
 
 ## Módulo 6 — Offline multiplataforma + revisión visual E2E (PR #6, pendiente)

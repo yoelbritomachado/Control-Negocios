@@ -3683,7 +3683,9 @@ app.get('/api/wages/pending', checkAdmin, (req, res) => {
 // GET /api/wages/diff?period=YYYY-MM → por pago de salario del período:
 // {worker, business, sales_corte, formula (5% de ventas del corte), paid_cash, diff=paid_cash-formula}
 // business: si wage_payments no tiene business, se deriva del usuario/sede (users.inventory_id).
-app.get('/api/wages/diff', (req, res) => {
+// QA Módulo 5 (2026-12-12): este reporte expone salarios de todos los trabajadores;
+// estaba sin ninguna barrera (un vendedor, o cualquiera con sesión, veía la nómina entera).
+app.get('/api/wages/diff', authenticate, checkAdmin, (req, res) => {
     try {
         const { period } = req.query;
         if (!period || !/^\d{4}-\d{2}$/.test(period)) {
@@ -9930,6 +9932,15 @@ app.post('/api/users', checkAdmin, (req, res) => {
       return res.status(403).json({ error: 'No tienes permiso para crear usuarios con ese rol. Solo el Dueño puede crear administradores.' });
     }
 
+    // Regla del negocio: toda persona se registra con su carnet de identidad y su foto.
+    const hasCarnetPhoto = (v) => typeof v === 'string' && v.trim().length > 0 && !/^null$/i.test(v.trim());
+    if (!hasCarnetPhoto(dni_front)) {
+      return res.status(400).json({ error: 'La foto del carnet de identidad es obligatoria para registrar a la persona.' });
+    }
+    if (!dni_number || !String(dni_number).trim()) {
+      return res.status(400).json({ error: 'El número de carnet de identidad es obligatorio.' });
+    }
+
     // Verificar si ya existe un usuario con ese nombre o email (incluyendo archivados)
     const existing = db.prepare('SELECT id, is_archived, username, email FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?').get(cleanUsername.toLowerCase(), cleanEmail.toLowerCase());
     if (existing) {
@@ -10046,6 +10057,12 @@ app.patch('/api/users/:id', checkAdmin, (req, res) => {
     const b = req.body || {};
     const fields = [];
     const vals = [];
+
+    // Regla del negocio: el carnet con foto no se puede borrar ni quedar vacío.
+    const hasCarnetPhotoPatch = (v) => typeof v === 'string' && v.trim().length > 0 && !/^null$/i.test(v.trim());
+    if (b.dni_front !== undefined && !hasCarnetPhotoPatch(b.dni_front) && hasCarnetPhotoPatch(existing.dni_front)) {
+      return res.status(400).json({ error: 'No se puede borrar la foto del carnet de identidad.' });
+    }
 
     if (b.username !== undefined && String(b.username).trim()) {
       fields.push('username = ?');
@@ -13551,6 +13568,9 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
                     // Hijos de companies PRIMERO: con foreign_keys=ON, borrar companies
                     // antes que sus hijas tira "FOREIGN KEY constraint failed" y, como el
                     // error se capturaba por tabla, el reset se confirmaba a medias.
+                    // Fondo de kiosco y bitácora de divisas: hijos primero (FK a inventarios/usuarios).
+                    'seller_fund_recoveries', 'seller_fund_losses', 'seller_fund_events',
+                    'seller_fund_parts', 'seller_funds', 'divisas_audit_log',
                     'cash_reconciliations', 'cash_entries', 'cash_operations', 'cash_accounts',
                     'fx_requests', 'cash_rollout',
                     'entry_doc_items', 'entry_docs', 'entry_stock_movements',
@@ -13572,6 +13592,11 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
         const deleted = {};
                 const deleteErrors = [];
                 db.exec('BEGIN TRANSACTION');
+                // FIX Módulo 5 (2026-12-12): las tablas se referencian en círculo
+                // (sales_sessions.wage_payment_id ↔ wage_payments.session_id, y los fondos
+                // apuntan a sesiones e inventarios). Sin diferir las claves foráneas, el
+                // reset abortaba SIEMPRE con ROLLBACK y no borraba nada.
+                try { db.pragma('defer_foreign_keys = ON'); } catch (e) { /* versión vieja de SQLite */ }
                 try {
                     tablesToClear.forEach(table => {
                         try {
@@ -13614,6 +13639,7 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
                         throw new Error('Reset incompleto, se revirtió todo: ' + deleteErrors.join(' | '));
                     }
                     db.exec('COMMIT');
+                    try { db.pragma('defer_foreign_keys = OFF'); } catch (e) {}
                 } catch (txErr) {
                     try { db.exec('ROLLBACK'); } catch (_) {}
                     throw txErr;

@@ -163,6 +163,13 @@ const SESSION = Number(sess.lastInsertRowid);
         ok('merma registrada', merm.status === 200 || merm.status === 201, mermBody);
         ok('la merma descontó stock (5)', stockOf('mis_ch_1') === 5, stockOf('mis_ch_1'));
 
+        // 4c) borrar la merma devuelve el stock
+        const mermId = mermBody?.id;
+        ok('devuelve id de la merma', !!mermId, mermBody);
+        const delMerm = await call('DELETE', `/api/mermas/${mermId}`, 'TOK_OWNER', {});
+        ok('borrado de merma ok', delMerm.code === 200, delMerm.body);
+        ok('el stock vuelve a 6 al borrar la merma', stockOf('mis_ch_1') === 6, stockOf('mis_ch_1'));
+
         // 5) banquero: entrega y saldo derivado
         const before = await call('GET', '/api/banker/summary', 'TOK_OWNER');
         ok('resumen del banquero responde al Dueño', before.code === 200, before.code);
