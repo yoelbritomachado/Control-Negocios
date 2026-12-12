@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
+import FundPrompt from './FundPrompt';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
@@ -236,6 +237,7 @@ export default function MainLayout() {
                     <div className={isNexus ? 'flex-1 min-h-0 w-full h-full flex flex-col relative overflow-hidden' : ''}>
                         <Outlet />
                     </div>
+                    <FundPrompt />
                 </div>
             </main>
         </div>

@@ -26,6 +26,7 @@ import TrasladosPage from './pages/TrasladosPage';
 import CashControlPage from './pages/CashControlPage';
 import AdminPeriodPage from './pages/AdminPeriodPage';
 import BankerCustodyPage from './pages/BankerCustodyPage';
+import FundsPage from './pages/FundsPage';
 import EventLogPage from './pages/EventLogPage';
 import AnalysisPage from './pages/AnalysisPage';
 import InventoryValuePage from './pages/InventoryValuePage';
@@ -161,6 +162,7 @@ function App() {
             <Route path="control-efectivo" element={<CashControlPage />} />
             <Route path="admin/periodos" element={<RoleGate requireAdmin feature="Cierre de Periodo"><AdminPeriodPage /></RoleGate>} />
             <Route path="admin/banquero" element={<RoleGate requireAdmin feature="Banquero"><BankerCustodyPage /></RoleGate>} />
+            <Route path="admin/fondos" element={<RoleGate requireAdmin feature="Fondos"><FundsPage /></RoleGate>} />
             <Route path="analisis" element={<AnalysisPage />} />
             <Route path="inventario-valorizado" element={<InventoryValuePage />} />
             <Route path="nexus" element={<RoleGate requireRealAdmin feature="Nexus"><NexusManager /></RoleGate>} />

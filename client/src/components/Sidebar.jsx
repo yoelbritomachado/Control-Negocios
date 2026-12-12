@@ -71,6 +71,7 @@ const menuItems = [
     { id: 'users', label: 'Usuarios', icon: Users, path: '/usuarios', category: 'management', adminOnly: true },
     { id: 'admin-periods', label: 'Cierre de Período', icon: CalendarCheck, path: '/admin/periodos', category: 'management', adminOnly: true },
     { id: 'banker-custody', label: 'Banquero (Custodio)', icon: HandCoins, path: '/admin/banquero', category: 'management', adminOnly: true },
+    { id: 'funds', label: 'Fondos de los kioscos', icon: HandCoins, path: '/admin/fondos', category: 'management', adminOnly: true },
     { id: 'nexus', label: 'NexusNode', icon: Grid3X3, path: '/nexus', category: 'management', adminOnly: true },
 ];
 

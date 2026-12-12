@@ -36,7 +36,8 @@ import {
   WifiOff,
   Inbox,
   CircleDot,
-  Sparkles
+  Sparkles,
+  HandCoins,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { useNavigate, useLocation } from 'react-router-dom';
@@ -74,6 +75,7 @@ const pageTitles = {
   // FIX 2026-11-30: estas rutas no estaban en el mapa y caían en el fallback
   // ('Análisis'), mostrando el título equivocado en la barra superior.
   '/admin/banquero': { title: 'Banquero (Custodio)', subtitle: 'Entrega de divisas al custodio', icon: Shield },
+  '/admin/fondos': { title: 'Fondos de los kioscos', subtitle: 'Fondo dejado, confirmación y pérdidas', icon: HandCoins },
   '/admin/periodos': { title: 'Cierre de Período', subtitle: 'Informes y cierres contables', icon: Clock },
   '/admin/logs': { title: 'Registro de Sucesos', subtitle: 'Visor del event log del sistema', icon: AlertCircle },
   '/admin/historial-legacy': { title: 'Historial Legacy', subtitle: 'Datos históricos de bases legadas', icon: History },
