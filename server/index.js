@@ -83,6 +83,12 @@ const writeAppLog = (level, context, message, details = null) => {
 const db = new Database(dbPath);
 console.log('Database initialized at:', dbPath);
 
+// FONDO DE VENDEDORA (reglas §18/§25): esquema idempotente en cada arranque.
+try {
+    const { ensureFundSchema } = require('./fund_schema');
+    ensureFundSchema(db);
+} catch (e) { console.warn('ensureFundSchema:', e.message); }
+
 // FIX 2026-12-01: `products.quantity` es un espejo legado del stock real, que vive
 // por sede en `product_inventory`. Las ventas solo tocaban product_inventory, así
 // que el espejo se quedaba congelado y divergía (29 productos al momento del fix).
@@ -3057,9 +3063,25 @@ app.post('/api/sessions/close', async (req, res) => {
         });
         closeTx();
 
+        // FONDO DE VENDEDORA: si el cierre deja efectivo en el kiosco, queda una posición
+        // en CARRY_PENDING a nombre de quien lo dejó. Quien abra mañana tiene que confirmarla;
+        // si no confirma, la responsabilidad sigue en la vendedora anterior (reglas §18/§25).
+        let fundCreatedId = null;
+        try {
+            if (leftoverFinal > 0 && fundRoutes?.createFundFromSessionClose) {
+                fundCreatedId = fundRoutes.createFundFromSessionClose({
+                    session, inventoryId: session.inventory_id,
+                    business: sessionBusiness, userId, amount: leftoverFinal, companyId: null
+                });
+            }
+        } catch (fundErr) {
+            logError('createFundFromSessionClose', fundErr);
+        }
+
         res.json({ 
             success: true, 
             session_id: session.id,
+            fund_id: fundCreatedId,
             wage: wage,
             wage_settlement: {
                 requested: wantWageWithdrawal,
@@ -13745,6 +13767,7 @@ require('./routes_bonuses')({ db, app, logError, authenticate, checkAdmin });
 
 // EXCEL-10: Entrega de divisas a banquero (custodio)
 require('./routes_banker')({ db, app, logError, authenticate, requireAdmin });
+const fundRoutes = require('./routes_fund')({ db, app, logError, authenticate, requireAdmin });
 
 // Start Server
 app.listen(port, () => {
