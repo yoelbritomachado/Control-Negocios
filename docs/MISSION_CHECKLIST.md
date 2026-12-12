@@ -1,6 +1,6 @@
 # MISIÓN AUTÓNOMA — CRM Miss Chulerías (auditoría, corrección y verificación E2E)
 
-Última actualización: 2026-12-02 (sesión continua)
+Última actualización: 2026-12-12 (sesión continua)
 Ejecutor: MichuSourcing (local, Windows). Auditor externo: ChatGPT (hilo EgoLite `6b102d1f-fed8-83e9-86e1-3b5b4846164c`, acceso al repo GitHub `yoelbritomachado/miss-chulerias-crm`).
 Vara de medición: `docs/auditoria_gemini/requerimientos_yoe.md` (prioridad sobre el código).
 
@@ -46,8 +46,9 @@ Vara de medición: `docs/auditoria_gemini/requerimientos_yoe.md` (prioridad sobr
 
 ## Módulo 2 — Divisas globales (PR #2, pendiente abrir)
 
-- [ ] Auditar `historial_divisas`, tickets de cambio ligados a sesión, saldo global único
-- [ ] Verificar tasas aplicadas y efecto exacto en caja
+- [x] Auditar `historial_divisas`, tickets de cambio ligados a sesión, saldo global único (`docs/AUDITORIA_MODULO2_DIVISAS.md`)
+- [x] Verificar tasas aplicadas y efecto exacto en caja (5 USD × 400 = 2.000 MN menos de efectivo, `qa/test_divisas_auditoria.js` 14/14)
+- [x] P1 corregido: borrado de compra deja ticket (`divisas_audit_log`) y se bloquea en sesión cerrada
 - [ ] PR #2 + aprobación ChatGPT
 
 ## Módulo 3 — Salarios y redondeo (PR #3, pendiente)

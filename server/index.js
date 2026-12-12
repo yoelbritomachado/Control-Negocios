@@ -88,6 +88,10 @@ try {
     const { ensureFundSchema } = require('./fund_schema');
     ensureFundSchema(db);
 } catch (e) { console.warn('ensureFundSchema:', e.message); }
+try {
+    const { ensureDivisasAuditSchema } = require('./divisas_audit');
+    ensureDivisasAuditSchema(db);
+} catch (e) { console.warn('ensureDivisasAuditSchema:', e.message); }
 
 // FIX 2026-12-01: `products.quantity` es un espejo legado del stock real, que vive
 // por sede en `product_inventory`. Las ventas solo tocaban product_inventory, así
@@ -3796,6 +3800,24 @@ app.get('/api/wages/history', checkAdmin, (req, res) => {
 // EXCEL-02: GET /api/history/currency-purchases?from=&to=&currency=USD&user=nombre
 // Historial global de compras de divisas (regla de negocio: las divisas son GLOBALES,
 // un solo registro por empresa completa, NO separadas MCH vs M&R). Solo Dueño/Admin.
+// Bitácora de auditoría de divisas: qué compra se borró, quién lo hizo y por qué (regla del ticket)
+app.get('/api/history/divisas-audit', checkAdmin, (req, res) => {
+    try {
+        const limit = Math.min(Number(req.query.limit) || 100, 500);
+        const rows = db.prepare(`
+            SELECT a.*, u.username AS actor_username
+            FROM divisas_audit_log a
+            LEFT JOIN users u ON u.id = a.actor_user_id
+            ORDER BY a.id DESC
+            LIMIT ?
+        `).all(limit);
+        res.json({ entries: rows });
+    } catch (e) {
+        logError('Divisas Audit', e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 app.get('/api/history/currency-purchases', checkAdmin, (req, res) => {
     try {
         const { from, to, currency, user, status } = req.query;
@@ -4356,6 +4378,22 @@ app.delete('/api/currency-purchases/:id', authenticate, requireAdmin, (req, res)
     try {
         const cp = db.prepare("SELECT * FROM currency_purchases WHERE id = ?").get(req.params.id);
         if (!cp) return res.status(404).json({ error: "Compra de divisas no encontrada." });
+        const session = cp.session_id
+            ? db.prepare("SELECT status FROM sales_sessions WHERE id = ?").get(cp.session_id)
+            : null;
+        // El dinero ya salió del efectivo: borrar la compra de un día cerrado altera la caja y la banca históricas.
+        if (session && session.status !== 'open') {
+            return res.status(400).json({ error: "No se puede eliminar una compra de divisas de una sesión cerrada. Registra un ajuste." });
+        }
+        // Ticket de auditoría: se guarda la fila completa antes de borrarla.
+        const { recordDivisasAudit } = require('./divisas_audit');
+        recordDivisasAudit(db, {
+            action: 'delete_purchase',
+            purchase: cp,
+            sessionStatus: session ? session.status : null,
+            actor: req.user,
+            reason: req.body && req.body.reason
+        });
         db.prepare("DELETE FROM currency_purchases WHERE id = ?").run(req.params.id);
         res.json({ success: true });
     } catch (e) {
