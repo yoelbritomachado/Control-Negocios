@@ -94,7 +94,9 @@ module.exports = function routesBanker({ db, app, logError, authenticate, requir
     // ==========================================================================
     // GET /api/banker/summary — saldos + umbral
     // ==========================================================================
-    app.get('/api/banker/summary', authenticate, requireAdmin, (req, res) => {
+    // Saldo de la banca: EXCLUSIVO del Dueño (regla 13: el administrador no debe
+    // conocer el total en custodia; solo su propia bolsa USD en caja).
+    app.get('/api/banker/summary', authenticate, requireOwner, (req, res) => {
         try {
             const bag = usdInCash();
             const custody = db.prepare(
@@ -116,9 +118,33 @@ module.exports = function routesBanker({ db, app, logError, authenticate, requir
     });
 
     // ==========================================================================
-    // GET /api/banker/deliveries?from&to — historial con filtros por fecha
+    // GET /api/banker/my-summary — lo único que ve el administrador: su bolsa USD
+    // en caja y el umbral de entrega. NUNCA el saldo acumulado de la banca.
     // ==========================================================================
-    app.get('/api/banker/deliveries', authenticate, requireAdmin, (req, res) => {
+    app.get('/api/banker/my-summary', authenticate, requireAdmin, (req, res) => {
+        try {
+            const bag = usdInCash();
+            const threshold = getSettingNum('BANKER_THRESHOLD', 1000);
+            const { entregado_banquero, ...bagSeguro } = bag; // el acumulado en banca no viaja al admin
+            res.json({
+                success: true,
+                usd_cash: bag.saldo,
+                usd_cash_detail: bagSeguro,
+                threshold,
+                should_deliver: bag.saldo >= threshold,
+                custody_visible: false
+            });
+        } catch (e) {
+            logError("GET /api/banker/my-summary", e);
+            res.status(500).json({ error: e.message });
+        }
+    });
+
+    // ==========================================================================
+    // GET /api/banker/deliveries?from&to — historial con filtros por fecha
+    // Historial completo de custodia: EXCLUSIVO del Dueño (revela el saldo acumulado).
+    // ==========================================================================
+    app.get('/api/banker/deliveries', authenticate, requireOwner, (req, res) => {
         try {
             const { from, to } = req.query;
             const dateOk = (s) => s && /^\d{4}-\d{2}-\d{2}$/.test(s);

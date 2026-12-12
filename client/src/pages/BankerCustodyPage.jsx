@@ -61,14 +61,17 @@ export default function BankerCustodyPage() {
 
     const loadSummary = useCallback(async () => {
         try {
-            const res = await api.get('/banker/summary', { timeout: 10000 });
+            // El saldo acumulado de la banca es exclusivo del Dueño (regla 13).
+            // El administrador solo ve su propia bolsa USD en caja.
+            const res = await api.get(isOwner ? '/banker/summary' : '/banker/my-summary', { timeout: 10000 });
             setSummary(res.data);
         } catch (e) {
             setMsg({ type: 'error', text: e.response?.data?.error || 'Error al cargar saldos.' });
         }
-    }, []);
+    }, [isOwner]);
 
     const loadDeliveries = useCallback(async () => {
+        if (!isOwner) { setDeliveries([]); return; }
         try {
             const params = new URLSearchParams();
             if (from) params.append('from', from);
@@ -78,7 +81,7 @@ export default function BankerCustodyPage() {
         } catch (e) {
             setMsg({ type: 'error', text: e.response?.data?.error || 'Error al cargar el historial.' });
         }
-    }, [from, to]);
+    }, [from, to, isOwner]);
 
     useEffect(() => {
         Promise.all([loadSummary(), loadDeliveries()]).finally(() => setLoading(false));
@@ -195,6 +198,7 @@ export default function BankerCustodyPage() {
                         </p>
                     )}
                 </div>
+                {isOwner ? (
                 <div className="glass rounded-2xl p-5">
                     <div className="flex items-center gap-2 text-amber-400 mb-2">
                         <ShieldCheck className="w-5 h-5" />
@@ -203,6 +207,15 @@ export default function BankerCustodyPage() {
                     <div className="text-3xl font-bold text-amber-300">{fmtMoney(custody)} <span className="text-base font-normal text-muted-foreground">USD</span></div>
                     <p className="text-xs text-muted-foreground mt-2">Saldo neto en custodia: entregas − devoluciones (fuera del país).</p>
                 </div>
+                ) : (
+                <div className="glass rounded-2xl p-5 flex flex-col justify-center">
+                    <div className="flex items-center gap-2 text-muted-foreground mb-2">
+                        <ShieldCheck className="w-5 h-5" />
+                        <span className="text-sm font-medium">Banca del negocio</span>
+                    </div>
+                    <p className="text-sm text-muted-foreground">El saldo de la banca es privado del Dueño.</p>
+                </div>
+                )}
             </div>
 
             {/* Umbral */}

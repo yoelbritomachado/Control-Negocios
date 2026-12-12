@@ -5348,6 +5348,8 @@ app.get('/api/cash-control', authenticate, requireAdmin, (req, res) => {
                 let bags;
                 if (scopeFiltered) {
                     bags = computeBags(db, startIso, endIso, bizInvIds, companyOwnsDefaultBiz);
+                    // El saldo acumulado de la banca es exclusivo del Dueño (regla 13)
+                    if (req.user.role !== 'owner' && bags?.usd?.detalle) delete bags.usd.detalle.banquero_anterior;
                     applyOpeningOverrides(bags);
 
             // FASE A: bloques por negocio (formato del Excel de Yoe)
@@ -5424,6 +5426,7 @@ app.get('/api/cash-control', authenticate, requireAdmin, (req, res) => {
             });
         } else {
                     bags = computeBags(db, startIso, endIso, inventory_id);
+                    if (req.user.role !== 'owner' && bags?.usd?.detalle) delete bags.usd.detalle.banquero_anterior;
                     applyOpeningOverrides(bags);
                 }
 
