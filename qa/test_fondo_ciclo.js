@@ -3,9 +3,18 @@ const fs = require('fs');
 const path = require('path');
 const Database = require('better-sqlite3');
 
-const SRC = 'D:/mch_crm_full/server/inventory.db';
-const SANDBOX = 'C:/Users/Yoe_Laptop/AppData/Local/hermes/profiles/michusourcing/cache/scratch/fund_sandbox.db';
-fs.copyFileSync(SRC, SANDBOX);
+const SRC = process.env.FUND_SRC || 'D:/mch_crm_full/server/inventory.db';
+const SANDBOX = process.env.FUND_SANDBOX || path.join(require('os').tmpdir(), 'fund_sandbox.db');
+for (const suffix of ['', '-wal', '-shm']) fs.rmSync(SANDBOX + suffix, { force: true });
+
+// VACUUM INTO produce un snapshot consistente e incluye lo que esté en el WAL.
+// Copiar el .db con fs.copyFileSync pierde el WAL y deja una base inconsistente.
+{
+    const srcDb = new Database(SRC, { readonly: true });
+    srcDb.exec(`VACUUM INTO '${SANDBOX.replace(/\\/g, '/').replace(/'/g, "''")}'`);
+    srcDb.close();
+}
+
 
 const db = new Database(SANDBOX);
 db.pragma('journal_mode = WAL');
