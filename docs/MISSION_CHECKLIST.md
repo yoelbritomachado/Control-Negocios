@@ -53,9 +53,9 @@ Vara de medición: `docs/auditoria_gemini/requerimientos_yoe.md` (prioridad sobr
 
 ## Módulo 3 — Salarios y redondeo (PR #3, pendiente)
 
-- [ ] Auditar `historial_salarios`, cortes 5%/3%, columna Diff como alerta
-- [ ] Redondeo estricto a centenas en cálculo persistido (servidor + espejos cliente)
-- [ ] Descuento real en caja al pagar
+- [x] Auditar `historial_salarios`, cortes 5%/3%, columna Diff como alerta (`docs/AUDITORIA_MODULO3_SALARIOS.md`: P0 corregido, la base era la ganancia y M&R cobraba 5%)
+- [x] Redondeo estricto a centenas en cálculo persistido (servidor `wage_rules.js` + espejo `client/src/lib/wageFormula.js`, verificado 17/17)
+- [x] Descuento real en caja al pagar (`source='central'` verificado en `qa/test_salario_formula.js`)
 - [ ] PR #3 + aprobación ChatGPT
 
 ## Módulo 4 — Stock, Almacén, Traslados, Mermas, Devoluciones, Banquero (PR #4, pendiente)

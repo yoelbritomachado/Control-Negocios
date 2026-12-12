@@ -198,6 +198,7 @@ const businessOfInventory = (invId) => {
     return 'MCH';                                   // mch1/mch2/cualquier sede MCH → MCH
 };
 const isValidBusiness = (b) => allowedBusinesses().includes(String(b));
+const { computeWage } = require('./wage_rules');
 
 // --- QA-CAJA-04 (auditoría ChatGPT, 02/12/2026) ---
 // Una sola fuente de verdad para el arqueo de una sesión y para validar importes.
@@ -2814,7 +2815,9 @@ app.post('/api/sessions/close', async (req, res) => {
         `).get(session.id);
 
         const totalProfit = r2(salesData.total_sales - salesData.total_cost);
-        const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0; // 5% of profit
+        // Fórmula del Excel (§15): ventas del corte × margen × (5% MCH / 3% M&R), redondeado a centenas.
+        const wageCalc = computeWage(db, { business: businessOfInventory(session.inventory_id), salesTotal: salesData.total_sales });
+        const wage = wageCalc.wage;
 
         // QA-CAJA-04: arqueo desde la única fuente de verdad (misma cifra que
         // /api/sessions/available-cash, /metrics y el envío a revisión).
@@ -3184,7 +3187,8 @@ app.post('/api/sessions/send-for-review', async (req, res) => {
         `).get(session.id);
 
         const totalProfit = r2(salesData.total_sales - salesData.total_cost);
-        const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
+        const wageCalc = computeWage(db, { business: businessOfInventory(session.inventory_id), salesTotal: salesData.total_sales });
+        const wage = wageCalc.wage;
 
         // QA-CAJA-04: arqueo desde la única fuente de verdad. El envío a revisión debe dar
         // EXACTAMENTE lo mismo que el modal del POS (available-cash) y que el cierre.
@@ -3707,12 +3711,10 @@ app.get('/api/wages/diff', (req, res) => {
                 `).get(wp.user_id, startIso, endIso);
                 salesCorte = s?.t || 0;
             }
-            // 5% de ventas del corte (formulación del negocio; el 5% de ganancia de cierre usa profit,
-            // acá la auditoría usa ventas para comparar pagado vs formulado)
-            const formula = r2v(salesCorte * 0.05);
-            const paidCash = r2v(wp.amount || 0);
-            // Business derivado: del usuario/sede si wage_payments no lo tiene
+            // Fórmula del Excel (§15): ventas del corte × margen × (5% MCH / 3% M&R), a centenas.
             const biz = businessOfInventory(wp.user_inventory_id);
+            const formula = r2v(computeWage(db, { business: biz, salesTotal: salesCorte }).wage);
+            const paidCash = r2v(wp.amount || 0);
             return {
                 worker: wp.seller_name || `user ${wp.user_id}`,
                 business: biz,
@@ -4017,7 +4019,7 @@ app.get('/api/sessions/metrics', (req, res) => {
 
         // Current session calculations
         const totalProfit = r2(salesData.total_sales - salesData.total_cost);
-        const currentWage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
+        const currentWage = computeWage(db, { business: businessOfInventory(session.inventory_id), salesTotal: salesData.total_sales }).wage;
 
         // QA-CAJA-04: arqueo desde la única fuente de verdad (computeSessionCash).
         const cash = computeSessionCash(session);

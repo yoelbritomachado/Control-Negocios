@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useCart } from './CartProvider';
 import InventorySelector from './InventorySelector';
 import api, { fetchProducts } from '../api';
+import { computeWageLocal } from '../lib/wageFormula';
 import SessionGuard from './SessionGuard';
 import PaymentModal from './PaymentModal';
 import SearchBar from './SearchBar';
@@ -557,7 +558,7 @@ const CloseSessionModal = ({ onClose, onSave, metrics, summary, role }) => {
     
     // Calculate derived values
     const profit = Math.max(0, totalSales - totalCost);
-    const currentWage = data.wage || (profit * 0.05);
+    const currentWage = data.wage || computeWageLocal({ inventoryId: currentInventory, salesTotal: totalSales });
     
     // Final amounts to deliver
     const finalCash = finalData.cash || (cashSales - cashExpenses);
@@ -1929,7 +1930,7 @@ export default function POSLayout() {
                 const totalExpenses = cashExpenses + transferExpenses;
 
                 const profit = Math.max(0, totalSales - totalCost);
-                const wage = profit * 0.05;
+                const wage = computeWageLocal({ inventoryId: currentInventory, salesTotal: totalSales });
                 const finalCash = cashSales - cashExpenses;
                 const finalTransfer = transferSales - transferExpenses;
 
@@ -1983,7 +1984,7 @@ export default function POSLayout() {
                 const finalCash = cashSales;
                 const finalTransfer = transferSales;
                 const profit = totalSales;
-                const wage = profit * 0.05;
+                const wage = computeWageLocal({ inventoryId: currentInventory, salesTotal: totalSales });
 
                 setSessionMetrics({
                     isOpen: true,
