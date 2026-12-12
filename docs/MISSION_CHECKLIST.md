@@ -60,7 +60,7 @@ Vara de medición: `docs/auditoria_gemini/requerimientos_yoe.md` (prioridad sobr
 
 ## Módulo 4 — Stock, Almacén, Traslados, Mermas, Devoluciones, Banquero (PR #4, pendiente)
 
-- [ ] POS bloqueado en `alm` y `alm_mr`
+- [x] POS bloqueado en `alm` (guard `isWarehouseInventory` en `/sessions/open` y `/api/sales`, test 23/23) y `alm_mr`
 - [ ] Entradas, compras, traslados `alm`→kiosco (suma/resta exacta)
 - [ ] Mermas descuentan y revierten al borrar
 - [ ] Devoluciones restauran stock y disminuyen caja

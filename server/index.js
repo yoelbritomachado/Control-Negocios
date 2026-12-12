@@ -198,6 +198,17 @@ const businessOfInventory = (invId) => {
     return 'MCH';                                   // mch1/mch2/cualquier sede MCH → MCH
 };
 const isValidBusiness = (b) => allowedBusinesses().includes(String(b));
+// Regla dura del negocio: el ALMACÉN no vende. No tiene POS, solo entradas, compras y traslados.
+const WAREHOUSE_INVENTORY_IDS = new Set(['almacen', 'alm', 'alm_mr', 'mr_almacen', 'mr_almacen_1']);
+const isWarehouseInventory = (invId) => {
+    if (!invId) return false;
+    const key = String(invId).toLowerCase();
+    if (WAREHOUSE_INVENTORY_IDS.has(key)) return true;
+    try {
+        const row = db.prepare('SELECT type FROM inventories WHERE id = ?').get(invId);
+        return String(row?.type || '').toLowerCase() === 'warehouse';
+    } catch (_) { return false; }
+};
 const { computeWage } = require('./wage_rules');
 
 // --- QA-CAJA-04 (auditoría ChatGPT, 02/12/2026) ---
@@ -2263,6 +2274,11 @@ app.post('/api/sales', async (req, res) => { // Auth checked by middleware
 
         if (!items || items.length === 0) return res.status(400).json({ error: "Carrito vacío" });
 
+        // El almacén no vende (regla dura): aunque llegue un POST con su inventario, se rechaza.
+        if (isWarehouseInventory(inventoryId || req.user?.inventory_id)) {
+            return res.status(400).json({ error: 'El almacén no vende. Mueve la mercancía a un kiosco con Traslados.' });
+        }
+
         const validUserId = req.user?.id || getFallbackUser().id;
 
         // QA-05 (2026-12-01): el total y el desglose de efectivo llegaban del cliente sin
@@ -2698,6 +2714,9 @@ app.post('/api/sessions/open', async (req, res) => {
         if (!resolvedInv) {
             const u = db.prepare("SELECT inventory_id FROM users WHERE id = ?").get(userId);
             resolvedInv = u?.inventory_id || null;
+        }
+        if (isWarehouseInventory(resolvedInv)) {
+            return res.status(400).json({ error: "El almacén no vende: no se puede abrir una sesión de venta allí. Usa Traslados para mover mercancía a un kiosco." });
         }
 
         const info = db.prepare(`
@@ -6871,6 +6890,14 @@ app.post('/api/mermas', authenticate, upload.single('evidence'), (req, res) => {
         
         if (!type || !product_id || !quantity) {
             return res.status(400).json({ error: 'Tipo, producto y cantidad son requeridos' });
+        }
+        // QA Módulo 4: un tipo desconocido se aceptaba y NO tocaba el stock (pérdida fantasma).
+        const MERMA_TYPES = ['rotura_interna', 'devolucion_nuevo', 'devolucion_danado'];
+        if (!MERMA_TYPES.includes(String(type))) {
+            return res.status(400).json({ error: `Tipo de merma inválido. Usa: ${MERMA_TYPES.join(', ')}.` });
+        }
+        if (!(parseInt(quantity, 10) > 0)) {
+            return res.status(400).json({ error: 'La cantidad debe ser mayor que cero.' });
         }
         
         // FIX QA 2026-12-01 (tarea 12): la evidencia se subía a disco pero NUNCA se
