@@ -19,20 +19,27 @@ import {
     Archive,
     RotateCcw,
     FileArchive,
-        HardDriveDownload
+        HardDriveDownload,
+    HandCoins
     } from 'lucide-react';
     import { cn } from '../lib/utils';
+import BonusSettingsPanel from '../components/BonusSettingsPanel'; // EXCEL-12
+import ConfirmModal from '../components/ConfirmModal';
+import api from '../api';
     import FactoryResetFlow from '../components/FactoryResetFlow';
     const API_URL = import.meta.env.VITE_API_URL || '/api';
 
 export default function SettingsPage() {
     const [expenseTypes, setExpenseTypes] = useState([]);
     const [settings, setSettings] = useState({});
+    const [timeSource, setTimeSource] = useState('server');
+    const [savingTimeSource, setSavingTimeSource] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [editingId, setEditingId] = useState(null);
     const [isCreating, setIsCreating] = useState(false);
     const [formData, setFormData] = useState({ name: '', amount: '' });
+    const [expenseTypePendingDeletion, setExpenseTypePendingDeletion] = useState(null);
     
     // Currency settings
     const [currencyRates, setCurrencyRates] = useState({
@@ -40,8 +47,12 @@ export default function SettingsPage() {
         RATE_MXN_USD: 19,
         RATE_EUR_MN: 590,
         RATE_MXN_MN: 17.30,
-        MARGIN_MULTIPLIER: 3.5
-    });
+        MARGIN_MULTIPLIER: 3.5,
+        // QA FIX (SET-01): 'settingsData' no existía → ReferenceError en el primer
+        // render → /configuracion entera en blanco (crash). Default 1000; el valor
+        // guardado en /api/settings se sincroniza en el useEffect de carga.
+        BANKER_THRESHOLD: 1000
+        });
     const [savingRates, setSavingRates] = useState(false);
 
     // Backup states
@@ -68,28 +79,30 @@ export default function SettingsPage() {
     // Cargar datos
     const fetchData = async () => {
         try {
-            const [expenseRes, settingsRes, invRes] = await Promise.all([
-                fetch(`${API_URL}/expense-types`),
-                fetch(`${API_URL}/settings`),
-                fetch(`${API_URL}/inventories`)
+            const [expenseRes, settingsRes, invRes, timeRes] = await Promise.all([
+                api.get('/expense-types'),
+                api.get('/settings'),
+                api.get('/inventories'),
+                api.get('/time-source')
             ]);
             
-            if (!expenseRes.ok) throw new Error('Error al cargar tipos de gasto');
-            if (!settingsRes.ok) throw new Error('Error al cargar configuración');
-            
-            const expenseData = await expenseRes.json();
-            const settingsData = await settingsRes.json();
-            const invData = invRes.ok ? await invRes.json() : [];
+            const expenseData = expenseRes.data;
+            const settingsData = settingsRes.data;
+            const invData = invRes.data || [];
             
             setExpenseTypes(expenseData);
             setSettings(settingsData);
+            setTimeSource(timeRes.data?.source || 'server');
             setInventoriesList(invData);
             setCurrencyRates({
                 RATE_USD_MN: settingsData.RATE_USD_MN || 550,
                 RATE_MXN_USD: settingsData.RATE_MXN_USD || 19,
                 RATE_EUR_MN: settingsData.RATE_EUR_MN || 590,
                 RATE_MXN_MN: settingsData.RATE_MXN_MN || 17.30,
-                MARGIN_MULTIPLIER: settingsData.MARGIN_MULTIPLIER || 3.5
+                MARGIN_MULTIPLIER: settingsData.MARGIN_MULTIPLIER || 3.5,
+                // QA FIX (SET-01b): el merge omitía BANKER_THRESHOLD → se perdía
+                // el umbral de banquero guardado en cada recarga.
+                BANKER_THRESHOLD: settingsData.BANKER_THRESHOLD ? (parseFloat(settingsData.BANKER_THRESHOLD) || 1000) : 1000
             });
         } catch (err) {
             setError(err.message);
@@ -102,23 +115,55 @@ export default function SettingsPage() {
         fetchData();
     }, []);
 
+    // FIX QA-17 (2026-12-01): antes `parseFloat(v) || 0` convertía el campo vacío en 0
+    // mientras se escribía, guardando tasas en 0 sin avisar. Ahora se conserva '' y se
+    // valida al guardar.
+    const setRate = (key, raw) => {
+        setCurrencyRates(prev => ({
+            ...prev,
+            [key]: raw === '' ? '' : (Number.isFinite(parseFloat(raw)) ? parseFloat(raw) : '')
+        }));
+    };
+
+    const RATE_KEYS = ['RATE_USD_MN', 'RATE_MXN_USD', 'RATE_EUR_MN', 'RATE_MXN_MN', 'MARGIN_MULTIPLIER'];
+
     // Guardar tasas de cambio
     const handleSaveRates = async () => {
+        // FIX QA-17: validar en cliente antes de enviar (el backend también lo rechaza).
+        const invalid = RATE_KEYS.filter(k => {
+            const n = parseFloat(currencyRates[k]);
+            return !Number.isFinite(n) || n <= 0;
+        });
+        if (invalid.length) {
+            alert('Tasas y margen deben ser números mayores que cero. Revisa: ' + invalid.join(', '));
+            return;
+        }
+        const banker = parseFloat(currencyRates.BANKER_THRESHOLD);
+        if (!Number.isFinite(banker) || banker < 0) {
+            alert('El umbral de banquero debe ser un número mayor o igual a cero.');
+            return;
+        }
         setSavingRates(true);
         try {
-            const response = await fetch(`${API_URL}/settings`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(currencyRates)
-            });
-            
-            if (!response.ok) throw new Error('Error al guardar tasas de cambio');
-            
+            await api.put('/settings', currencyRates);
+            await fetchData(); // QA-17: refrescar estado para que no quede desincronizado
             alert('Tasas de cambio actualizadas correctamente');
         } catch (err) {
             alert('Error: ' + err.message);
         } finally {
             setSavingRates(false);
+        }
+    };
+
+    const handleSaveTimeSource = async () => {
+        setSavingTimeSource(true);
+        try {
+            await api.put('/time-source', { source: timeSource });
+            alert('Origen de fecha guardado');
+        } catch (err) {
+            alert('Error: ' + err.message);
+        } finally {
+            setSavingTimeSource(false);
         }
     };
 
@@ -130,17 +175,11 @@ export default function SettingsPage() {
         }
 
         try {
-            const response = await fetch(`${API_URL}/expense-types`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    name: formData.name.trim(),
-                    amount: parseFloat(formData.amount),
-                    payment_method: 'cash'
-                })
+            await api.post('/expense-types', {
+                name: formData.name.trim(),
+                amount: parseFloat(formData.amount),
+                payment_method: 'cash'
             });
-
-            if (!response.ok) throw new Error('Error al crear tipo de gasto');
             
             await fetchData();
             setIsCreating(false);
@@ -158,18 +197,12 @@ export default function SettingsPage() {
         }
 
         try {
-            const response = await fetch(`${API_URL}/expense-types/${id}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    name: formData.name.trim(),
-                    amount: parseFloat(formData.amount),
-                    is_active: 1,
-                    payment_method: 'cash'
-                })
+            await api.put(`/expense-types/${id}`, {
+                name: formData.name.trim(),
+                amount: parseFloat(formData.amount),
+                is_active: 1,
+                payment_method: 'cash'
             });
-
-            if (!response.ok) throw new Error('Error al actualizar tipo de gasto');
             
             await fetchData();
             setEditingId(null);
@@ -179,20 +212,18 @@ export default function SettingsPage() {
         }
     };
 
-    // Eliminar tipo de gasto
-    const handleDelete = async (id) => {
-        if (!confirm('¿Está seguro de eliminar este tipo de gasto?')) return;
+    // Eliminar tipo de gasto tras confirmación explícita en el modal de la app.
+    const handleDelete = async () => {
+        const item = expenseTypePendingDeletion;
+        if (!item) return;
 
         try {
-            const response = await fetch(`${API_URL}/expense-types/${id}`, {
-                method: 'DELETE'
-            });
-
-            if (!response.ok) throw new Error('Error al eliminar tipo de gasto');
-            
+            await api.delete(`/expense-types/${item.id}`);
             await fetchData();
         } catch (err) {
             alert('Error: ' + err.message);
+        } finally {
+            setExpenseTypePendingDeletion(null);
         }
     };
 
@@ -212,7 +243,7 @@ export default function SettingsPage() {
         setBackupLoading(true);
         setBackupError(null);
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const res = await fetch(`${API_URL}/backup/list`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
@@ -231,7 +262,7 @@ export default function SettingsPage() {
         setBackupError(null);
         setBackupSuccess(null);
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const res = await fetch(`${API_URL}/backup/create`, {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}` }
@@ -253,7 +284,7 @@ export default function SettingsPage() {
         setBackupError(null);
         setBackupSuccess(null);
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const res = await fetch(`${API_URL}/backup/restore/${filename}`, {
                 method: 'POST',
                 headers: { 'Authorization': `Bearer ${token}` }
@@ -275,7 +306,7 @@ export default function SettingsPage() {
         setBackupError(null);
         setBackupSuccess(null);
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const formData = new FormData();
             formData.append('backup', restoreFile);
             const res = await fetch(`${API_URL}/backup/restore`, {
@@ -297,7 +328,7 @@ export default function SettingsPage() {
     const deleteBackup = async (filename) => {
         if (!confirm(`¿Eliminar el backup "${filename}"?`)) return;
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const res = await fetch(`${API_URL}/backup/${filename}`, {
                 method: 'DELETE',
                 headers: { 'Authorization': `Bearer ${token}` }
@@ -311,7 +342,7 @@ export default function SettingsPage() {
 
     const downloadBackup = async (filename) => {
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const res = await fetch(`${API_URL}/backup/download/${filename}`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
@@ -354,7 +385,7 @@ export default function SettingsPage() {
         setBackupError(null);
         setBackupSuccess(null);
         try {
-            const token = localStorage.getItem('token');
+            const token = localStorage.getItem('session_token') || localStorage.getItem('token') || '';
             const res = await fetch(`${API_URL}/backup/selective-reset`, {
                 method: 'POST',
                 headers: {
@@ -402,6 +433,9 @@ export default function SettingsPage() {
 
     return (
         <div className="space-y-6">
+            {/* EXCEL-12: panel 'Bonus de trabajador' (admin) */}
+            <BonusSettingsPanel />
+
             {/* Header */}
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div>
@@ -411,6 +445,35 @@ export default function SettingsPage() {
                     </p>
                 </div>
             </div>
+
+            {/* Origen de fecha */}
+            <motion.div
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                className="glass rounded-2xl p-6"
+            >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                        <h2 className="text-lg font-semibold">Origen de fecha</h2>
+                        <p className="text-sm text-muted-foreground">Define la hora usada para registrar ventas y aperturas/cierres de sesión.</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                        <select value={timeSource} onChange={e => setTimeSource(e.target.value)}
+                            className="rounded-lg bg-background border border-border px-3 py-2">
+                            <option value="server">Servidor (predeterminado)</option>
+                            <option value="ntp">Internet (hora pública)</option>
+                            <option value="device">Dispositivo cliente</option>
+                        </select>
+                        <button onClick={handleSaveTimeSource} disabled={savingTimeSource}
+                            className="flex items-center gap-2 px-4 py-2 rounded-xl font-medium bg-gradient-to-r from-cyan-500 to-blue-500 text-white disabled:opacity-50">
+                            {savingTimeSource ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                            Guardar origen
+                        </button>
+                    </div>
+                </div>
+                {timeSource === 'ntp' && <p className="mt-3 text-xs text-muted-foreground">Consulta una fuente horaria HTTPS desde el servidor. Si no hay Internet, usa la hora local del servidor.</p>}
+                {timeSource === 'device' && <p className="mt-3 text-xs text-muted-foreground">Las ventas y sesiones aceptan la fecha del cliente solo si está dentro de un año de la hora local del servidor.</p>}
+            </motion.div>
 
             {/* Currency Settings Section */}
             <motion.div
@@ -442,7 +505,7 @@ export default function SettingsPage() {
                             <input
                                 type="number"
                                 value={currencyRates.RATE_USD_MN}
-                                onChange={(e) => setCurrencyRates({ ...currencyRates, RATE_USD_MN: parseFloat(e.target.value) || 0 })}
+                                onChange={(e) => setRate('RATE_USD_MN', e.target.value)}
                                 className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
                                 step="0.01"
                             />
@@ -459,7 +522,7 @@ export default function SettingsPage() {
                             <input
                                 type="number"
                                 value={currencyRates.RATE_MXN_USD}
-                                onChange={(e) => setCurrencyRates({ ...currencyRates, RATE_MXN_USD: parseFloat(e.target.value) || 0 })}
+                                onChange={(e) => setRate('RATE_MXN_USD', e.target.value)}
                                 className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
                                 step="0.01"
                             />
@@ -476,7 +539,7 @@ export default function SettingsPage() {
                             <input
                                 type="number"
                                 value={currencyRates.RATE_EUR_MN}
-                                onChange={(e) => setCurrencyRates({ ...currencyRates, RATE_EUR_MN: parseFloat(e.target.value) || 0 })}
+                                onChange={(e) => setRate('RATE_EUR_MN', e.target.value)}
                                 className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
                                 step="0.01"
                             />
@@ -493,7 +556,7 @@ export default function SettingsPage() {
                             <input
                                 type="number"
                                 value={currencyRates.RATE_MXN_MN}
-                                onChange={(e) => setCurrencyRates({ ...currencyRates, RATE_MXN_MN: parseFloat(e.target.value) || 0 })}
+                                onChange={(e) => setRate('RATE_MXN_MN', e.target.value)}
                                 className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
                                 step="0.01"
                             />
@@ -510,9 +573,25 @@ export default function SettingsPage() {
                             <input
                                 type="number"
                                 value={currencyRates.MARGIN_MULTIPLIER}
-                                onChange={(e) => setCurrencyRates({ ...currencyRates, MARGIN_MULTIPLIER: parseFloat(e.target.value) || 0 })}
+                                onChange={(e) => setRate('MARGIN_MULTIPLIER', e.target.value)}
                                 className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
                                 step="0.1"
+                            />
+                        </div>
+                    </div>
+                    {/* EXCEL-10: Umbral de entrega al banquero */}
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium text-muted-foreground">
+                            Umbral Banquero (USD)
+                        </label>
+                        <div className="relative">
+                            <HandCoins className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+                            <input
+                                type="number"
+                                value={currencyRates.BANKER_THRESHOLD}
+                                onChange={(e) => setRate('BANKER_THRESHOLD', e.target.value)}
+                                className="w-full pl-9 pr-3 py-2 rounded-lg bg-background border border-border focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 outline-none"
+                                step="1"
                             />
                         </div>
                     </div>
@@ -734,7 +813,7 @@ export default function SettingsPage() {
                                                         <motion.button
                                                             whileHover={{ scale: 1.05 }}
                                                             whileTap={{ scale: 0.95 }}
-                                                            onClick={() => handleDelete(item.id)}
+                                                            onClick={() => setExpenseTypePendingDeletion(item)}
                                                             className="p-2 rounded-lg hover:bg-red-500/20 text-red-400 transition-colors"
                                                             title="Eliminar"
                                                         >
@@ -751,6 +830,16 @@ export default function SettingsPage() {
                     </table>
                 </div>
             </motion.div>
+
+            <ConfirmModal
+                isOpen={Boolean(expenseTypePendingDeletion)}
+                onClose={() => setExpenseTypePendingDeletion(null)}
+                onConfirm={handleDelete}
+                title="Eliminar tipo de gasto"
+                message={`¿Seguro que deseas eliminar "${expenseTypePendingDeletion?.name || ''}"? Esta acción no se puede deshacer.`}
+                confirmText="Eliminar"
+                type="danger"
+            />
 
             {/* ==================== BACKUP / RESTORE SECTION ==================== */}
             <motion.div

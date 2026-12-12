@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cronología — CRM Michulerías</title>
+<link rel="stylesheet" href="css/hub.css">
+</head><body>
+<div class="layout">
+<div id="hub-sidebar"></div>
+<main id="hub-main">
+<h1>📅 Cronología completa</h1>
+<p>Historia del CRM desde el inicio del proyecto hasta hoy. Fuente por hito; sin estado ni pendientes mezclados (eso vive en <a href="state.html">Estado</a> y <a href="pending.html">Pendientes</a>).</p>
+
+<h2 id="fases">Fases</h2>
+<div id="phases"></div>
+
+<h2 id="hitos">Hitos (timeline)</h2>
+<div id="timeline"></div>
+
+<footer id="hub-footer"></footer>
+</main>
+</div>
+<script>
+window.HUB_PAGE_SOURCES = [
+  "git log (421 commits)",
+  "docs/HISTORIAL_EVOLUCION_CRM.md",
+  "docs/_mat_cronologia_markdown.md",
+  "mch_crm_historial_recuperado.md"
+];
+</script>
+<script src="js/data/history.js"></script>
+<script src="js/data/state.js"></script>
+<script src="js/data/rules.js"></script>
+<script src="js/data/pending.js"></script>
+<script src="js/data/qa.js"></script>
+<script src="js/data/visuals.js"></script>
+<script src="js/search-index.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/search.js"></script>
+<script src="js/page-render.js"></script>
+<script src="js/app.js"></script>
+</body></html>

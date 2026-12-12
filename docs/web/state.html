@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Estado actual — CRM Michulerías</title>
+<link rel="stylesheet" href="css/hub.css">
+</head><body>
+<div class="layout">
+<div id="hub-sidebar"></div>
+<main id="hub-main">
+<h1>🧩 Estado actual verificado</h1>
+<p>Estado por módulo, exclusivamente desde las matrices <code>_mat_*.md</code> (verificadas contra el código con greps y PRAGMA read-only al 13/09). Cada dato cita su matriz. Sin suposiciones ni pendientes.</p>
+<div class="chart-box" id="backend-note"></div>
+<div class="mod-tabs" id="mod-tabs"></div>
+<div id="mod-panels"></div>
+
+<footer id="hub-footer"></footer>
+</main>
+</div>
+<script>
+window.HUB_PAGE_SOURCES = [
+  "docs/_mat_endpoints_by_module.md",
+  "docs/_mat_sqlite_tables.md",
+  "docs/_mat_offline_stores.md",
+  "docs/_mat_pages.md",
+  "docs/_mat_notes.md"
+];
+</script>
+<script src="js/data/history.js"></script>
+<script src="js/data/state.js"></script>
+<script src="js/data/rules.js"></script>
+<script src="js/data/pending.js"></script>
+<script src="js/data/qa.js"></script>
+<script src="js/data/visuals.js"></script>
+<script src="js/search-index.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/search.js"></script>
+<script src="js/page-render.js"></script>
+<script src="js/app.js"></script>
+</body></html>

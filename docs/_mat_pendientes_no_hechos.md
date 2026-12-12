@@ -1,0 +1,14 @@
+- DEV-06: auditoría de devoluciones (ticket pendiente en sesión para aprobación/rechazo de Dueño/Admin en arqueo).
+- SES-02: integrar el salario del vendedor al modal de cierre (acumulado + checkbox "Solicitar cobro") — WageRequestsPanel existe pero no está integrado.
+- SES-03: liquidación del salario desde el efectivo del turno (descontar o diferir a caja central).
+- SES-04: redondeo a centenas ±$100 + desglose del pago por administración (en parte ya entró al bloque EXCEL-01, pendiente cerrar).
+- Control de Efectivo definitivo por moneda (MN/USD/EUR/Transferencias con saldos por columna, según el Excel de Yoe) — parcial (Fase A backend hecha, faltan las hojas 2 y 3 del Excel).
+- EXP-01: gastos offline (IndexedDB) y EXP-02: gastos con pago híbrido efectivo/transferencia/mixto.
+- UI-01: indicador móvil de conexión WiFi en el header; UI-02: notificaciones con deep linking.
+- Origen de fecha configurable (server/internet/dispositivo) — en espera de VPS.
+- Segunda parte del backlog EXCEL dictada por audio (Hoja 2 "Control de Efectivo" y Hoja 3 "Resumen y Análisis"): NO implementada aún por decisión expresa de Yoe.
+- Parser de mensajes de WhatsApp de Yaisel (control de efectivo diario): explícitamente pausado — "Lo del parser de mensajes WhatsApp de Yaisel no lo haremos por ahora" (retomable vía mini-app Telegram o /control-efectivo del CRM).
+- Rediseño completo de /análisis con gráficos (boceto aprobado vía Codex): implementación iniciada pero sin cerrar al 13-14/09.
+- Seguridad de los documentos de identidad (DNI/frente/dorso) subidos de usuarios: "eso tenemos que verlo después".
+- Posiciones de nodos del Nexus guardadas por dispositivo (pedido el 28/08, estado no confirmado como terminado).
+- Reproductor/formateador del reporte diario de cierre en Telegram: "la idea que tenía era otra... nada, lo dejamos para después, lo seguimos desarrollando después".

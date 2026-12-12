@@ -1,38 +1,82 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { 
-  fetchProducts, 
-  fetchSettings, 
+import {
+  fetchProducts,
+  fetchSettings,
   createProduct,
-  updateProduct, 
+  updateProduct,
   deleteProduct,
-  unifyProducts 
+  unifyProducts,
+  fetchEntryDocs,
 } from '../api';
-import { useCart } from '../components/CartProvider';
 import ProductTable from '../components/ProductTable';
 import ProductForm from '../components/ProductForm';
 import Gallery from '../components/Gallery';
+import EntradasHistorial from './EntradasHistorial';
+import EntryRegistration from '../components/entradas/EntryRegistration';
 
-import { 
-  Plus, 
-  Search, 
-  X, 
-  List, 
-  LayoutGrid, 
-  Layers, 
-  FileSpreadsheet, 
-  FileText, 
+import {
+  Plus,
+  Search,
+  X,
+  List,
+  LayoutGrid,
+  Layers,
+  FileSpreadsheet,
+  FileText,
   AlertCircle,
   Sparkles,
   TrendingUp,
   DollarSign,
-  PackageCheck
+  PackagePlus,
+  Building2,
+  Warehouse,
+  History
 } from 'lucide-react';
+import { activeCompanyFromStorage } from '../components/entradas/entryShared';
+import { apiGetCompanies } from '../lib/companies';
+import { apiGetInventories } from '../lib/inventories';
+
+// --- Vista Entradas: tabs, contexto y filtros (helpers de módulo) ---
+
+// El tab de registro se eliminó de la UI: 'registrar' (legacy) y cualquier valor
+// desconocido se normalizan hacia la vista Productos, donde vive la entrada.
+const PRODUCTS_TAB = 'productos';
+const HISTORIAL_TAB = 'historial';
+const normalizeEntradasTab = (raw) => (raw === HISTORIAL_TAB ? HISTORIAL_TAB : PRODUCTS_TAB);
+
+// Precio mostrado del producto: mismo predicado que ProductTable y los totales del
+// dashboard (actual_sale_price ?? sale_price_manual).
+const displayedSalePrice = (product) => {
+  const value = parseFloat(product?.actual_sale_price ?? product?.sale_price_manual);
+  return Number.isFinite(value) ? value : 0;
+};
+
+// Filtro por precio mostrado: exacto (epsilon 0.005 por el redondeo a 2 decimales de la
+// grilla) o rango con extremos abiertos.
+const matchesPriceFilter = (product, mode, exact, min, max) => {
+  if (mode === 'exact') {
+    const target = parseFloat(exact);
+    if (exact === '' || !Number.isFinite(target)) return true;
+    return Math.abs(displayedSalePrice(product) - target) < 0.005;
+  }
+  if (mode === 'range') {
+    const price = displayedSalePrice(product);
+    const lo = parseFloat(min);
+    const hi = parseFloat(max);
+    const minOk = min === '' || !Number.isFinite(lo) || price >= lo;
+    const maxOk = max === '' || !Number.isFinite(hi) || price <= hi;
+    return minOk && maxOk;
+  }
+  return true;
+};
 
 export default function EntradasPage() {
-  const { currentInventory } = useCart();
+  // Productos y stock se scopean exclusivamente al almacén elegido arriba.
+  // No se usa el inventario global como fallback: sin almacén no hay catálogo.
+  const [historyRefresh, setHistoryRefresh] = useState(0);
 
   // Estados de datos
   const [products, setProducts] = useState([]);
@@ -56,6 +100,73 @@ export default function EntradasPage() {
   const [selectedProductIds, setSelectedProductIds] = useState([]);
   const [unifyDraft, setUnifyDraft] = useState(null);
 
+  // Pestañas: Productos | Historial de entradas.
+  // El registro ya no es una pestaña: es un panel integrado dentro de Productos.
+  const [activeTab, setActiveTab] = useState(() => normalizeEntradasTab(localStorage.getItem('mch_entradas_tab')));
+  useEffect(() => { localStorage.setItem('mch_entradas_tab', activeTab); }, [activeTab]);
+
+  // Filtro por precio mostrado (barra de productos): exacto o rango
+  const [priceFilterMode, setPriceFilterMode] = useState('all'); // all | exact | range
+  const [priceExact, setPriceExact] = useState('');
+  const [priceMin, setPriceMin] = useState('');
+  const [priceMax, setPriceMax] = useState('');
+
+  // Contexto empresa/almacén destino (selector único, arriba de Productos)
+  const [companies, setCompanies] = useState([]);
+  const [companyId, setCompanyId] = useState(() => activeCompanyFromStorage()?.id || '');
+  const [warehouses, setWarehouses] = useState([]);
+  const [warehouseId, setWarehouseId] = useState('');
+  const [contextLoading, setContextLoading] = useState(true);
+  const [intakeOpen, setIntakeOpen] = useState(false);
+  const [intakeLocked, setIntakeLocked] = useState(false);
+  const intakeLockedRef = useRef(false);
+  useEffect(() => { intakeLockedRef.current = intakeLocked; }, [intakeLocked]);
+
+  const handleHistoryChanged = useCallback(() => {
+    setHistoryRefresh(value => value + 1);
+    setRefresh(value => value + 1);
+  }, []);
+
+  // Empresas: carga inicial + sincronización con la empresa activa global.
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      setContextLoading(true);
+      try {
+        const list = await apiGetCompanies();
+        if (!alive) return;
+        const items = Array.isArray(list) ? list : [];
+        setCompanies(items);
+        const active = activeCompanyFromStorage();
+        const valid = items.find(c => String(c.id) === String(active?.id));
+        setCompanyId(prev => valid?.id || (items.some(c => String(c.id) === String(prev)) ? prev : (items[0]?.id || '')));
+      } catch (e) {
+        console.error('Error al cargar empresas (Entradas):', e);
+      } finally { if (alive) setContextLoading(false); }
+    };
+    load();
+    const change = e => {
+      const next = e.detail?.id != null ? String(e.detail.id) : '';
+      if (!next || intakeLockedRef.current) return; // borrador abierto: no se cambia el destino
+      setCompanyId(next);
+    };
+    window.addEventListener('mch_company_changed', change);
+    return () => { alive = false; window.removeEventListener('mch_company_changed', change); };
+  }, []);
+
+  // Al cambiar de empresa se recargan sus almacenes activos (solo type 'warehouse').
+  useEffect(() => {
+    if (!companyId) { setWarehouses([]); setWarehouseId(''); return; }
+    let alive = true;
+    apiGetInventories(companyId).then(data => {
+      if (!alive) return;
+      const active = (Array.isArray(data) ? data : data?.inventories || []).filter(inv => String(inv.type).toLowerCase() === 'warehouse' && String(inv.company_id) === String(companyId) && !inv.archived_at);
+      setWarehouses(active);
+      setWarehouseId(prev => active.some(inv => String(inv.id) === String(prev)) ? prev : (active[0]?.id || ''));
+    }).catch(e => { if (alive) { setWarehouses([]); console.error('Error al cargar almacenes (Entradas):', e); } });
+    return () => { alive = false; };
+  }, [companyId]);
+
   // Guardar configuración de filtros en localStorage
   useEffect(() => {
     localStorage.setItem('mch_sort_mode', sortMode);
@@ -69,35 +180,60 @@ export default function EntradasPage() {
     localStorage.setItem('mch_view_mode', viewMode);
   }, [viewMode]);
 
-  // Cargar productos y configuración
+  // Cargar catálogo del almacén seleccionado y configuración. Si no existe un
+  // almacén válido, vaciar el catálogo para no filtrar/editar stock de otro POS.
   useEffect(() => {
+    let alive = true;
+    const loadData = async () => {
+      setLoading(true);
+      try {
+        if (!warehouseId) {
+          if (alive) {
+            setProducts([]);
+            setSettings({});
+          }
+          return;
+        }
+        const [prods, sets] = await Promise.all([
+          fetchProducts('', warehouseId),
+          fetchSettings()
+        ]);
+        if (!alive) return;
+        setProducts(Array.isArray(prods) ? prods : []);
+        setSettings(sets || {});
+      } catch (e) {
+        if (alive) {
+          setProducts([]);
+          console.error('Error al cargar datos del almacén:', e);
+        }
+      } finally {
+        if (alive) setLoading(false);
+      }
+    };
     loadData();
-  }, [currentInventory, refresh]);
-
-  const loadData = async () => {
-    setLoading(true);
-    try {
-      const [prods, sets] = await Promise.all([
-        fetchProducts('', currentInventory),
-        fetchSettings()
-      ]);
-      setProducts(Array.isArray(prods) ? prods : []);
-      setSettings(sets || {});
-    } catch (e) {
-      console.error('Error al cargar datos del inventario:', e);
-    } finally {
-      setLoading(false);
-    }
-  };
+    return () => { alive = false; };
+  }, [warehouseId, refresh]);
 
   const handleProductUpdated = () => {
     setRefresh(prev => prev + 1);
   };
 
+  const stockForWarehouse = useCallback((product) => {
+    if (!warehouseId || product?.inventory?.[warehouseId] === undefined) return 0;
+    return Number(product.inventory[warehouseId]) || 0;
+  }, [warehouseId]);
+
+  const warehouseLabel = useMemo(
+    () => warehouses.find(inv => String(inv.id) === String(warehouseId))?.name || warehouseId || 'sin almacén',
+    [warehouses, warehouseId]
+  );
+
+  const scopeSuffix = warehouseId ? warehouseId.toUpperCase() : 'SIN_ALMACEN';
+
   // Selección de productos para unificar
   const toggleProductSelection = useCallback((id) => {
     if (!isUnifyMode) return;
-    setSelectedProductIds(prev => 
+    setSelectedProductIds(prev =>
       prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
     );
   }, [isUnifyMode]);
@@ -108,12 +244,7 @@ export default function EntradasPage() {
       return alert('Seleccioná al menos dos productos para unificar.');
     }
 
-    const totalQuantity = selected.reduce((sum, p) => {
-      const qty = (p.inventory && p.inventory[currentInventory] !== undefined) 
-        ? p.inventory[currentInventory] 
-        : (p.quantity ?? p.total_quantity ?? 0);
-      return sum + (Number(qty) || 0);
-    }, 0);
+    const totalQuantity = selected.reduce((sum, p) => sum + stockForWarehouse(p), 0);
 
     const averageCost = selected.reduce((sum, p) => sum + (Number(p.cost_mx) || 0), 0) / selected.length;
     const images = selected.flatMap(p => (Array.isArray(p.images) && p.images.length > 0) ? p.images : (p.image ? [p.image] : []));
@@ -160,6 +291,12 @@ export default function EntradasPage() {
       if (editingProduct) {
         await updateProduct(editingProduct.id, formData);
       } else {
+        if (!warehouseId) {
+          throw new Error('Elegí un almacén antes de crear el producto.');
+        }
+        // El alta nace en el mismo almacén que scopea la grilla; nunca usar el
+        // inventario global del POS, porque podría crear stock en otra sede.
+        if (!formData.has('inventory_id')) formData.append('inventory_id', warehouseId);
         await createProduct(formData);
       }
       setIsModalOpen(false);
@@ -180,6 +317,14 @@ export default function EntradasPage() {
       alert('Error al eliminar producto');
     }
   };
+
+  useEffect(() => {
+    if (!warehouseId && editingProduct) {
+      setEditingProduct(null);
+      setIsModalOpen(false);
+      return;
+    }
+  }, [warehouseId, editingProduct, isModalOpen]);
 
   // Opciones de colores de etiqueta
   const labelOptions = [
@@ -204,7 +349,9 @@ export default function EntradasPage() {
       const productLabel = p.label_color || 'none';
       const matchesLabel = labelFilter === 'all' || productLabel === labelFilter;
 
-      return matchesSearch && matchesLabel;
+      const matchesPrice = matchesPriceFilter(p, priceFilterMode, priceExact, priceMin, priceMax);
+
+      return matchesSearch && matchesLabel && matchesPrice;
     });
 
     const sorted = [...visible];
@@ -216,14 +363,12 @@ export default function EntradasPage() {
     }
 
     return sorted;
-  }, [products, searchTerm, labelFilter, sortMode]);
+  }, [products, searchTerm, labelFilter, sortMode, priceFilterMode, priceExact, priceMin, priceMax]);
 
   // Cálculo de totales financieros para el Dashboard superior
   const totals = useMemo(() => {
     const t = filteredProducts.reduce((acc, p) => {
-      const qty = (p.inventory && p.inventory[currentInventory] !== undefined) 
-        ? parseFloat(p.inventory[currentInventory]) || 0 
-        : parseFloat(p.quantity ?? p.total_quantity) || 0;
+      const qty = stockForWarehouse(p);
       const costMN = parseFloat(p.cost_mn) || 0;
       const saleMN = parseFloat(p.actual_sale_price ?? p.sale_price_manual) || 0;
       acc.cost += costMN * qty;
@@ -234,14 +379,12 @@ export default function EntradasPage() {
     t.profit = t.sales - t.cost;
     t.rentability = t.cost > 0 ? (t.profit / t.cost) * 100 : 0;
     return t;
-  }, [filteredProducts, currentInventory]);
+  }, [filteredProducts, stockForWarehouse]);
 
   // Exportación a Excel con fórmulas de conversión y margen
   const exportToExcel = () => {
     const exportData = filteredProducts.map(p => {
-      const qty = (p.inventory && p.inventory[currentInventory] !== undefined) 
-        ? (p.inventory[currentInventory] || 0) 
-        : (p.quantity ?? p.total_quantity ?? 0);
+      const qty = stockForWarehouse(p);
 
       return {
         'cantidad': qty,
@@ -289,14 +432,14 @@ export default function EntradasPage() {
     });
 
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, `Entradas_${currentInventory.toUpperCase()}`);
-    XLSX.writeFile(wb, `Entradas_${currentInventory.toUpperCase()}_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, `Entradas_${scopeSuffix}`);
+    XLSX.writeFile(wb, `Entradas_${scopeSuffix}_${new Date().toISOString().split('T')[0]}.xlsx`);
   };
 
   // Exportación a PDF con Grilla fluida y fotos cuadradas sin deformación
   const exportToPDF = async () => {
     const doc = new jsPDF();
-    doc.text(`Miss Chulerías - Entradas (${currentInventory.toUpperCase()})`, 14, 15);
+    doc.text(`Miss Chulerías - Entradas (${warehouseLabel})`, 14, 15);
     doc.setFontSize(10);
     doc.text(`Fecha: ${new Date().toLocaleDateString()}`, 14, 22);
 
@@ -400,9 +543,7 @@ export default function EntradasPage() {
       doc.rect(cardX, cardY, cardWidth, layout.cardHeight);
 
       const hasMultiplePhotos = p.imageData.length >= 2;
-      const qty = (p.inventory && p.inventory[currentInventory] !== undefined) 
-        ? p.inventory[currentInventory] 
-        : (p.quantity ?? p.total_quantity ?? 0);
+      const qty = stockForWarehouse(p);
       const qtyText = String(qty);
       const priceText = `$${(parseFloat(p.actual_sale_price ?? p.sale_price_manual) || 0).toFixed(2)}`;
 
@@ -496,15 +637,10 @@ export default function EntradasPage() {
       }
     });
 
-    doc.save(`Entradas_${currentInventory.toUpperCase()}_${new Date().toISOString().split('T')[0]}.pdf`);
+    doc.save(`Entradas_${scopeSuffix}_${new Date().toISOString().split('T')[0]}.pdf`);
   };
 
-  const lowStockCount = filteredProducts.filter(p => {
-    const stock = (p.inventory && p.inventory[currentInventory] !== undefined)
-      ? p.inventory[currentInventory]
-      : (p.quantity ?? p.total_quantity ?? 0);
-    return stock < 5;
-  }).length;
+  const lowStockCount = filteredProducts.filter(p => stockForWarehouse(p) < 5).length;
 
   if (loading) {
     return (
@@ -519,7 +655,71 @@ export default function EntradasPage() {
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6">
-      
+      {/* 0. PESTAÑAS: PRODUCTOS | HISTORIAL DE ENTRADAS */}
+      <div className="flex items-center gap-2 bg-card/30 p-1.5 rounded-2xl border border-border/50 w-fit flex-wrap">
+        <button
+          onClick={() => setActiveTab(PRODUCTS_TAB)}
+          className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === PRODUCTS_TAB ? 'bg-cyan-500 text-white shadow-sm' : 'text-muted-foreground hover:bg-slate-700/50'}`}
+        >
+          <LayoutGrid className="w-3.5 h-3.5" /> Productos
+        </button>
+        <button
+          onClick={() => setActiveTab(HISTORIAL_TAB)}
+          className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold transition-all ${activeTab === HISTORIAL_TAB ? 'bg-cyan-500 text-white shadow-sm' : 'text-muted-foreground hover:bg-slate-700/50'}`}
+        >
+          <History className="w-3.5 h-3.5" />
+          Historial de entradas
+        </button>
+      </div>
+
+      {activeTab === HISTORIAL_TAB ? (
+        <EntradasHistorial companyId={companyId} warehouseId={warehouseId} refreshKey={historyRefresh} onChanged={handleHistoryChanged} />
+      ) : (
+      <>
+      {/* CONTEXTO EMPRESA / ALMACÉN DESTINO (selector único, arriba de Productos) */}
+      <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-end justify-between bg-card/30 p-3 rounded-2xl border border-border/50">
+        <div className="grid sm:grid-cols-2 gap-3 flex-1">
+          <div className="text-xs font-bold text-muted-foreground flex flex-col gap-1">
+            <span className="flex items-center gap-1.5"><Building2 className="w-3.5 h-3.5 text-cyan-400" />Empresa activa</span>
+            <span className="rounded-xl border border-slate-700/70 bg-slate-900/50 text-foreground text-sm font-semibold px-3 py-2">
+              {companies.find(c => String(c.id) === String(companyId))?.name || activeCompanyFromStorage()?.name || 'Sin empresa activa'}
+            </span>
+          </div>
+          <label className="text-xs font-bold text-muted-foreground flex flex-col gap-1">
+            <span className="flex items-center gap-1.5"><Warehouse className="w-3.5 h-3.5 text-cyan-400" />Almacén destino (entrada)</span>
+            <select
+              value={warehouseId}
+              disabled={intakeLocked || !companyId}
+              onChange={(e) => setWarehouseId(e.target.value)}
+              className="rounded-xl border border-slate-700 bg-slate-800 text-foreground text-sm font-semibold px-3 py-2 outline-none focus:border-cyan-500 disabled:opacity-50"
+            >
+              <option value="">Seleccionar almacén</option>
+              {warehouses.map(inv => <option key={inv.id} value={inv.id}>{inv.name}</option>)}
+            </select>
+          </label>
+        </div>
+        {!contextLoading && companyId && warehouses.length === 0 && (
+          <span className="text-xs text-amber-300 flex items-center gap-2 lg:pb-2">
+            <Warehouse className="w-4 h-4" />Esta empresa no tiene almacenes activos.
+          </span>
+        )}
+      </div>
+
+      {/* PANEL DE ENTRADA AL ALMACÉN (integrado, sin pestaña propia) */}
+      {intakeOpen && (
+        <EntryRegistration
+          settings={settings}
+          companyId={companyId}
+          inventoryId={warehouseId}
+          warehouses={warehouses}
+          onCompanyChange={setCompanyId}
+          onInventoryChange={setWarehouseId}
+          onLockChange={setIntakeLocked}
+          onSaved={() => setRefresh(prev => prev + 1)}
+        />
+      )}
+      {/* 1. DASHBOARD DE TOTALES */}
+
       {/* 1. DASHBOARD FINANCIERO SUPERIOR */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Costo Total MN */}
@@ -527,7 +727,7 @@ export default function EntradasPage() {
           <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-2">Costo Total MN</span>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-black text-foreground">
-              ${totals.cost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ${totals.cost.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
             </span>
             <span className="text-xs font-medium text-muted-foreground">MN</span>
           </div>
@@ -538,7 +738,7 @@ export default function EntradasPage() {
           <span className="text-xs font-bold text-cyan-400 uppercase tracking-wider mb-2">Venta Estimada</span>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-black text-cyan-400">
-              ${totals.sales.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ${totals.sales.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
             </span>
             <span className="text-xs font-medium text-muted-foreground">MN</span>
           </div>
@@ -549,7 +749,7 @@ export default function EntradasPage() {
           <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider mb-2">Ganancia Bruta</span>
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-black text-emerald-400">
-              ${totals.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ${totals.profit.toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
             </span>
             <span className="text-xs font-medium text-muted-foreground">MN</span>
           </div>
@@ -566,125 +766,200 @@ export default function EntradasPage() {
         </div>
       </div>
 
-      {/* 2. BARRA DE HERRAMIENTAS: BÚSQUEDA, ORDEN, ETIQUETA, VISTAS, EXPORTAR Y ACCIONES */}
-      <div className="flex flex-col xl:flex-row gap-3 items-stretch xl:items-center justify-between bg-card/30 p-3 rounded-2xl border border-border/50">
-        
-        {/* Buscador */}
-        <div className="relative flex-1 min-w-[240px]">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-          <input
-            type="text"
-            value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Buscar por nombre o código de producto..."
-            className="w-full pl-9 pr-9 py-2 bg-slate-800/60 border border-slate-700 rounded-xl text-foreground placeholder-muted-foreground focus:outline-none focus:border-cyan-500 text-sm"
-          />
-          {searchTerm && (
-            <button
-              onClick={() => setSearchTerm('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-1"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-
-        {/* Filtros: Orden A-Z y Etiquetas */}
-        <div className="flex flex-wrap sm:flex-nowrap gap-2 items-center">
-          <select
-            value={sortMode}
-            onChange={(e) => setSortMode(e.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-bold shadow-sm outline-none focus:border-cyan-500"
-            title="Ordenar productos"
-          >
-            <option value="original">Orden original</option>
-            <option value="name_asc">Nombre A-Z</option>
-            <option value="name_desc">Nombre Z-A</option>
-          </select>
-
-          <select
-            value={labelFilter}
-            onChange={(e) => setLabelFilter(e.target.value)}
-            className="px-3 py-2 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-bold shadow-sm outline-none focus:border-cyan-500"
-            title="Filtrar por color de etiqueta"
-          >
-            {labelOptions.map(option => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-
-          {/* Switch Modo Lista / Cuadrícula */}
-          <div className="flex items-center bg-slate-800 border border-slate-700 rounded-xl overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setViewMode('list')}
-              className={`p-2 text-xs font-bold transition-colors ${
-                viewMode === 'list' ? 'bg-cyan-500 text-white' : 'text-slate-400 hover:bg-slate-700'
-              }`}
-              title="Vista Lista"
-            >
-              <List className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('grid')}
-              className={`p-2 text-xs font-bold transition-colors ${
-                viewMode === 'grid' ? 'bg-cyan-500 text-white' : 'text-slate-400 hover:bg-slate-700'
-              }`}
-              title="Vista Cuadrícula"
-            >
-              <LayoutGrid className="w-4 h-4" />
-            </button>
+      {/* 2. BARRA DE HERRAMIENTAS REORGANIZADA */}
+      <div className="bg-card/40 p-3 sm:p-4 rounded-2xl border border-border/50 shadow-sm space-y-3">
+        {/* Fila 1: Búsqueda amplia y acciones principales */}
+        <div className="flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
+          {/* Buscador */}
+          <div className="relative flex-1 min-w-[260px]">
+            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Buscar por nombre o código de producto..."
+              className="w-full pl-10 pr-9 py-2.5 bg-slate-800/80 border border-slate-700/80 rounded-xl text-foreground placeholder-muted-foreground focus:outline-none focus:border-cyan-500 text-sm transition-colors shadow-inner"
+            />
+            {searchTerm && (
+              <button
+                onClick={() => setSearchTerm('')}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground p-1 transition-colors"
+                title="Limpiar búsqueda"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
-          {/* Exportar Excel & PDF */}
-          <button
-            onClick={exportToExcel}
-            className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600/80 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
-            title="Descargar Excel"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Excel</span>
-          </button>
+          {/* Acciones principales de catálogo */}
+          <div className="flex items-center gap-2 self-end md:self-auto flex-wrap">
+            {/* Botón Unificar */}
+            <button
+              onClick={() => {
+                setIsUnifyMode(prev => !prev);
+                setSelectedProductIds([]);
+                setUnifyDraft(null);
+              }}
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all shadow-sm ${
+                isUnifyMode
+                  ? 'bg-amber-500 hover:bg-amber-600 text-white shadow-amber-500/20'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
+              }`}
+              title="Seleccionar productos para unificar"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>{isUnifyMode ? 'Cancelar' : 'Unificar'}</span>
+            </button>
 
-          <button
-            onClick={exportToPDF}
-            className="flex items-center gap-1.5 px-3 py-2 bg-rose-600/80 hover:bg-rose-600 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
-            title="Descargar Catálogo PDF"
-          >
-            <FileText className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">PDF</span>
-          </button>
+            {/* Acción contextual: recibir stock al almacén elegido */}
+            <button
+              onClick={() => setIntakeOpen(prev => !prev)}
+              disabled={!companyId || !warehouseId}
+              className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all shadow-sm ${
+                intakeOpen
+                  ? 'bg-amber-500 hover:bg-amber-600 text-white shadow-amber-500/20'
+                  : 'bg-teal-600 hover:bg-teal-500 text-white shadow-teal-600/20'
+              } disabled:opacity-40 disabled:cursor-not-allowed`}
+              title={companyId && warehouseId ? 'Registrar una entrada al almacén seleccionado' : 'Elegí almacén destino arriba'}
+            >
+              <PackagePlus className="w-3.5 h-3.5" />
+              <span>{intakeOpen ? 'Cerrar entrada' : 'Entrada al almacén'}</span>
+            </button>
 
-          {/* Botón Unificar */}
-          <button
-            onClick={() => {
-              setIsUnifyMode(prev => !prev);
-              setSelectedProductIds([]);
-              setUnifyDraft(null);
-            }}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold transition-all shadow-sm ${
-              isUnifyMode 
-                ? 'bg-amber-500 hover:bg-amber-600 text-white' 
-                : 'bg-purple-600 hover:bg-purple-700 text-white'
-            }`}
-            title="Seleccionar productos para unificar"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>{isUnifyMode ? 'Cancelar' : 'Unificar'}</span>
-          </button>
+            {/* Botón Nuevo Producto */}
+            <button
+              onClick={() => {
+                setEditingProduct(null);
+                setIsModalOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-4 py-2 bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-all shadow-sm shadow-cyan-500/20 whitespace-nowrap"
+              disabled={!warehouseId}
+              title={warehouseId ? 'Crear un nuevo producto' : 'Elegí un almacén arriba'}
+            >
+              <Plus className="w-4 h-4" />
+              <span>Nuevo</span>
+            </button>
+          </div>
+        </div>
 
-          {/* Botón Nuevo Producto */}
-          <button
-            onClick={() => {
-              setEditingProduct(null);
-              setIsModalOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-4 py-2 bg-cyan-500 hover:bg-cyan-600 text-white rounded-xl text-xs font-bold transition-all shadow-sm whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Nuevo</span>
-          </button>
+        {/* Fila 2: Filtros compactos, herramientas de visualización y exportación */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-border/40">
+          {/* Grupo de Filtros */}
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Ordenamiento */}
+            <select
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value)}
+              className="px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-semibold shadow-sm outline-none focus:border-cyan-500 transition-colors cursor-pointer"
+              title="Ordenar productos"
+            >
+              <option value="original">Orden original</option>
+              <option value="name_asc">Nombre A-Z</option>
+              <option value="name_desc">Nombre Z-A</option>
+            </select>
+
+            {/* Etiquetas */}
+            <select
+              value={labelFilter}
+              onChange={(e) => setLabelFilter(e.target.value)}
+              className="px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-800 text-foreground text-xs font-semibold shadow-sm outline-none focus:border-cyan-500 transition-colors cursor-pointer"
+              title="Filtrar por color de etiqueta"
+            >
+              {labelOptions.map(option => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
+            </select>
+
+            {/* Filtro por precio mostrado */}
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-slate-700 bg-slate-800 shadow-sm">
+              <select
+                value={priceFilterMode}
+                onChange={(e) => setPriceFilterMode(e.target.value)}
+                className="bg-transparent text-foreground text-xs font-semibold outline-none cursor-pointer"
+                title="Filtrar por precio de venta"
+              >
+                <option value="all">Precio: todos</option>
+                <option value="exact">Precio exacto</option>
+                <option value="range">Rango de precio</option>
+              </select>
+              {priceFilterMode === 'exact' && (
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={priceExact}
+                  onChange={(e) => setPriceExact(e.target.value)}
+                  placeholder="Precio"
+                  className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-foreground outline-none focus:border-cyan-500"
+                />
+              )}
+              {priceFilterMode === 'range' && (
+                <div className="flex items-center gap-1">
+                  <input type="number" min="0" step="0.01" value={priceMin} onChange={(e) => setPriceMin(e.target.value)} placeholder="Mín" className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-foreground outline-none focus:border-cyan-500" />
+                  <span className="text-muted-foreground text-xs">–</span>
+                  <input type="number" min="0" step="0.01" value={priceMax} onChange={(e) => setPriceMax(e.target.value)} placeholder="Máx" className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-foreground outline-none focus:border-cyan-500" />
+                </div>
+              )}
+              {priceFilterMode !== 'all' && (priceExact || priceMin || priceMax) && (
+                <button
+                  type="button"
+                  onClick={() => { setPriceExact(''); setPriceMin(''); setPriceMax(''); }}
+                  className="text-muted-foreground hover:text-foreground p-0.5 transition-colors"
+                  title="Limpiar filtro de precio"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Grupo de Visualización y Exportación */}
+          <div className="flex items-center gap-2">
+            {/* Switch Modo Lista / Cuadrícula */}
+            <div className="flex items-center bg-slate-800 border border-slate-700 rounded-xl overflow-hidden p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('list')}
+                className={`p-1.5 rounded-lg text-xs font-bold transition-all ${
+                  viewMode === 'list' ? 'bg-cyan-500 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="Vista Lista"
+              >
+                <List className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('grid')}
+                className={`p-1.5 rounded-lg text-xs font-bold transition-all ${
+                  viewMode === 'grid' ? 'bg-cyan-500 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="Vista Cuadrícula"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="h-4 w-[1px] bg-slate-700/60 hidden sm:block mx-1"></div>
+
+            {/* Exportar Excel & PDF */}
+            <button
+              onClick={exportToExcel}
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-emerald-400 border border-slate-700 rounded-xl text-xs font-semibold transition-all shadow-sm"
+              title="Descargar Excel"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden sm:inline">Excel</span>
+            </button>
+
+            <button
+              onClick={exportToPDF}
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-rose-400 border border-slate-700 rounded-xl text-xs font-semibold transition-all shadow-sm"
+              title="Descargar Catálogo PDF"
+            >
+              <FileText className="w-3.5 h-3.5 text-rose-400" />
+              <span className="hidden sm:inline">PDF</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -710,7 +985,7 @@ export default function EntradasPage() {
         <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 flex items-center gap-3">
           <AlertCircle className="w-5 h-5 text-rose-400 flex-shrink-0" />
           <span className="text-rose-400 text-sm">
-            Hay {lowStockCount} productos con stock bajo en la sede <strong>{currentInventory.toUpperCase()}</strong>.
+            Hay {lowStockCount} productos con stock bajo en el almacén <strong>{warehouseLabel}</strong>.
           </span>
         </div>
       )}
@@ -719,7 +994,7 @@ export default function EntradasPage() {
       <div onClick={() => { if (!isUnifyMode) setSelectedProductIds([]); }}>
         <ProductTable
           products={filteredProducts}
-          currentInventory={currentInventory}
+          currentInventory={warehouseId}
           onProductUpdated={handleProductUpdated}
           onEdit={(product) => {
             setEditingProduct(product);
@@ -736,6 +1011,7 @@ export default function EntradasPage() {
 
       {/* 6. MODAL DE PRODUCTO (REUTILIZADO PARA CREAR, EDITAR Y UNIFICAR) */}
       <ProductForm
+        inventoryId={warehouseId}
         isOpen={isModalOpen || Boolean(unifyDraft)}
         onClose={() => {
           setIsModalOpen(false);
@@ -753,6 +1029,8 @@ export default function EntradasPage() {
         viewGallery={viewGallery}
         setViewGallery={setViewGallery}
       />
+      </>
+      )}
     </div>
   );
 }

@@ -3,7 +3,7 @@ import {
     Database, Upload, CheckCircle, AlertCircle, Loader2, FileArchive, 
     FolderOpen, RefreshCw, Layers, Store, ArrowRight, ShieldAlert,
     Check, X, ChevronRight, FileSpreadsheet, Package, ShoppingCart, 
-    ArrowLeftRight, Trash2, Sliders, Info
+    ArrowLeftRight, Trash2, Sliders, Info, Building2
 } from 'lucide-react';
 import api from '../api';
 
@@ -32,6 +32,52 @@ export default function MigrationTool() {
     const [importing, setImporting] = useState(false);
     const [importResult, setImportResult] = useState(null);
     const [importError, setImportError] = useState(null);
+    // Fase Empresas (Yoe 11-sep): elegir a qué empresa entra la importación
+    const [companies, setCompanies] = useState([]);
+    const [selectedCompanyId, setSelectedCompanyId] = useState('');
+    const [companyInventoryIds, setCompanyInventoryIds] = useState([]);
+    const [companyInventories, setCompanyInventories] = useState([]);
+    const [inventoryCountsLoaded, setInventoryCountsLoaded] = useState(false);
+
+    const loadCompanyInventories = (companyId) => {
+        if (!companyId) {
+            setCompanyInventoryIds([]);
+            setInventoryCountsLoaded(true);
+            return Promise.resolve();
+        }
+        setInventoryCountsLoaded(false);
+        return api.get(`/inventories?company_id=${encodeURIComponent(companyId)}`)
+            .then(r => {
+                const list = Array.isArray(r.data) ? r.data : (r.data?.inventories || []);
+                setCompanyInventories(list);
+                setCompanyInventoryIds(list.map(i => String(i.id)));
+                setInventoryCountsLoaded(true);
+            })
+            .catch(() => {
+                setCompanyInventories([]);
+                setCompanyInventoryIds([]);
+                setInventoryCountsLoaded(false);
+            });
+    };
+
+    useEffect(() => {
+        if (selectedCompanyId) loadCompanyInventories(selectedCompanyId);
+    }, [selectedCompanyId]);
+
+// Si se crea una empresa nueva, recargar el selector la hace visible inmediatamente.
+    const reloadCompanies = () => api.get('/companies').then(r => {
+        const list = Array.isArray(r.data) ? r.data : (r.data?.companies || []);
+        setCompanies(list);
+        setSelectedCompanyId(current => {
+            if (current && list.some(c => String(c.id) === String(current))) return current;
+            const defaultCompany = list.find(c => Number(c.is_default) === 1);
+            return defaultCompany ? String(defaultCompany.id) : (list.length === 1 ? String(list[0].id) : '');
+        });
+    }).catch(() => setCompanies([]));
+
+    useEffect(() => {
+        reloadCompanies();
+    }, []);
 
     // Initial check
     useEffect(() => {
@@ -69,7 +115,8 @@ export default function MigrationTool() {
                 sourceName: src.name,
                 sourceCompany: src.company,
                 isWarehouse: isWarehouse,
-                importMode: 'replace',
+                targetIsWarehouse: isWarehouse, // Yoe (11-sep): tipo editable del inventario destino
+                importMode: 'create',
                 createInventoryName: buildDefaultNewInventoryName(src),
                 targetInventoryId: src.suggestedTarget, // 'alm', 'mch1', 'mch2'
                 importInventory: true,
@@ -137,14 +184,16 @@ export default function MigrationTool() {
     };
 
     const updateImportMode = (dbFile, importMode) => {
+        const targetExists = modularConfigs[dbFile]?.targetInventoryId && companyInventoryIds.includes(String(modularConfigs[dbFile].targetInventoryId));
+        const safeMode = ['replace', 'merge'].includes(importMode) && !targetExists ? 'create' : importMode;
         setModularConfigs(prev => {
             const current = prev[dbFile] || {};
-            const isCreateWarehouse = importMode === 'create' && current.isWarehouse;
+            const isCreateWarehouse = safeMode === 'create' && current.isWarehouse;
             return {
                 ...prev,
                 [dbFile]: {
                     ...current,
-                    importMode,
+                    importMode: safeMode,
                     importSales: isCreateWarehouse ? false : current.importSales,
                     createInventoryName: current.createInventoryName || current.sourceName || 'Inventario importado'
                 }
@@ -158,6 +207,19 @@ export default function MigrationTool() {
             [dbFile]: {
                 ...prev[dbFile],
                 createInventoryName: name
+            }
+        }));
+    };
+
+    // Yoe (11-sep): el dueño decide si el inventario importado es Almacén o Punto de Venta
+    const updateTargetIsWarehouse = (dbFile, isWarehouse) => {
+        setModularConfigs(prev => ({
+            ...prev,
+            [dbFile]: {
+                ...prev[dbFile],
+                targetIsWarehouse: isWarehouse,
+                // Almacén no puede recibir ventas desglosadas (regla existente)
+                ...(isWarehouse ? { importSales: false } : {})
             }
         }));
     };
@@ -187,17 +249,49 @@ export default function MigrationTool() {
             return;
         }
 
+        // Fase Empresas (Yoe 11-sep): sin empresa elegida no se puede importar —
+        // antes los datos se insertaban contra inventarios inexistentes sin error.
+        if (!selectedCompanyId) {
+            alert(companies.length === 0
+                ? '⚠️ No hay ninguna empresa creada.\n\nCreá primero una empresa (Nexus Node → Nueva Empresa, o Configuración → Empresas) y volvé a importar.'
+                : '⚠️ Seleccioná a qué empresa va a entrar esta importación (arriba).');
+            return;
+        }
+        if (!inventoryCountsLoaded) {
+            alert('Todavía no se pudieron verificar los inventarios de la empresa seleccionada. Actualizá la lista o volvé a intentar.');
+            return;
+        }
+        const missingTargets = activeConfigs.filter(c => c.enabled && c.importMode !== 'create' && !companyInventoryIds.includes(String(c.targetInventoryId)));
+        if (missingTargets.length) {
+            alert(`No se puede importar: ${missingTargets.map(c => `“${c.sourceName}” → ${c.targetInventoryId}`).join(', ')} no apunta a un inventario existente de la empresa seleccionada. Elegí “Crear inventario nuevo” o seleccioná un destino válido.`);
+            return;
+        }
+        if (activeConfigs.some(c => c.importMode === 'replace')) {
+            const replaceConfigs = activeConfigs.filter(c => c.importMode === 'replace');
+            const mergeNames = new Map();
+            for (const c of replaceConfigs) {
+                const key = String(c.targetInventoryId);
+                mergeNames.set(key, [...(mergeNames.get(key) || []), c.sourceName]);
+            }
+            const conflicts = [...mergeNames.entries()].filter(([, names]) => names.length > 1);
+            if (conflicts.length) {
+                alert(`Sobreescritura ambigua: más de una fuente va a reemplazar el mismo destino (${conflicts.map(([id, names]) => `${id}: ${names.join(' + ')}`).join('; ')}). Usá “Mezclar” o “Crear inventario nuevo”, o dejá una sola fuente para sobreescribir.`);
+                return;
+            }
+        }
+
         // Resumen de lo que se va a sobreescribir
         const lines = activeConfigs.map(c => {
-            const targetName = c.importMode === 'create'
-                ? `Nuevo inventario: ${c.createInventoryName || c.sourceName}`
-                : (TARGET_INVENTORIES.find(t => t.id === c.targetInventoryId)?.name || c.targetInventoryId);
-            const modules = [];
-            if (c.importInventory) modules.push('Inventario');
-            if (c.importSales) modules.push('Ventas');
-            if (c.importPurchases) modules.push('Compras');
-            if (c.importLosses) modules.push('Mermas');
-            return `• "${c.sourceName}" ➡️ ${c.importMode === 'create' ? 'Crea' : 'Sobreescribe'} [${targetName}] (${modules.join(', ') || 'Ninguno'})`;
+                    const targetName = c.importMode === 'create'
+                        ? `Nuevo inventario: ${c.createInventoryName || c.sourceName}`
+                        : (TARGET_INVENTORIES.find(t => t.id === c.targetInventoryId)?.name || c.targetInventoryId);
+                    const actionLabel = c.importMode === 'create' ? 'Crea' : c.importMode === 'merge' ? 'Mezcla (suma stock)' : 'Sobreescribe';
+                    const modules = [];
+                    if (c.importInventory) modules.push('Inventario');
+                    if (c.importSales) modules.push('Ventas');
+                    if (c.importPurchases) modules.push('Compras');
+                    if (c.importLosses) modules.push('Mermas');
+                return `• "${c.sourceName}" ➡️ ${actionLabel} [${targetName}] (${modules.join(', ') || 'Ninguno'})`;
         }).join('\n');
 
         const confirmed = window.confirm(
@@ -215,11 +309,18 @@ export default function MigrationTool() {
         try {
             const res = await api.post('/admin/mnx/import-modular', {
                 mnxPath: mnxData?.path,
+                companyId: Number(selectedCompanyId),
                 configs: activeConfigs
             });
 
             setImportResult(res.data);
-            alert(`✅ ${res.data.message}\n\n• Respaldo de seguridad creado: ${res.data.summary?.safetyBackup}\n• Ventas desglosadas importadas: ${res.data.summary?.totalSalesImported} (${res.data.summary?.totalSalesItemsImported} productos)\n• Compras desglosadas importadas: ${res.data.summary?.totalPurchasesImported}\n• Mermas importadas: ${res.data.summary?.totalLossesImported}`);
+                        // El backend ya creó los inventarios, pero el Sidebar los tiene cacheados hasta
+                        // un reload manual. Avisamos a la app para que reconsulte sin recargar la página.
+                        try {
+                            window.dispatchEvent(new CustomEvent('mch_inventories_changed', { detail: res.data?.summary?.processedInventories || [] }));
+                            window.dispatchEvent(new CustomEvent('mch_companies_changed', { detail: null }));
+                        } catch (_) { /* noop */ }
+                        alert(`✅ ${res.data.message}\n\n• Respaldo de seguridad creado: ${res.data.summary?.safetyBackup}\n• Ventas desglosadas importadas: ${res.data.summary?.totalSalesImported} (${res.data.summary?.totalSalesItemsImported} productos)\n• Compras desglosadas importadas: ${res.data.summary?.totalPurchasesImported}\n• Mermas importadas: ${res.data.summary?.totalLossesImported}`);
         } catch (err) {
             setImportError(err.response?.data?.error || err.message || 'Error durante la importación');
         } finally {
@@ -233,38 +334,38 @@ export default function MigrationTool() {
     return (
         <div className="p-6 max-w-5xl mx-auto space-y-6">
             {/* Header */}
-            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-purple-950 to-slate-900 border border-purple-500/20 p-6 rounded-2xl shadow-xl">
-                <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
-                        <Database className="w-7 h-7 text-white" />
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 bg-gradient-to-r from-slate-900 via-purple-950/60 to-slate-900 border border-purple-500/20 p-6 rounded-3xl shadow-2xl">
+                <div className="flex items-center gap-4 min-w-0">
+                    <div className="w-14 h-14 shrink-0 aspect-square rounded-2xl bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/25">
+                        <Database className="w-7 h-7 text-white shrink-0" />
                     </div>
-                    <div>
-                        <h1 className="text-2xl font-bold text-white flex items-center gap-2">
+                    <div className="min-w-0">
+                        <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
                             Centro de Importación y Migración MNX
                         </h1>
-                        <p className="text-sm text-slate-300">
+                        <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-2xl leading-relaxed">
                             Carga respaldos .mnx y decidí si cada origen sobreescribe un inventario MCH o crea uno nuevo con su historial
                         </p>
                     </div>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-3 shrink-0 self-start sm:self-auto">
                     <button
                         onClick={fetchMnxStatus}
                         disabled={loadingMnx || importing}
-                        className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium border border-slate-700 transition-colors flex items-center gap-2"
+                        className="h-11 px-4 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-xs sm:text-sm font-medium border border-slate-700/80 transition-all inline-flex items-center gap-2 whitespace-nowrap active:scale-95"
                         title="Recargar archivo detectado"
                     >
-                        <RefreshCw className={`w-4 h-4 ${loadingMnx ? 'animate-spin text-cyan-400' : ''}`} />
+                        <RefreshCw className={`w-4 h-4 shrink-0 ${loadingMnx ? 'animate-spin text-cyan-400' : ''}`} />
                         <span>Actualizar</span>
                     </button>
 
                     <button
                         onClick={() => fileInputRef.current?.click()}
                         disabled={loadingMnx || importing}
-                        className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-600 hover:to-blue-700 text-white text-sm font-semibold shadow-lg shadow-cyan-500/20 transition-all flex items-center gap-2"
+                        className="h-11 px-5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-cyan-500/25 transition-all inline-flex items-center gap-2.5 whitespace-nowrap active:scale-95"
                     >
-                        <Upload className="w-4 h-4" />
+                        <Upload className="w-4 h-4 shrink-0" />
                         <span>Cargar otro .mnx</span>
                     </button>
                     <input
@@ -275,6 +376,38 @@ export default function MigrationTool() {
                         className="hidden"
                     />
                 </div>
+            </div>
+
+            {/* Fase Empresas (Yoe 11-sep): selector de empresa destino de la importación */}
+            <div className={`p-4 rounded-2xl border ${companies.length === 0 ? 'bg-red-500/10 border-red-500/40' : 'bg-slate-900/60 border-purple-500/30'} flex flex-col sm:flex-row sm:items-center gap-3`}>
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                    <Building2 className="w-5 h-5 flex-shrink-0 text-purple-300" />
+                    <div className="min-w-0">
+                        <div className="text-sm font-semibold text-white">Empresa destino de la importación</div>
+                        <div className="text-xs text-slate-400 truncate">
+                            {companies.length === 0
+                                ? '⚠️ No hay empresas creadas — la importación está bloqueada hasta que crees una.'
+                                : 'Todos los inventarios creados/actualizados quedarán bajo esta empresa.'}
+                        </div>
+                    </div>
+                </div>
+                {companies.length > 0 && (
+                    <>
+                    <select
+                        value={selectedCompanyId}
+                        onChange={(e) => setSelectedCompanyId(e.target.value)}
+                        disabled={importing}
+                        className="px-3 py-2.5 rounded-xl bg-slate-800 border border-slate-600 text-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-w-0 sm:max-w-xs"
+                    >
+                        <option value="">— Seleccioná empresa —</option>
+                        {companies.map(c => (
+                            <option key={c.id} value={String(c.id)}>{c.name || `Empresa ${c.id}`}</option>
+                        ))}
+                        {companies.length === 0 && <option value="">No hay empresas activas disponibles</option>}
+                    </select>
+                    <button type="button" onClick={reloadCompanies} className="rounded-xl border border-purple-400/40 px-3 py-2 text-xs font-semibold text-purple-200 hover:bg-purple-400/10" title="Actualizar empresas disponibles">Actualizar lista</button>
+                    </>
+                )}
             </div>
 
             {/* Error Message */}
@@ -404,43 +537,74 @@ export default function MigrationTool() {
                                                 </div>
 
                                                 {/* Selector de modo y destino */}
-                                                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-slate-950/80 p-2 rounded-xl border border-slate-800">
-                                                    <span className="text-xs font-semibold text-slate-400 whitespace-nowrap flex items-center gap-1">
-                                                        <ArrowRight className="w-3.5 h-3.5 text-cyan-400" />
-                                                        Acción:
-                                                    </span>
-                                                    <select
-                                                        value={cfg.importMode || 'replace'}
-                                                        onChange={(e) => updateImportMode(source.dbFile, e.target.value)}
-                                                        disabled={!isEnabled}
-                                                        className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 cursor-pointer"
-                                                    >
-                                                        <option value="replace">Sobreescribir existente</option>
-                                                        <option value="create">Crear inventario nuevo</option>
-                                                    </select>
-                                                    {(cfg.importMode || 'replace') === 'create' ? (
-                                                        <input
-                                                            type="text"
-                                                            value={cfg.createInventoryName || ''}
-                                                            onChange={(e) => updateCreateInventoryName(source.dbFile, e.target.value)}
-                                                            disabled={!isEnabled}
-                                                            placeholder="Nombre del inventario nuevo"
-                                                            className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 min-w-[180px]"
-                                                        />
-                                                    ) : (
+                                                <div className="flex flex-col lg:flex-row lg:items-center gap-3 bg-slate-950/90 p-3 rounded-2xl border border-slate-800/80">
+                                                    <div className="flex items-center gap-1.5 shrink-0 text-xs font-semibold text-slate-400">
+                                                        <ArrowRight className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                                                        <span>Acción:</span>
+                                                    </div>
+
+                                                    <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-0">
                                                         <select
-                                                            value={cfg.targetInventoryId || 'mch1'}
-                                                            onChange={(e) => updateTargetInventory(source.dbFile, e.target.value)}
-                                                            disabled={!isEnabled}
-                                                            className="bg-slate-900 text-white text-xs font-medium rounded-lg px-3 py-1.5 border border-slate-700 focus:outline-none focus:border-cyan-500 cursor-pointer"
+                                                            value={cfg.importMode || 'create'}
+                                                            onChange={(e) => updateImportMode(source.dbFile, e.target.value)}
+                                                            disabled={!isEnabled || !inventoryCountsLoaded}
+                                                            className="w-full sm:w-auto shrink-0 bg-slate-900 border border-slate-700 hover:border-slate-600 rounded-xl px-3 py-2 text-xs font-medium text-white focus:outline-none focus:border-cyan-500 transition-colors"
                                                         >
-                                                            {TARGET_INVENTORIES.map(t => (
-                                                                <option key={t.id} value={t.id}>
-                                                                    {t.name}
-                                                                </option>
-                                                            ))}
+                                                            <option value="replace" disabled={!companyInventoryIds.includes(String(cfg.targetInventoryId))}>Sobreescribir existente{!companyInventoryIds.includes(String(cfg.targetInventoryId)) ? ' (sin destino)' : ''}</option>
+                                                            <option value="merge" disabled={!companyInventoryIds.includes(String(cfg.targetInventoryId))}>Mezclar con existente (sumar stock){!companyInventoryIds.includes(String(cfg.targetInventoryId)) ? ' (sin destino)' : ''}</option>
+                                                            <option value="create">Crear inventario nuevo</option>
                                                         </select>
-                                                    )}
+
+                                                        {(cfg.importMode || 'create') === 'create' && (
+                                                            <input
+                                                                type="text"
+                                                                value={cfg.createInventoryName || ''}
+                                                                onChange={(e) => updateCreateInventoryName(source.dbFile, e.target.value)}
+                                                                disabled={!isEnabled}
+                                                                placeholder="Nombre del inventario nuevo"
+                                                                className="flex-1 min-w-[200px] bg-slate-900/90 text-white placeholder-slate-500 text-xs font-medium rounded-xl px-3 py-2 border border-slate-700/80 focus:outline-none focus:border-cyan-500/80 transition-colors"
+                                                            />
+                                                        )}
+
+                                                        {(cfg.importMode || 'create') !== 'create' && (
+                                                            <select
+                                                                value={cfg.targetInventoryId || ''}
+                                                                onChange={(e) => updateTargetInventory(source.dbFile, e.target.value)}
+                                                                disabled={!isEnabled || !inventoryCountsLoaded || companyInventories.length === 0}
+                                                                className="flex-1 min-w-[200px] bg-slate-900/90 text-white text-xs font-medium rounded-xl px-3 py-2 border border-slate-700/80 focus:outline-none focus:border-cyan-500/80 cursor-pointer"
+                                                            >
+                                                                <option value="">— Elegí inventario existente —</option>
+                                                                {companyInventories.map(inv => (
+                                                                    <option key={inv.id} value={String(inv.id)}>{inv.name || inv.id}</option>
+                                                                ))}
+                                                            </select>
+                                                        )}
+
+                                                        {(cfg.importMode || 'create') === 'create' && (
+                                                            <div className="shrink-0 inline-flex items-center gap-1 rounded-xl bg-slate-900 p-1 border border-slate-800">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => updateTargetIsWarehouse(source.dbFile, false)}
+                                                                    disabled={!isEnabled}
+                                                                    className={`h-8 px-3 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${!(cfg.targetIsWarehouse ?? source.isWarehouse) ? 'bg-purple-600 text-white shadow-md shadow-purple-900/40' : 'text-slate-400 hover:text-slate-200'}`}
+                                                                    title="Punto de venta: recibe ventas en el POS"
+                                                                >
+                                                                    <Store className="w-4 h-4 shrink-0" />
+                                                                    <span>POV</span>
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => updateTargetIsWarehouse(source.dbFile, true)}
+                                                                    disabled={!isEnabled}
+                                                                    className={`h-8 px-3 rounded-lg text-xs font-semibold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${(cfg.targetIsWarehouse ?? source.isWarehouse) ? 'bg-blue-600 text-white shadow-md shadow-blue-900/40' : 'text-slate-400 hover:text-slate-200'}`}
+                                                                    title="Almacén: solo stock, sin ventas"
+                                                                >
+                                                                    <Package className="w-4 h-4 shrink-0" />
+                                                                    <span>Almacén</span>
+                                                                </button>
+                                                            </div>
+                                                        )}
+                                                    </div>
                                                 </div>
                                             </div>
 

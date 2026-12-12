@@ -175,7 +175,7 @@ export default function HistoryPage() {
                                         {activeTab === 'sales' && (
                                             <>
                                                 <td className="px-4 py-3 text-sm">#{item.id}</td>
-                                                <td className="px-4 py-3 text-sm">{item.items_count || 0} items</td>
+                                                <td className="px-4 py-3 text-sm">{Array.isArray(item.items) ? item.items.length : 0} items</td>
                                                 <td className="px-4 py-3 text-sm text-right font-mono font-medium">
                                                     ${(item.total || 0).toFixed(2)}
                                                 </td>

@@ -26,10 +26,18 @@ function openLogDB() {
   });
 }
 
+function getSessionToken() {
+  try {
+    return localStorage.getItem('session_token') || '';
+  } catch (_) {
+    return '';
+  }
+}
+
 /**
  * Guarda un evento/error en el registro local
  */
-export async function recordLog(level = 'info', context = 'APP', message = '', details = null) {
+export async function recordLog(level = 'info', context = 'APP', message = '', details = null, extra = {}) {
   const logEntry = {
     level,
     context,
@@ -37,7 +45,12 @@ export async function recordLog(level = 'info', context = 'APP', message = '', d
     details: details ? (typeof details === 'object' ? details : { raw: details }) : null,
     timestamp: new Date().toISOString(),
     userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
-    onlineStatus: typeof navigator !== 'undefined' ? navigator.onLine : false
+    onlineStatus: typeof navigator !== 'undefined' ? navigator.onLine : false,
+    // EVENT LOG v2 (2026-09-22): correlacion sesion/usuario/pantalla/cid
+    session: extra.session || null,
+    user: extra.user || null,
+    path: extra.path || (typeof window !== 'undefined' ? window.location.pathname : null),
+    cid: extra.cid || null
   };
 
   // 1. Mostrar en consola para debug local
@@ -49,16 +62,24 @@ export async function recordLog(level = 'info', context = 'APP', message = '', d
     console.log(`[${context}]`, message, details || '');
   }
 
-  // 2. Si hay conexión online, intentar enviar directo
-  if (typeof navigator !== 'undefined' && navigator.onLine) {
+  // 2. Enviar solo si hay una sesión autenticada. Sin token, persistir localmente
+  // evita los 401 repetitivos del login/pestañas sin sesión.
+  const token = getSessionToken();
+  if (typeof navigator !== 'undefined' && navigator.onLine && token) {
     try {
-      fetch('/api/logs', {
+      const response = await fetch('/api/logs', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
         body: JSON.stringify(logEntry)
-      }).catch(async () => {
-        await saveLogToIndexedDB(logEntry);
       });
+      // fetch() solo rechaza ante fallos de red; las respuestas 4xx/5xx
+      // también deben conservarse localmente para no perder telemetría.
+      if (!response.ok) {
+        await saveLogToIndexedDB(logEntry);
+      }
       return;
     } catch (_) {
       // Fallback a almacenamiento local
@@ -84,7 +105,8 @@ async function saveLogToIndexedDB(entry) {
  * Sube todos los logs offline acumulados al servidor central
  */
 export async function flushOfflineLogs() {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  const token = getSessionToken();
+  if (!token || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
 
   try {
     const db = await openLogDB();
@@ -101,11 +123,18 @@ export async function flushOfflineLogs() {
         try {
           const res = await fetch('/api/logs', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`
+            },
             body: JSON.stringify({
               level: log.level,
               context: `${log.context}_OFFLINE_SYNC`,
               message: log.message,
+              session: log.session || null,
+              user: log.user || null,
+              path: log.path || null,
+              cid: log.cid || null,
               details: {
                 ...log.details,
                 originalTimestamp: log.timestamp,
@@ -113,7 +142,13 @@ export async function flushOfflineLogs() {
               }
             })
           });
-          if (res.ok) uploadedCount++;
+          if (res.ok) {
+            uploadedCount++;
+          } else {
+            // No borrar ni saltar logs ante 4xx/5xx: pueden requerir
+            // corregir autenticación/configuración antes de reintentar.
+            break;
+          }
         } catch (_) {
           break; // Si falla la red, detenemos la subida
         }

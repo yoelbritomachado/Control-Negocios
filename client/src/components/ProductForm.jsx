@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { FaTimes, FaUpload, FaClipboard, FaCalculator, FaCheckCircle, FaExclamationCircle, FaImage, FaCrop, FaPaste, FaCamera, FaTrash, FaTag } from 'react-icons/fa';
 import Cropper from 'react-easy-crop';
 import { getAdaptiveImageUrl } from '../lib/imageUtils';
+import { fetchProductTags, createProductTag } from '../api';
+import { useRole } from '../hooks/useRole';
 
 // Throttle utility
 const throttle = (fn, wait) => {
@@ -97,7 +99,7 @@ async function getCroppedImg(imageSrc, pixelCrop) {
   });
 }
 
-const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnifying = false }) => {
+const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnifying = false, inventoryId }) => {
   const [formData, setFormData] = useState({
     name: '',
     quantity: 0,
@@ -106,6 +108,15 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
     description: '',
     label_color: 'none',
   });
+
+  // EXCEL-04: etiquetas de productos
+  const { isAdmin, isOwner } = useRole();
+  const canManageTags = isAdmin || isOwner;
+  const [tags, setTags] = useState([]);
+  const [selectedTagId, setSelectedTagId] = useState('');
+  const [showNewTagInput, setShowNewTagInput] = useState(false);
+  const [newTagName, setNewTagName] = useState('');
+  const [savingTag, setSavingTag] = useState(false);
 
   // Image State Management
   const [imagePreviews, setImagePreviews] = useState([]);
@@ -290,6 +301,35 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
   // Draft Persistence Logic
   const draftKey = initialData ? `draft_edit_${initialData.id}` : 'draft_new';
 
+  // EXCEL-04: cargar etiquetas al abrir el formulario
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    fetchProductTags()
+      .then(list => { if (!cancelled) setTags(Array.isArray(list) ? list : []); })
+      .catch(e => console.error('Error cargando etiquetas:', e));
+    return () => { cancelled = true; };
+  }, [isOpen]);
+
+  const handleCreateTag = async () => {
+    const name = newTagName.trim();
+    if (!name || savingTag) return;
+    setSavingTag(true);
+    try {
+      const created = await createProductTag(name);
+      const list = await fetchProductTags();
+      setTags(Array.isArray(list) ? list : []);
+      if (created?.id) setSelectedTagId(String(created.id));
+      setNewTagName('');
+      setShowNewTagInput(false);
+    } catch (e) {
+      const msg = e?.response?.data?.error || 'No se pudo crear la etiqueta';
+      alert(msg);
+    } finally {
+      setSavingTag(false);
+    }
+  };
+
   useEffect(() => {
     // 1. Initialize from props (Standard behavior)
     let baseData = {
@@ -304,12 +344,14 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
     if (initialData) {
       baseData = {
         name: initialData.name || '',
-        quantity: initialData.quantity || 0,
+        quantity: Number(initialData.inventory?.[inventoryId] ?? initialData.quantity ?? 0),
         cost_mx: initialData.cost_mx || 0,
         sale_price_manual: initialData.sale_price_manual || 0,
         description: initialData.description || '',
         label_color: initialData.label_color || 'none',
       };
+      // EXCEL-04: etiqueta actual del producto ('' = sin etiqueta → Misceláneas)
+      setSelectedTagId(initialData.tag_id ? String(initialData.tag_id) : '');
 
       // Image handling logic
       const initialImages = [];
@@ -423,12 +465,6 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
 
   const handleCropSave = async () => {
     try {
-      if (imagePreviews.length >= 5) {
-        alert("Máximo 5 imágenes permitidas.");
-        setIsCropping(false);
-        setTempImage(null);
-        return;
-      }
       const croppedBlob = await getCroppedImg(tempImage, croppedAreaPixels);
       const file = new File([croppedBlob], `cropped_${Date.now()}.jpg`, { type: "image/jpeg" });
 
@@ -500,12 +536,6 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
     // console.log('File Change triggered');
     const file = e.target.files[0];
     if (file) {
-      if (imagePreviews.length >= 5) {
-        alert("Máximo 5 imágenes permitidas.");
-        e.target.value = '';
-        return;
-      }
-
       // Check file type
       if (!file.type.startsWith('image/')) {
         alert('Por favor, selecciona un archivo de imagen válido (JPEG, PNG, GIF, etc.).');
@@ -528,10 +558,6 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
   };
 
   const handleManualPaste = async () => {
-    if (imagePreviews.length >= 5) {
-      alert("Máximo 5 imágenes permitidas.");
-      return;
-    }
     try {
       const items = await navigator.clipboard.read();
       for (const item of items) {
@@ -659,28 +685,26 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
     e.preventDefault();
     if (isSubmitting) return;
 
-    // Alerta de confirmación para modificación manual si ya es un producto existente
+    // Confirmar solo el precio: el stock se modifica mediante ajuste de inventario.
     if (initialData && !isUnifying) {
-      const origQty = initialData.quantity ?? initialData.total_quantity ?? 0;
-      const newQty = Number(formData.quantity) || 0;
-      const isQtyChanged = Number(origQty) !== Number(newQty);
       const isPriceChanged = Number(initialData.sale_price_manual || 0) !== Number(formData.sale_price_manual || 0);
-
-      if (isQtyChanged || isPriceChanged) {
-        const msg = `⚠️ ATENCIÓN: Estás modificando manualmente los datos del producto:\n` +
-          (isQtyChanged ? `• Stock: ${origQty} ➔ ${newQty}\n` : '') +
-          (isPriceChanged ? `• Precio manual: ${initialData.sale_price_manual || 0} ➔ ${formData.sale_price_manual || 0}\n` : '') +
-          `\n¿Estás seguro de que deseas aplicar este cambio manual?`;
-        if (!window.confirm(msg)) {
-          return;
-        }
+      if (isPriceChanged) {
+        const msg = `Confirmás el cambio del precio manual de ${initialData.sale_price_manual || 0} a ${formData.sale_price_manual || 0}?`;
+        if (!window.confirm(msg)) return;
       }
     }
 
     setIsSubmitting(true);
     try {
       const data = new FormData();
-      Object.keys(formData).forEach(key => data.append(key, formData[key]));
+      const isEditingProduct = Boolean(initialData) && !isUnifying;
+      Object.keys(formData).forEach(key => {
+        if (!isEditingProduct || !['quantity', 'inventory_id'].includes(key)) data.append(key, formData[key]);
+      });
+      if (!isEditingProduct && !isUnifying && inventoryId) data.append('inventory_id', inventoryId);
+
+      // EXCEL-04: etiqueta asignada (vacío = sin etiqueta → fallback Misceláneas)
+      data.append('tag_id', selectedTagId || '');
 
       // Append new files
       imagePreviews.forEach(img => {
@@ -807,6 +831,67 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
                   />
                 </div>
 
+                {/* EXCEL-04: Etiqueta de producto */}
+                <div className="bg-gray-50 dark:bg-gray-900/50 p-4 rounded-xl border border-gray-100 dark:border-gray-700">
+                  <label className="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wide mb-2">
+                    Etiqueta <span className="normal-case font-normal text-gray-400">(por defecto: Misceláneas)</span>
+                  </label>
+                  <div className="flex gap-2 items-center flex-wrap">
+                    <select
+                      value={selectedTagId}
+                      onChange={(e) => setSelectedTagId(e.target.value)}
+                      className="flex-1 min-w-[160px] p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                    >
+                      <option value="">Sin etiqueta (Misceláneas)</option>
+                      {tags.map(t => (
+                        <option key={t.id} value={String(t.id)}>{t.name}</option>
+                      ))}
+                    </select>
+                    {canManageTags && !showNewTagInput && (
+                      <button
+                        type="button"
+                        onClick={() => setShowNewTagInput(true)}
+                        className="flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-lg transition-colors"
+                        title="Crear etiqueta nueva"
+                      >
+                        + Nueva
+                      </button>
+                    )}
+                  </div>
+                  {canManageTags && showNewTagInput && (
+                    <div className="flex gap-2 items-center mt-2">
+                      <input
+                        type="text"
+                        value={newTagName}
+                        onChange={(e) => setNewTagName(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleCreateTag(); } }}
+                        placeholder="Nombre de la nueva etiqueta"
+                        maxLength={50}
+                        className="flex-1 p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-sm text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                        autoFocus
+                      />
+                      <button
+                        type="button"
+                        onClick={handleCreateTag}
+                        disabled={savingTag || !newTagName.trim()}
+                        className="px-3 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded-lg transition-colors"
+                      >
+                        {savingTag ? 'Guardando…' : 'Crear'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setShowNewTagInput(false); setNewTagName(''); }}
+                        className="px-3 py-2 text-xs font-bold text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 transition-colors"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  )}
+                  {!canManageTags && (
+                    <p className="text-[10px] text-gray-400 mt-1">Solo Dueño/Admin pueden crear etiquetas.</p>
+                  )}
+                </div>
+
                 {/* Numeric Grid */}
                 <div className="bg-gray-50 dark:bg-gray-900/50 p-4 rounded-xl border border-gray-100 dark:border-gray-700 grid grid-cols-1 sm:grid-cols-3 gap-4">
                   {/* Stock */}
@@ -818,8 +903,15 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
                       name="quantity"
                       value={formData.quantity}
                       onChange={handleChange}
-                      className="w-full p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-base font-mono font-bold text-center text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none"
+                      disabled={Boolean(initialData) && !isUnifying}
+                      title={Boolean(initialData) && !isUnifying ? 'El stock se modifica con un ajuste de inventario' : undefined}
+                      className="w-full p-2 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg text-base font-mono font-bold text-center text-gray-900 dark:text-white focus:ring-2 focus:ring-indigo-500 outline-none disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed dark:disabled:bg-gray-900"
                     />
+                    {/* FIX QA-14: al editar, el stock no se envia al server (vive en product_inventory por sede).
+                        El campo se deshabilita para no simular un guardado que nunca ocurre. */}
+                    {Boolean(initialData) && !isUnifying && (
+                      <p className="text-[10px] text-gray-400">Se cambia con un ajuste de inventario</p>
+                    )}
                   </div>
 
                   {/* Cost */}
@@ -928,7 +1020,7 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
             <div className="bg-gray-50 dark:bg-gray-900/50 p-4 rounded-xl border border-gray-100 dark:border-gray-700 flex-1 flex flex-col min-h-[250px]" ref={galleryRef}>
               <div className="flex justify-between items-center border-b border-gray-200 dark:border-gray-700 pb-2 mb-4">
                 <label className="block text-[10px] font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                  Galería <span className="text-indigo-500">({imagePreviews.length}/5)</span>
+                  Galería <span className="text-indigo-500">({imagePreviews.length})</span>
                 </label>
                 {selectedIds.length > 0 && (
                   <button
@@ -954,31 +1046,27 @@ const ProductForm = ({ isOpen, onClose, onSubmit, initialData, settings, isUnify
                 ))}
                 
                 {/* Add Button */}
-                {imagePreviews.length < 5 && (
-                  <div
-                    className="border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-xl aspect-square flex flex-col items-center justify-center cursor-pointer hover:bg-indigo-50 dark:hover:bg-indigo-900/20 hover:border-indigo-400 transition-all group"
-                    onClick={() => fileInputRef.current.click()}
-                  >
-                    <div className="w-10 h-10 rounded-full bg-gray-100 dark:bg-gray-800 flex items-center justify-center group-hover:scale-110 transition-transform">
-                       <FaUpload className="text-gray-400 group-hover:text-indigo-500" size={16} />
-                    </div>
-                    <span className="text-[10px] font-bold text-gray-400 group-hover:text-indigo-500 uppercase mt-2">Subir Foto</span>
+                <div
+                  className="border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-xl aspect-square flex flex-col items-center justify-center cursor-pointer hover:bg-indigo-50 dark:hover:bg-indigo-900/20 hover:border-indigo-400 transition-all group"
+                  onClick={() => fileInputRef.current.click()}
+                >
+                  <div className="w-10 h-10 rounded-full bg-gray-100 dark:bg-gray-800 flex items-center justify-center group-hover:scale-110 transition-transform">
+                     <FaUpload className="text-gray-400 group-hover:text-indigo-500" size={16} />
                   </div>
-                )}
+                  <span className="text-[10px] font-bold text-gray-400 group-hover:text-indigo-500 uppercase mt-2">Subir Foto</span>
+                </div>
               </div>
 
               {/* Action Buttons (Below Grid) */}
               <div className="flex gap-4 mt-4">
-                 {imagePreviews.length < 5 && (
-                    <>
-                      <button type="button" onClick={(e) => { e.stopPropagation(); cameraInputRef.current.click(); }} className="flex-1 py-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 rounded-xl text-xs font-bold uppercase hover:bg-gray-50 dark:hover:bg-gray-700 transition flex items-center justify-center gap-2 shadow-sm">
-                        <FaCamera /> Usar Cámara
-                      </button>
-                      <button type="button" onClick={(e) => { e.stopPropagation(); handleManualPaste(); }} className="flex-1 py-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 rounded-xl text-xs font-bold uppercase hover:bg-gray-50 dark:hover:bg-gray-700 transition flex items-center justify-center gap-2 shadow-sm">
-                        <FaPaste /> Pegar Imagen
-                      </button>
-                    </>
-                 )}
+                 <>
+                   <button type="button" onClick={(e) => { e.stopPropagation(); cameraInputRef.current.click(); }} className="flex-1 py-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 rounded-xl text-xs font-bold uppercase hover:bg-gray-50 dark:hover:bg-gray-700 transition flex items-center justify-center gap-2 shadow-sm">
+                     <FaCamera /> Usar Cámara
+                   </button>
+                   <button type="button" onClick={(e) => { e.stopPropagation(); handleManualPaste(); }} className="flex-1 py-3 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 rounded-xl text-xs font-bold uppercase hover:bg-gray-50 dark:hover:bg-gray-700 transition flex items-center justify-center gap-2 shadow-sm">
+                     <FaPaste /> Pegar Imagen
+                   </button>
+                 </>
               </div>
 
               {/* Hidden inputs... */}

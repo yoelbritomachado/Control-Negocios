@@ -178,7 +178,10 @@ export default function PurchasesPage() {
                 currency,
                 exchange_rate: getConversionRate(currency, 'MN'),
                 notes,
-                payment_method: paymentMethod
+                payment_method: paymentMethod,
+                // FIX QA: enviar el inventario activo (sin esto el server inserta con
+                // fallback 'mch1' inexistente y el POST falla con FOREIGN KEY 500).
+                inventory_id: localStorage.getItem('mch_inventory') || localStorage.getItem('mch_current_inventory') || undefined
             });
 
             alert('Compra guardada exitosamente');

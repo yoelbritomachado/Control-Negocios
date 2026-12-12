@@ -12,7 +12,11 @@ import {
     Receipt,
     Percent,
     AlertCircle,
-    Store
+    Store,
+    ArrowLeftRight,
+    Clock,
+    CheckCircle2,
+    PackageSearch
 } from 'lucide-react';
 import { StatCard } from '../components/StatCard';
 import { SalesChart } from '../components/SalesChart';
@@ -44,11 +48,12 @@ export default function DashboardPage() {
     const [data, setData] = useState(null);
     const [fromCache, setFromCache] = useState(false);
 
-    // Sincronizar selector local si cambia el inventario global de la barra superior
+    // Sincronizar selector local si cambia el inventario global de la barra superior.
+    // FIX 2026-09-26: antes el 'if (currentInventory)' bloqueaba la limpieza del
+    // inventario al cambiar de empresa -> el dashboard quedaba con datos viejos.
+    // Ahora se propaga tambien el vacio (vuelve a 'all'/global) y recarga.
     useEffect(() => {
-        if (currentInventory) {
-            setSelectedInventory(currentInventory);
-        }
+        setSelectedInventory(currentInventory || 'all');
     }, [currentInventory]);
 
     // Cargar lista de inventarios disponibles para el filtro
@@ -88,6 +93,10 @@ export default function DashboardPage() {
     const stats = data?.stats || {};
     const topProducts = data?.topProducts || [];
     const salesTrend = data?.salesTrend || [];
+    // El almacén no vende: traslada. Cuando el inventario activo es warehouse mostramos stats de traslados.
+    const isWarehouse = selectedInventory !== 'all' && data?.inventoryType === 'warehouse';
+    const warehouseStats = data?.warehouseStats || {};
+    const topTransferred = data?.topTransferred || [];
 
     const getInventoryName = (id) => {
         if (id === 'all') return 'Negocio Completo (Global)';
@@ -198,6 +207,56 @@ export default function DashboardPage() {
             )}
 
             {/* Key KPI Stats Grid */}
+            {isWarehouse ? (
+                <>
+                    <div className="flex items-center gap-2 text-amber-400 text-sm font-semibold">
+                        <Building2 className="w-4 h-4" />
+                        Vista de Almacén: estadísticas de traslados (el almacén no registra ventas)
+                    </div>
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
+                        <StatCard
+                            title="Traslados Totales"
+                            value={warehouseStats.transfersCount || 0}
+                            trendLabel={`${warehouseStats.receivedCount || 0} recibidos · ${warehouseStats.pendingCount || 0} pendientes`}
+                            icon={ArrowLeftRight}
+                            variant="info"
+                            delay={0.05}
+                        />
+                        <StatCard
+                            title="Unidades Trasladadas"
+                            value={warehouseStats.unitsMoved || 0}
+                            trendLabel="Mercancía movida en el periodo"
+                            icon={Layers}
+                            variant="success"
+                            delay={0.1}
+                        />
+                        <StatCard
+                            title="Valor Trasladado (Costo)"
+                            value={warehouseStats.transferredCost || 0}
+                            prefix="$"
+                            suffix=" CUP"
+                            decimals={2}
+                            trendLabel="Valor a costo de la mercancía trasladada"
+                            icon={DollarSign}
+                            variant="purple"
+                            delay={0.15}
+                            isCurrency
+                        />
+                        <StatCard
+                            title="Valor del Inventario"
+                            value={stats.inventoryValuation || 0}
+                            prefix="$"
+                            suffix=" CUP"
+                            decimals={2}
+                            trendLabel={`${stats.totalUnits || 0} unidades · ${stats.totalCatalog || 0} productos en catálogo`}
+                            icon={PackageSearch}
+                            variant="warning"
+                            delay={0.2}
+                            isCurrency
+                        />
+                    </div>
+                </>
+            ) : (
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
                 <StatCard
                     title="Ventas Totales"
@@ -249,13 +308,14 @@ export default function DashboardPage() {
                     isCurrency
                 />
             </div>
+            )}
 
             {/* Main Graphs & Detailed Stats */}
             <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
                 {/* Evolution Chart (2 Col) */}
                 <div className="xl:col-span-2 space-y-6">
-                    <SalesChart data={salesTrend} loading={loading} />
-                    <TopProductsCard products={topProducts} />
+                    <SalesChart data={isWarehouse ? (data?.transfersTrend || []).map(t => ({ day: t.day, sales: t.transfers || 0, count: t.units || 0 })) : salesTrend} loading={loading} />
+                    <TopProductsCard products={isWarehouse ? topTransferred : topProducts} mode={isWarehouse ? 'transfers' : 'sales'} />
                 </div>
 
                 {/* Right Column (1 Col) */}

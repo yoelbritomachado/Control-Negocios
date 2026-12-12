@@ -72,33 +72,47 @@ export default function SwipeToConfirm({
         return () => window.removeEventListener('resize', measure);
     }, []);
 
+    // Dispara la acción una sola vez (swipe válido o botón de respaldo).
+    const fire = () => {
+        if (disabled || fired || busy) return;
+        animate(x, maxX, { duration: 0.12 });
+        setFired(true);
+        setBusy(true);
+        setTimeout(async () => {
+            try {
+                await onConfirm?.();
+            } catch (err) {
+                console.warn('SwipeToConfirm onConfirm error:', err);
+            } finally {
+                setTimeout(() => {
+                    animate(x, 0, { duration: 0.25 });
+                    setFired(false);
+                    setBusy(false);
+                }, 300);
+            }
+        }, BURST_DELAY_MS);
+    };
+
+    const superaUmbral = () => maxX > 0 && x.get() >= maxX * 0.6;
+
     const handleDragEnd = async () => {
         if (disabled || fired || busy) return;
-        const threshold = maxX * 0.75;
-        if (maxX > 0 && x.get() >= threshold) {
-            // Umbral superado → snap al final + burst visible + acción diferida
-            animate(x, maxX, { duration: 0.12 });
-            setFired(true);
-            setBusy(true);
-            // Dejar que el estallido se vea antes de ejecutar la acción
-            setTimeout(async () => {
-                try {
-                    await onConfirm?.();
-                } catch (err) {
-                    console.warn('SwipeToConfirm onConfirm error:', err);
-                } finally {
-                    // Resetear tras ejecutar (margen para que el cierre del modal no corte el burst a mitad)
-                    setTimeout(() => {
-                        animate(x, 0, { duration: 0.25 });
-                        setFired(false);
-                        setBusy(false);
-                    }, 300);
-                }
-            }, BURST_DELAY_MS);
+        // 60% del recorrido: en pantallas táctiles el gesto corto también cuenta.
+        // Antes era 75% y muchos deslizamientos "válidos" volvían al inicio sin
+        // ejecutar nada, que es justo el bug reportado en Historial de Ventas.
+        if (superaUmbral()) {
+            fire();
         } else {
             // No llegó → volver suave
             animate(x, 0, { type: 'spring', stiffness: 400, damping: 30 });
         }
+    };
+
+    // Red de seguridad: si el navegador no entrega onDragEnd (soltar fuera del
+    // track, pérdida de captura del puntero, gesto interrumpido), el pointerup
+    // sobre el track igual ejecuta la acción cuando el knob pasó el umbral.
+    const handlePointerUpFallback = () => {
+        if (superaUmbral()) fire();
     };
 
     return (
@@ -106,6 +120,9 @@ export default function SwipeToConfirm({
             {/* Track con overflow-hidden (clip del fill redondeado) */}
             <div
                 ref={trackRef}
+                onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => { e.stopPropagation(); handlePointerUpFallback(); }}
+                onClick={(e) => e.stopPropagation()}
                 className={`relative w-full rounded-xl border overflow-hidden touch-none select-none ${skin.track} ${disabled ? 'opacity-50' : ''}`}
                 style={{ height: 56 }}
             >

@@ -1,0 +1,151 @@
+CONTEXTO Y ROL
+
+Eres el auditor técnico de un CRM de ventas llamado Miss Chulerias (Node + Express + SQLite + React). Yo soy el ejecutor y el dueño es Yoe. Tu rol: revisar mis entregas, decirme dónde me equivoco y aprobar o rechazar cambios. El dueño exige evidencia verificable, no narración.
+
+Reglas del proyecto que ya están fijadas:
+- No se hace commit hasta que tú apruebas la entrega.
+- Todo cambio de dinero se prueba en una base aislada (sandbox), nunca en producción.
+- El arqueo de caja debe cumplir: disponible = fondo inicial + inyecciones + ventas en efectivo - gastos - devoluciones - compras de divisas, dentro de la sesión.
+- Nada que el sistema pueda calcular debe pedirse a mano ni mostrarse incoherente.
+- Los salarios se redondean a centenas (múltiplos de 100), sin decimales. Eso es la entrega 3, todavía no empezada.
+
+Orden de trabajo acordado por módulos: 1) Caja y Sesiones, 2) Divisas globales, 3) Salarios y redondeo, 4) Stock y Almacén, 5) Permisos y Reset, 6) Offline y UI móvil. Estamos en el módulo 1.
+
+Estado actual: dos cambios aplicados y verificados, sin commit, esperando tu revisión. Te pego las dos entregas completas abajo (antes se las envié a otro asistente que dejó de responder, por eso empiezo este chat).
+
+QUÉ NECESITO DE TI
+1. Un veredicto por entrega: APROBADO o CORREGIR, con el motivo exacto y la línea o el cálculo.
+2. Si detectas un error mío, dilo sin rodeos; prefiero que me corrijas a que me des la razón.
+3. Qué severidad le das a lo que dejé sin tocar y sigue abierto del módulo 1 (closing_balance con dos bases distintas, auto-cierre y envío a revisión sin asiento de entrega, /api/wages/request que acepta un monto libre del cliente).
+4. Con qué criterio verificable cierro el módulo 1.
+
+Responde en español neutro, breve, sin tablas Markdown. Empieza con V01: APROBADO|CORREGIR y V02: APROBADO|CORREGIR.
+
+=========================
+ENTREGA 02 — MODULO 1 CAJA Y SESIONES (correccion del arqueo del vendedor)
+Proyecto: CRM Miss Chulerias  |  Base: commit 5465db8 (main)  |  Fecha: 02/12/2026
+Ejecutor: MichuSourcing. Auditor: Gemini.
+
+== 1. QUE SE MODIFICO (un solo archivo) ==
+
+server/index.js — 26 inserciones, 37 eliminaciones. Dos cambios funcionales y una limpieza.
+
+(a) POST /api/sessions/send-for-review — el arqueo que ve el vendedor al enviar el turno
+    a revision calculaba: ventas_efectivo - gastos_efectivo - devoluciones.
+    Le faltaban el fondo inicial, las inyecciones y las compras de divisas, que
+    /api/sessions/metrics y /api/sessions/available-cash si incluyen. Resultado: dos cifras
+    distintas del mismo turno (la del modal y la del dialogo de exito). Ahora usa la misma
+    formula: fondo inicial + inyecciones + ventas efectivo - gastos - devoluciones - divisas.
+
+(b) Desglose de gastos en POST /api/sessions/close y en send-for-review.
+    Sumaba gastos agrupando por payment_method exacto, asi que un gasto 'mixed' solo contaba
+    en la columna de su metodo principal y su parte en efectivo no bajaba del arqueo. Ahora
+    suma amount_cash / amount_transfer con fallback al metodo, igual que metrics. Esto importa
+    porque /close persiste leftover_cash y el asiento de entrega: era error de plata real en
+    cuanto apareciera el primer gasto mixto (hoy hay 0 en la base, 1 venta mixta).
+
+(c) Limpieza: se eliminaron 3 consultas muertas (expensesByMethod) que quedaron sin consumidor
+    tras (a) y (b). No cambian comportamiento.
+
+== 2. EVIDENCIA DE PRUEBA (sandbox, sin tocar la base real) ==
+
+Escenario: apertura con fondo 2000 + inyeccion 500 + gasto mixto 300 (efectivo 100 /
+transferencia 200) + compra de 1 USD a 750. Esperado: 2000 + 500 - 100 - 750 = 1650.
+
+  /api/sessions/available-cash   -> 1650
+  /api/sessions/metrics final.cash -> 1650
+  /api/sessions/send-for-review summary.final.cash -> 1650
+
+Antes del cambio, send-for-review devolvia -100 en ese mismo escenario (0 - 100 - 0), mientras
+el modal mostraba 1650. La prueba queda como regresion en qa/test_caja_arqueo_review.mjs.
+
+Verificacion del proyecto: node --check OK; hermes verify --json --skip-start -> ok:true
+(bootstrap, build y test en exit 0). Base productiva sin cambios: 8 sesiones, 1991 ventas,
+2 gastos, 1 compra de divisas, 0 inyecciones, 0 sesiones abiertas (medido antes y despues).
+
+== 3. LO QUE NO TOQUE, Y POR QUE ==
+
+- GET /api/cash-control closing_balance omite compras de divisas (index.js:5300). Diferencia
+  medida contra bags.mn.saldo: 1750 (= 3750 de divisas no restadas - 2000 de saldo inicial
+  distinto). No encontre consumidor en el cliente: la pantalla vigente usa el ledger por
+  empresa. Lo dejo como decision tuya: corregir el campo o eliminarlo del contrato.
+- Auto-cierre de medianoche y send-for-review no registran cash_deliveries ni leftover_cash.
+  Cambiarlo exige decidir quien custodia el efectivo del turno hasta la aprobacion. Decision
+  de negocio, no la tomo yo.
+- /api/cash-control/ledger usa toISOString (UTC) en el filtro de fechas: medido, para
+  noviembre devuelve 25 ventas / 1250000 cuando son 27 / 1369650 (se pierde el dia 1).
+  Confirmar si esa pantalla esta visible antes de priorizarlo.
+- POST /api/wages/request acepta un 'amount' arbitrario del cliente sin tope ni validacion
+  contra wage_amount. Es un hueco de dinero del modulo 3 (salarios), no lo mezclo aqui.
+- Base del 5%: el codigo usa ganancia, el requerimiento del dueno dice ventas. Sin decision.
+
+== 4. QUE NECESITO VALIDAR EN ESTA ENTREGA ==
+
+1. Si la formula de (a) es la correcta segun el requerimiento 4 del dueno.
+2. Si (b) alcanza o hay otro punto que calcule efectivo por payment_method y se me escapo.
+3. Severidad real de closing_balance: corregir o retirar el campo.
+4. Si el orden que propongo para el resto del modulo 1 es el correcto: primero asiento de
+   entrega en revision, despues ledger UTC.
+
+FIN DE ENTREGA 02
+
+
+=========================
+
+ENTREGA 03 — MODULO 1 CAJA Y SESIONES: FILTRO DE FECHAS DEL LEDGER
+Proyecto: CRM Miss Chulerias  |  Base: main 5465db8  |  02/12/2026
+Ejecutor: MichuSourcing. Auditor: Gemini.
+
+== ARCHIVO MODIFICADO ==
+
+=== RUTA: server/routes_cash_ledger.js ===
+
+Antes (lineas 33-35):
+  const startIso = new Date(year, month - 1, 1).toISOString();
+  const endIso = new Date(year, month, 0, 23, 59, 59, 999).toISOString();
+
+Ahora (lineas 33-41):
+  const [year, month] = period.split('-').map(Number);
+  // Las fechas de la DB son texto LOCAL: YYYY-MM-DD HH:MM:SS.
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const lastDay = new Date(year, month, 0).getDate();
+  const startIso = `${year}-${pad2(month)}-01 00:00:00`;
+  const endIso = `${year}-${pad2(month)}-${pad2(lastDay)} 23:59:59`;
+
+Causa raíz: `toISOString()` convierte a UTC, pero la DB guarda fechas en hora local con
+espacio (`YYYY-MM-DD HH:MM:SS`). En noviembre Kentucky está en UTC−4 antes del cambio de hora
+y UTC−5 después. El límite inicial pasaba a `2026-11-01T04:00:00Z`: al comparar texto,
+`2026-11-01 06:27:58` va ANTES que ese límite porque espacio < `T`. Así se pierde el día 1.
+El límite superior UTC `2026-12-01T04:59:59Z` deja pasar una venta del 01/12.
+
+== PRUEBA QUE FALLA SI REGRESA EL BUG ==
+
+=== RUTA: qa/test_caja_ledger_periodo.mjs ===
+
+API real en sandbox aislado (Node v24, DB copiada de producción, usuario QA propio,
+puerto 3103). Noviembre 2026:
+
+  Antes del cambio (SQL con limites UTC): 26 ventas / 1.256.000; 1 venta de diciembre
+  colada en noviembre; 2 ventas del 1/11 perdidas.
+  Verdad por fecha en DB:           27 ventas / 1.369.650.
+  Despues (GET ledger, bolsa mn):   13 dias con ventas; total 1.369.650;
+                                    incluye 01/11 y excluye diciembre.
+
+Test de regresion: assert total==1.369.650, incluye 01/11, no incluye diciembre,
+mes vacio (2027-02) devuelve cero y periodo sin formato YYYY-MM devuelve 400.
+Corrió con exit 0. Primera corrida falló porque escogí febrero 2026 como supuesto
+mes vacío: la base tiene 28 días con ventas ahí. Corregí el fixture al mes 2027-02,
+que tiene 0 ventas verificadas por SQL.
+
+Producción intacta: ventas 1991, sesiones 8, gastos 2, divisas 1, usuarios 1
+(antes y despues iguales; consulta read-only).
+
+== QUÉ NECESITO VALIDAR ==
+
+1. ¿El límite de mes en texto local es coherente para todas las tablas del ledger,
+   incluidas las que tienen fechas ISO-T legadas? ¿Debemos normalizar por tipo?
+2. ¿El total de noviembre (1.369.650) y el rechazo de diciembre son consistentes
+   con el modelo de bolsa, o puede haber doble conteo en algún otro tipo de fila?
+3. ¿Apruebas este cambio y el de la entrega 02 juntos o solicitas correcciones?
+
+FIN DE ENTREGA 03

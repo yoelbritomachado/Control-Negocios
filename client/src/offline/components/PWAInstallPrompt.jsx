@@ -26,7 +26,7 @@ export function PWAInstallPrompt() {
         initial={{ opacity: 0, y: 50 }}
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: 50 }}
-        className="fixed bottom-4 left-4 right-4 md:left-auto md:right-4 md:w-96 z-50"
+        className="fixed bottom-4 left-4 right-4 md:left-auto md:right-4 md:w-96 z-40"
       >
         <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-4">
           <div className="flex items-start gap-3">

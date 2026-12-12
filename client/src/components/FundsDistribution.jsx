@@ -90,7 +90,7 @@ export function FundsDistribution({ cash = 0, transfer = 0 }) {
 
                             <div className="text-right">
                                 <div className="text-sm font-bold text-white">
-                                    ${Number(source.amount || 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    ${Number(source.amount || 0).toLocaleString('es-CU', { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false })}
                                 </div>
                                 <span className="text-[10px] text-slate-400">CUP</span>
                             </div>

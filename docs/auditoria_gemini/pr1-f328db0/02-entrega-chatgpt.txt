@@ -1,0 +1,15 @@
+Para ChatGPT normal — Revisión manual del PR #1 (Miss Chulerías CRM)
+Revisar el diff 01-diff-contra-main.patch. Emitir un veredicto escrito para este SHA, con hallazgos por archivo/línea. No fusionar. No dar por presentes en el PR correcciones que existan solo en el árbol local.
+
+PR abierto: https://github.com/yoelbritomachado/miss-chulerias-crm/pull/1
+Rama: entrega/01-caja-p0 → main.
+HEAD del PR: f328db0da06a41b408136d5c0d85ac76b17170d1
+main al exportar: 0e95a91d9ef873bf504a22544841a20f1b2b8b27
+Comparación de tres puntos: 12 archivos, 1597 inserciones, 380 eliminaciones.
+GitHub: CLEAN; sin checks reportados, sin decisión de revisión. Esto no equivale a aprobación. Las consultas de reglas y protección devolvieron 403 por el plan. El bot notificó límite de uso: https://github.com/yoelbritomachado/miss-chulerias-crm/pull/1#issuecomment-7349428211
+
+Pruebas: separar dos versiones
+1. SHA publicado: en el historial de la entrega f328db0 constan tres suites verdes en sandbox. No es una nueva ejecución aislada del SHA en esta entrega. El auditor anterior pidió cambios (REQUEST_CHANGES); ese veredicto sigue siendo el último conocido para f328db0.
+2. Árbol local posterior (no publicado): qa/run_sandbox_tests.sh, Node v24.16.0, código de salida observado 0. Pasaron las suites test_caja_arqueo_review, test_caja_p0_cierre y test_caja_ledger_periodo. Salario real: caja 5000, salario 100, entrega 4900, remanente 0; la sesión persistió wage_payment_id=12. Fallo forzado: HTTP 500 esperado, sesión abierta, cero pagos y cero asientos; segundo reclamo denegado con HTTP 400. Ledger noviembre: 1369650 MN, coincidió con lo esperado y no incluyó diciembre. Conteos de producción antes/después: 1991 ventas, 8 sesiones, 2 gastos, 1 usuario, 1810 productos; sin diferencias. Evidencia local: D:\mch_crm_full\.qa_sandbox\run.log.
+
+No atribuir al HEAD remoto la prueba reforzada del caso 9 ni los cambios locales de salario, ledger y sandbox. No se ha solicitado una revisión al bot de Codex.

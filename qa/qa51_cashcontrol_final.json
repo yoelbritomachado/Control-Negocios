@@ -1,0 +1,83 @@
+{
+ "period": {
+  "range": "month",
+  "start": "2026-09-01T04:00:00.000Z",
+  "end": null,
+  "label": "Mes en curso"
+ },
+ "bags": {
+  "mn": {
+   "saldo_anterior": 1000,
+   "ingresos": 3250,
+   "egresos": 2980,
+   "saldo": 1270,
+   "detalle": {
+    "ventas_cash": 3250,
+    "inyecciones": 0,
+    "gastos_cash": 440,
+    "devoluciones_cash": 1400,
+    "compras_divisas_mn": 1140
+   }
+  },
+  "transfer": {
+   "saldo_anterior": 0,
+   "ingresos": 1800,
+   "egresos": 460,
+   "saldo": 1340,
+   "detalle": {
+    "ventas_transfer": 1800,
+    "gastos_transfer": 460
+   }
+  },
+  "usd": {
+   "saldo_anterior": 0,
+   "ingresos": 1,
+   "egresos": 0,
+   "saldo": 1,
+   "detalle": {
+    "compras_divisas": 1
+   }
+  },
+  "eur": {
+   "saldo_anterior": 0,
+   "ingresos": 1,
+   "egresos": 0,
+   "saldo": 1,
+   "detalle": {
+    "compras_divisas": 1
+   }
+  }
+ },
+ "opening_balance": 0,
+ "income": {
+  "sales_cash": 3250,
+  "sales_transfer": 1800,
+  "sales_count": 8,
+  "injections": 0,
+  "injections_count": 0,
+  "total_cash": 3250
+ },
+ "expenses": {
+  "cash": 240,
+  "transfer": 160,
+  "count": 6
+ },
+ "returns_cash": 700,
+ "returns_count": 2,
+ "currency_purchases": [
+  {
+   "currency": "EUR",
+   "mn_spent": 590,
+   "divisas_bought": 1
+  },
+  {
+   "currency": "USD",
+   "mn_spent": 550,
+   "divisas_bought": 1
+  }
+ ],
+ "closing_balance": 2310,
+ "circulating_sessions": [],
+ "circulating_total": 0,
+ "real_time": true
+}

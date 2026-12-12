@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
+import FundPrompt from './FundPrompt';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
@@ -151,6 +152,10 @@ export default function MainLayout() {
         return !sessionStorage.getItem('welcomeShown');
     });
     const isMobile = useIsMobile();
+    // FIX 2026-09-26: isCollapsed elevado desde Sidebar para que el contenido
+    // gane espacio al colapsar la barra (w-72 -> w-20 = 208px liberados).
+    // Sin esto, <main> mantenia lg:ml-72 fijo y quedaba un hueco vacio.
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
 
 
@@ -163,6 +168,34 @@ export default function MainLayout() {
     // Initialize dark mode
     useEffect(() => {
         document.documentElement.classList.add('dark');
+    }, []);
+
+    // FIX 2026-11-30: cierre GLOBAL de modales con Escape.
+    // Cubre los pop-ups que no comparten ModalOverlay (devoluciones, divisas,
+    // salarios, nuevo producto, nuevo usuario, cerrar sesión). Busca el overlay
+    // visible más arriba en el DOM y pulsa su botón de cierre (X) o "Cancelar".
+    useEffect(() => {
+        const onKey = (e) => {
+            if (e.key !== 'Escape' && e.key !== 'Esc' && e.keyCode !== 27) return;
+            const overlays = [...document.querySelectorAll('div.fixed.inset-0')].filter(el => {
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return false;
+                if (cs.zIndex && Number(cs.zIndex) < 10) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 120 && r.height > 120;
+            });
+            if (!overlays.length) return;
+            const top = overlays[overlays.length - 1];
+            const buttons = [...top.querySelectorAll('button')];
+            const closeBtn = buttons.find(b => !(b.innerText || '').trim() && b.querySelector('svg'))
+                || buttons.find(b => /^(cancelar|cerrar|volver|close|cancel)$/i.test((b.innerText || '').trim()));
+            if (closeBtn) {
+                e.stopPropagation();
+                closeBtn.click();
+            }
+        };
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
     }, []);
 
     const isNexus = location.pathname.startsWith('/nexus');
@@ -181,6 +214,8 @@ export default function MainLayout() {
             <Sidebar
                 isDark={isDark}
                 toggleTheme={toggleTheme}
+                isCollapsed={sidebarCollapsed}
+                setIsCollapsed={setSidebarCollapsed}
             />
 
             {/* Main Content */}
@@ -188,9 +223,10 @@ export default function MainLayout() {
                 'transition-all duration-500 flex-1',
                 isNexus ? 'h-screen max-h-screen overflow-hidden flex flex-col' : 'min-h-screen overflow-x-hidden',
                 // En móvil: padding-top para el botón de menú, sin margin-left
-                // En desktop: margin-left para el sidebar (72 = 18rem = w-72)
+                // En desktop: margin-left sigue al sidebar: w-72 expandido,
+                // w-20 colapsado (FIX 2026-09-26: el contenido gana 208px)
                 'pt-16 lg:pt-0',
-                'lg:ml-72'
+                sidebarCollapsed ? 'lg:ml-20' : 'lg:ml-72'
             )}>
                 <div className={cn(
                     'w-full max-w-full',
@@ -201,6 +237,7 @@ export default function MainLayout() {
                     <div className={isNexus ? 'flex-1 min-h-0 w-full h-full flex flex-col relative overflow-hidden' : ''}>
                         <Outlet />
                     </div>
+                    <FundPrompt />
                 </div>
             </main>
         </div>

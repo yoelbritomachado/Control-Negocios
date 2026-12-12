@@ -1,0 +1,24 @@
+{
+ "success": true,
+ "return": {
+  "id": 9,
+  "sale_id": null,
+  "product_id": 11,
+  "session_id": 7,
+  "user_id": 4,
+  "type": "devolucion_con_producto",
+  "amount_returned": 350,
+  "stock_restored": 0,
+  "evidence_url": "/uploads/returns/evidence-1789110270801-478747989.png",
+  "date": "2026-09-11T07:04:30.801Z",
+  "status": "approved",
+  "payment_method": "cash",
+  "items_json": "[{\"product_id\":11,\"quantity\":1,\"price\":350,\"inventory_id\":\"mch1\"}]",
+  "notes": "QA-DEV-2 rechazar",
+  "evidence_urls": "[\"/uploads/returns/evidence-1789110270801-478747989.png\"]",
+  "approved_by": 4,
+  "approved_at": "2026-09-11T07:04:31.080Z"
+ },
+ "stock_restored": 0,
+ "amount_returned": 350
+}

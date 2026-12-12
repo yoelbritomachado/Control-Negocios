@@ -92,7 +92,10 @@ export default function WageRequestsPanel({ isOpen, onClose, isAdmin }) {
 
                 {/* Lista */}
                 <div className="p-5 max-h-[60vh] overflow-y-auto space-y-3">
-                    {loading ? (
+                    {loading || requests === null ? (
+                        // QA FIX (KANB-E): el estado inicial es null (cargando) pero el render
+                        // solo miraba `loading` (false al primer render) → null.length crasheaba
+                        // la app entera (white-screen) si el fetch tardaba o fallaba.
                         <div className="flex items-center justify-center py-10 text-muted-foreground">
                             <Loader2 className="w-5 h-5 animate-spin" />
                         </div>

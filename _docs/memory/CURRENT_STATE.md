@@ -25,6 +25,15 @@
 
 ## 🔥 Cambios Recientes (Últimos 7 días)
 
+### 2026-09-25 - Fix: aristas de Nexus alineadas desde el primer render
+**Tipo:** Bug Fix
+**Estado:** ✅ Implementado y compilado
+
+- **Problema:** al recargar Nexus, el origen de las aristas SVG quedaba desplazado del handle inferior hasta hacer pan o zoom.
+- **Causa:** la ruta se calculaba inicialmente con una altura fallback de 160 px; la medición DOM posterior solo mutaba una ref y no provocaba un nuevo render.
+- **Solución:** medir las alturas en `useLayoutEffect` y disparar una actualización cuando cambian, antes de pintar el frame inicial.
+- **Verificación:** `npm run build` completado; el bundle generado en `client/dist` contiene la lógica nueva.
+
 ### 2026-02-20 - UI: Quitar 'SIN CÓDIGO' y mostrar stock en dropdown
 **Tipo:** Mejora UX  
 **Estado:** ✅ Completado

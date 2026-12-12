@@ -11,7 +11,7 @@ export default defineConfig(async () => {
     plugins.push(
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'mask-icon.svg'],
+        includeAssets: ['favicon.png', 'apple-touch-icon.png', 'icons/mask-icon.svg'], // FIX error-11 (2026-09-20): rutas reales en public/
         manifest: {
           id: '/',
           name: 'Miss Chulerías POS',
@@ -63,10 +63,15 @@ export default defineConfig(async () => {
           skipWaiting: true,
           runtimeCaching: [
             {
+              // FIX 2026-12-01: el HTML NO puede ser CacheFirst. Ese handler
+              // clavaba el index.html viejo, que apuntaba al bundle viejo: los
+              // deploys nunca llegaban al navegador del usuario.
+              // NetworkFirst: online trae el index actual; offline cae al cache.
               urlPattern: ({ request }) => request.mode === 'navigate',
-              handler: 'CacheFirst',
+              handler: 'NetworkFirst',
               options: {
                 cacheName: 'html-cache',
+                networkTimeoutSeconds: 3,
                 plugins: [
                   {
                     cacheWillUpdate: async ({ response }) => {

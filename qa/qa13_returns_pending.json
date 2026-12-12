@@ -1,0 +1,72 @@
+{
+ "success": true,
+ "returns": [
+  {
+   "id": 9,
+   "sale_id": null,
+   "product_id": 11,
+   "session_id": 7,
+   "user_id": 4,
+   "type": "devolucion_con_producto",
+   "amount_returned": 350,
+   "stock_restored": 0,
+   "evidence_url": "/uploads/returns/evidence-1789110270801-478747989.png",
+   "date": "2026-09-11T07:04:30.801Z",
+   "status": "pending",
+   "payment_method": "cash",
+   "items_json": "[{\"product_id\":11,\"quantity\":1,\"price\":350,\"inventory_id\":\"mch1\"}]",
+   "notes": "QA-DEV-2 rechazar",
+   "evidence_urls": "[\"/uploads/returns/evidence-1789110270801-478747989.png\"]",
+   "approved_by": null,
+   "approved_at": null,
+   "user_name": "yoelbritomachado",
+   "product_name": "tmp_qa_prod_v2",
+   "image_url": null,
+   "items": [
+    {
+     "product_id": 11,
+     "quantity": 1,
+     "price": 350,
+     "inventory_id": "mch1"
+    }
+   ],
+   "evidence": [
+    "/uploads/returns/evidence-1789110270801-478747989.png"
+   ]
+  },
+  {
+   "id": 8,
+   "sale_id": null,
+   "product_id": 11,
+   "session_id": 7,
+   "user_id": 4,
+   "type": "devolucion_con_producto",
+   "amount_returned": 700,
+   "stock_restored": 0,
+   "evidence_url": "/uploads/returns/evidence-1789110270789-854891428.png",
+   "date": "2026-09-11T07:04:30.790Z",
+   "status": "pending",
+   "payment_method": "cash",
+   "items_json": "[{\"product_id\":11,\"quantity\":2,\"price\":350,\"inventory_id\":\"mch1\"}]",
+   "notes": "QA-DEV-1 aprobar",
+   "evidence_urls": "[\"/uploads/returns/evidence-1789110270789-854891428.png\"]",
+   "approved_by": null,
+   "approved_at": null,
+   "user_name": "yoelbritomachado",
+   "product_name": "tmp_qa_prod_v2",
+   "image_url": null,
+   "items": [
+    {
+     "product_id": 11,
+     "quantity": 2,
+     "price": 350,
+     "inventory_id": "mch1"
+    }
+   ],
+   "evidence": [
+    "/uploads/returns/evidence-1789110270789-854891428.png"
+   ]
+  }
+ ],
+ "total": 1050
+}

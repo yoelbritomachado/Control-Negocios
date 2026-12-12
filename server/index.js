@@ -8,6 +8,8 @@ const Database = require('better-sqlite3');
 const archiver = require('archiver');
 const nodemailer = require('nodemailer');
 const sharp = require('sharp');
+const crypto = require('crypto');
+const { initCashCompanyLedgerSchema } = require('./cash_company_ledger_schema');
 
 // Logger global de errores
 const logError = (context, error) => {
@@ -34,24 +36,88 @@ const dbPath = process.env.DB_PATH
 // Ensure directories exist
 const uploadDir = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 const backupDir = process.env.BACKUP_DIR || path.join(__dirname, 'backups');
-const logsDir = path.join(__dirname, 'logs');
+const logsDir = process.env.LOGS_DIR || path.join(__dirname, 'logs');
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
 if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
 if (!fs.existsSync(logsDir)) fs.mkdirSync(logsDir, { recursive: true });
 
-// Sistema de Logging Unificado (Backend & Frontend)
+// Sistema de Logging Unificado (Backend & Frontend) - EVENT LOG v2 (2026-09-22)
+// Formato JSON-lines: {ts, level, ctx, msg, cid, session, user, path, details}
+// Rotacion: app.log > 5MB -> app-AAAA-MM-DD-HH-MM-SS.log (se purgan rotados > 30 dias)
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+const rotateAppLogIfNeeded = () => {
+    try {
+        const p = path.join(logsDir, 'app.log');
+        if (!fs.existsSync(p)) return;
+        if (fs.statSync(p).size < LOG_MAX_BYTES) return;
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        fs.renameSync(p, path.join(logsDir, 'app-' + stamp + '.log'));
+        const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+        for (const f of fs.readdirSync(logsDir)) {
+            if (/^app-\d{4}-\d{2}-\d{2}/.test(f)) {
+                const fp = path.join(logsDir, f);
+                try { if (fs.statSync(fp).mtimeMs < cutoff) fs.unlinkSync(fp); } catch (_) {}
+            }
+        }
+    } catch (_) {}
+};
 const writeAppLog = (level, context, message, details = null) => {
     try {
-        const timestamp = new Date().toISOString();
-        const detailStr = details ? (typeof details === 'object' ? JSON.stringify(details) : String(details)) : '';
-        const line = `[${timestamp}] [${level.toUpperCase()}] [${context}] ${message} ${detailStr}\n`;
-        fs.appendFileSync(path.join(logsDir, 'app.log'), line);
+        rotateAppLogIfNeeded();
+        const d = (details && typeof details === 'object') ? details
+            : (details != null ? { raw: String(details) } : {});
+        const { cid = null, session = null, user = null, path: reqPath = null, ...rest } = d;
+        const entry = {
+            ts: new Date().toISOString(),
+            level: String(level || 'info').toUpperCase(),
+            ctx: String(context || 'APP'),
+            msg: typeof message === 'string' ? message : JSON.stringify(message),
+            cid: cid, session: session, user: user, path: reqPath,
+            details: rest
+        };
+        fs.appendFileSync(path.join(logsDir, 'app.log'), JSON.stringify(entry) + '\n');
     } catch (_) {}
 };
 
 // Initialize Database FIRST (before any middleware that uses it)
 const db = new Database(dbPath);
 console.log('Database initialized at:', dbPath);
+
+// FONDO DE VENDEDORA (reglas §18/§25): esquema idempotente en cada arranque.
+try {
+    const { ensureFundSchema } = require('./fund_schema');
+    ensureFundSchema(db);
+} catch (e) { console.warn('ensureFundSchema:', e.message); }
+try {
+    const { ensureDivisasAuditSchema } = require('./divisas_audit');
+    ensureDivisasAuditSchema(db);
+} catch (e) { console.warn('ensureDivisasAuditSchema:', e.message); }
+
+// FIX 2026-12-01: `products.quantity` es un espejo legado del stock real, que vive
+// por sede en `product_inventory`. Las ventas solo tocaban product_inventory, así
+// que el espejo se quedaba congelado y divergía (29 productos al momento del fix).
+// Estas dos funciones son la única forma correcta de mantenerlo: RECALCULAR, no
+// incrementar sobre un valor que puede estar viejo.
+function recalcProductQty(productId) {
+    try {
+        db.prepare(`UPDATE products SET quantity = (
+            SELECT COALESCE(SUM(quantity), 0) FROM product_inventory WHERE product_id = ?
+        ) WHERE id = ?`).run(productId, productId);
+    } catch (e) { console.warn('recalcProductQty:', e.message); }
+}
+function recalcAllProductQty() {
+    try {
+        // FIX QA-15: solo tocar filas cuyo espejo realmente cambió. Antes el UPDATE masivo
+        // disparaba el trigger trg_products_updated_at en TODOS los productos en cada
+        // arranque, así que /api/products/sync devolvía el catálogo completo (1810) tras
+        // cada reinicio y el delta-sync (POS offline) quedaba inútil.
+        db.exec(`UPDATE products SET quantity = (
+            SELECT COALESCE(SUM(quantity), 0) FROM product_inventory WHERE product_id = products.id
+        ) WHERE quantity IS NOT (
+            SELECT COALESCE(SUM(quantity), 0) FROM product_inventory WHERE product_id = products.id
+        )`);
+    } catch (e) { console.warn('recalcAllProductQty:', e.message); }
+}
 
 // NEXUS persistence: fuente real para la vista /nexus.
 db.exec(`
@@ -69,6 +135,21 @@ db.exec(`
   );
 `);
 try { db.exec("ALTER TABLE nexus_nodes ADD COLUMN parent_ids TEXT DEFAULT '[]'"); } catch (e) {}
+try { db.exec("ALTER TABLE nexus_nodes ADD COLUMN is_manual INTEGER DEFAULT 0"); } catch (e) {} // FIX NEXUS-DUP 2026-09-27
+
+// CICLO DE VIDA NEXUS 2026-09-27: lista interna de nodos eliminados (tombstones).
+// El sync respeta esta tabla: un node_id aquí presente no se regenera jamás.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS nexus_deleted_nodes (
+    node_id TEXT PRIMARY KEY,
+    node_type TEXT,
+    label TEXT,
+    snapshot_json TEXT,
+    deleted_at TEXT DEFAULT (datetime('now','localtime')),
+    deleted_by INTEGER,
+    previous_state TEXT DEFAULT 'archived'
+  );
+`);
 
 // KANB-E: Solicitudes de pago de salario por período (vendedor sugiere, admin aprueba)
 db.exec(`
@@ -89,13 +170,24 @@ db.exec(`
 // --- MIGRACIÓN FASE A: Control de Efectivo REAL híbrido (por negocio MCH / M&R) ---
 // Idempotente: se ejecuta al arranque; si la columna/row ya existe, no hace nada.
 const BUSINESS_VALUES = ['MCH', 'M&R'];
+// PUENTE DETERMINISTA (Yoe 14/09): BUSINESS_VALUES se amplía dinámicamente
+// con un código por cada empresa real no-default (ej: "Leo" → LEO).
+const { getAllowedBusinesses, ensureCompanyForNode, normalizeBusinessCode, repairBacklog } = require('./company_bridge');
+const allowedBusinesses = () => { try { return getAllowedBusinesses(); } catch (_) { return BUSINESS_VALUES; } };
 
 // Mapa sede → negocio: sedes MCH históricas → MCH; M&R → M&R.
 // alm (Almacén MCH) → MCH, alm_mr (Almacén M&R) → M&R.
 const DEFAULT_BUSINESS_BY_INVENTORY = {
     'mr1': 'M&R',
     'mr2': 'M&R',
-    'alm_mr': 'M&R'
+    'alm_mr': 'M&R',
+    // Alias usados por el Centro de Importación (makeInventoryId normaliza el
+    // nombre de la sede origen). Si el nombre empieza por MR → M&R.
+    'mr_almacen': 'M&R',
+    'mr_kiosco_1': 'M&R',
+    'mr_kiosco_2': 'M&R',
+    'mr_kiosco_3': 'M&R',
+    'mr_kiosco_4': 'M&R'
 };
 const businessOfInventory = (invId) => {
     if (!invId) return 'MCH';                       // sin sede → MCH (histórico)
@@ -105,7 +197,86 @@ const businessOfInventory = (invId) => {
     if (key === '1.0') return 'MCH';                // sesiones sin sede (import histórico)
     return 'MCH';                                   // mch1/mch2/cualquier sede MCH → MCH
 };
-const isValidBusiness = (b) => BUSINESS_VALUES.includes(String(b));
+const isValidBusiness = (b) => allowedBusinesses().includes(String(b));
+// Regla dura del negocio: el ALMACÉN no vende. No tiene POS, solo entradas, compras y traslados.
+const WAREHOUSE_INVENTORY_IDS = new Set(['almacen', 'alm', 'alm_mr', 'mr_almacen', 'mr_almacen_1']);
+const isWarehouseInventory = (invId) => {
+    if (!invId) return false;
+    const key = String(invId).toLowerCase();
+    if (WAREHOUSE_INVENTORY_IDS.has(key)) return true;
+    try {
+        const row = db.prepare('SELECT type FROM inventories WHERE id = ?').get(invId);
+        return String(row?.type || '').toLowerCase() === 'warehouse';
+    } catch (_) { return false; }
+};
+const { computeWage } = require('./wage_rules');
+
+// --- QA-CAJA-04 (auditoría ChatGPT, 02/12/2026) ---
+// Una sola fuente de verdad para el arqueo de una sesión y para validar importes.
+// Antes la fórmula del efectivo estaba copiada en /sessions/available-cash,
+// /currency-purchase, /sessions/close, /sessions/send-for-review y el auto-cierre de
+// medianoche; cualquier divergencia mostraba dos cifras del mismo turno y, en el
+// auto-cierre, ignoraba la parte en efectivo de los gastos mixtos.
+class MoneyError extends Error {
+    constructor(message, status = 400) { super(message); this.status = status; this.expose = true; }
+}
+
+const r2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+// Acepta números o texto numérico ("1200", "1200.5"); rechaza NaN/Infinity,
+// negativos, booleanos y objetos ANTES de cualquier escritura.
+const parseMoney = (value, field, { required = false } = {}) => {
+    if (value === undefined || value === null || value === '') {
+        if (required) throw new MoneyError(`Falta ${field}.`);
+        return null;
+    }
+    if (typeof value === 'boolean' || typeof value === 'object') {
+        throw new MoneyError(`${field} debe ser un número.`);
+    }
+    const n = typeof value === 'number' ? value : Number(String(value).trim().replace(',', '.'));
+    if (!Number.isFinite(n)) throw new MoneyError(`${field} debe ser un número finito.`);
+    if (n < 0) throw new MoneyError(`${field} no puede ser negativo.`);
+    if (Math.abs(n) > 1e12) throw new MoneyError(`${field} fuera de rango.`);
+    return r2(n);
+};
+
+// Redondeo estricto a centenas (100 en 100). Se usa en salarios y precios masivos.
+const roundToHundreds = (value) => Math.round((Number(value) || 0) / 100) * 100;
+
+// Arqueo canónico de una sesión: fondo + inyecciones + ventas efectivo
+// − gastos efectivo − devoluciones − compras de divisas.
+const computeSessionCash = (session) => {
+    if (!session) throw new MoneyError('Sesión inválida.');
+    const sales = db.prepare(`
+        SELECT COALESCE(SUM(cash_amount), 0) AS cash,
+               COALESCE(SUM(transfer_amount), 0) AS transfer
+        FROM sales WHERE session_id = ?
+    `).get(session.id) || {};
+    const expenses = db.prepare(`
+        SELECT COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)), 0) AS cash,
+               COALESCE(SUM(COALESCE(amount_transfer, CASE WHEN payment_method = 'transfer' THEN amount ELSE 0 END)), 0) AS transfer
+        FROM expenses WHERE session_id = ?
+    `).get(session.id) || {};
+    const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
+    const currencyPurchases = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
+    const injections = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(session.id)?.t || 0;
+
+    const breakdown = {
+        initial_cash: r2(session.initial_cash || 0),
+        injections: r2(injections),
+        cash_sales: r2(sales.cash || 0),
+        cash_expenses: r2(expenses.cash || 0),
+        cash_returns: r2(cashReturns),
+        currency_purchases: r2(currencyPurchases),
+        transfer_sales: r2(sales.transfer || 0),
+        transfer_expenses: r2(expenses.transfer || 0),
+    };
+    breakdown.available = r2(breakdown.initial_cash + breakdown.injections + breakdown.cash_sales
+        - breakdown.cash_expenses - breakdown.cash_returns - breakdown.currency_purchases);
+    breakdown.transfer_available = r2(breakdown.transfer_sales - breakdown.transfer_expenses);
+    return breakdown;
+};
+
 
 try {
     const invCols = db.prepare("PRAGMA table_info(inventories)").all().map(c => c.name);
@@ -159,6 +330,31 @@ try {
     )`);
     console.log("Migración Fase B: tabla inventory_counts verificada/creada");
 } catch (e) { console.warn("Migración Fase B (inventory_counts):", e.message); }
+
+// --- EXCEL-04: Etiquetas de productos (tags) ---
+// Idempotente: mismo patrón que Fase A/B (PRAGMA + CREATE TABLE IF NOT EXISTS).
+try {
+    db.exec(`CREATE TABLE IF NOT EXISTS product_tags (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        business TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS product_tag_map (
+        product_id INTEGER NOT NULL,
+        tag_id INTEGER NOT NULL,
+        PRIMARY KEY (product_id, tag_id),
+        FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+        FOREIGN KEY (tag_id) REFERENCES product_tags(id) ON DELETE CASCADE
+    )`);
+    // Etiqueta por defecto "Misceláneas": los productos sin etiqueta hacen fallback a esta.
+    const miscTag = db.prepare("SELECT id FROM product_tags WHERE name = ?").get('Misceláneas');
+    if (!miscTag) {
+        db.prepare("INSERT INTO product_tags (name, business) VALUES (?, NULL)").run('Misceláneas');
+        console.log("Migración EXCEL-04: etiqueta por defecto 'Misceláneas' creada");
+    }
+    console.log("Migración EXCEL-04: tablas product_tags / product_tag_map verificadas/creadas");
+} catch (e) { console.warn("Migración EXCEL-04 (product_tags):", e.message); }
 
 // Log automático de cambios de precio (Fase B). old_price = valor previo en DB.
 // Solo registra cuando old != new. change_type: 'rebaja' (new<old) | 'aumento' (new>old).
@@ -246,22 +442,86 @@ console.log("Migración Fase A: tablas cash_deliveries y external_income listas"
 const allowedOrigins = [
     'http://localhost:5173',
     'http://localhost:3000',
+    // FIX 2026-11-30: el propio CRM servido desde el backend (y por Tailscale)
+    // no estaba en la lista y generaba un warning falso por cada petición.
+    'http://localhost:3002',
+    'http://127.0.0.1:3002',
+    'https://laptop-yoe.tail86c2a0.ts.net:10000',
     process.env.FRONTEND_URL
 ].filter(Boolean);
 
+// QA Módulo 6 (2026-12-12): antes, cualquier origen desconocido se ACEPTABA igual
+// (callback(null,true)) y solo se escribía un warning: la lista no servía de nada y
+// el log se llenaba de "permitido en desarrollo". Ahora se reconocen las familias
+// legítimas (localhost, 127.0.0.1, *.ts.net de Tailscale y la red CGNAT 100.x) y se
+// deniega el resto. Los orígenes denegados no reciben cabeceras CORS.
+const isAllowedOrigin = (origin) => {
+    if (!origin) return true;                       // mismo origen / curl
+    if (allowedOrigins.includes(origin)) return true;
+    if (process.env.FRONTEND_URL === '*') return true;
+    try {
+        const host = new URL(origin).hostname;
+        if (host === 'localhost' || host === '127.0.0.1') return true;
+        if (/\.ts\.net$/i.test(host)) return true;
+        if (/^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    } catch (_) { return false; }
+    return false;
+};
+
 app.use(cors({
     origin: function(origin, callback) {
-        if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin) || process.env.FRONTEND_URL === '*') {
-            callback(null, true);
-        } else {
-            console.warn('CORS blocked origin:', origin);
-            callback(null, true); // Allow all in development
-        }
+        if (isAllowedOrigin(origin)) return callback(null, true);
+        console.warn('CORS: origen denegado:', origin);
+        callback(null, false);
     },
     credentials: true
 }));
 app.use(express.json({ limit: '50mb' })); // Increased limit for large backups
+
+// FIX QA-17 (2026-12-01): un JSON malformado devolvía una página HTML con stack
+// trace completo. Ahora responde 400 JSON sin filtrar rutas del servidor.
+app.use((err, req, res, next) => {
+    if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError) && 'body' in err) {
+        return res.status(400).json({ error: 'JSON malformado en el cuerpo de la petición.' });
+    }
+    return next(err);
+});
+
+// IP real del cliente detras del tunel Cloudflare (2026-09-26): el tunel termina en local
+// asi que req.ip siempre es 127.0.0.1. Prioridad: CF-Connecting-IP > primer valor de x-forwarded-for > socket.
+function getClientIp(req) {
+    const cf = req.headers['cf-connecting-ip'];
+    if (cf && String(cf).trim()) return String(cf).trim().split(',')[0].trim();
+    const xff = req.headers['x-forwarded-for'];
+    if (xff && String(xff).trim()) return String(xff).trim().split(',')[0].trim();
+    return (req.socket && req.socket.remoteAddress) || '127.0.0.1';
+}
+
+// EVENT LOG v2 (2026-09-22): correlation-id + registro de cada peticion /api/*.
+// El cliente envia x-correlation-id por request (axios); si falta, se genera aqui.
+// Permite encadenar: clic (frontend) -> peticion (frontend) -> procesamiento (backend) -> error.
+app.use((req, res, next) => {
+    if (!req.path.startsWith('/api/')) return next();
+    const cid = req.headers['x-correlation-id'] || crypto.randomUUID();
+    req.cid = cid;
+    res.setHeader('x-correlation-id', cid);
+    const start = Date.now();
+    res.on('finish', () => {
+        try {
+            const ms = Date.now() - start;
+            const lvl = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
+            writeAppLog(lvl, 'HTTP', req.method + ' ' + req.originalUrl + ' -> ' + res.statusCode + ' (' + ms + 'ms)', {
+                cid: cid,
+                user: (req.user && (req.user.id || req.user.username)) || null,
+                ip: getClientIp(req),
+                ua: req.headers['user-agent'] || null,
+                status: res.statusCode,
+                ms: ms
+            });
+        } catch (_) {}
+    });
+    next();
+});
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 // Custom middleware for /uploads with adaptive quality & fallback placeholder
 app.use('/uploads', (req, res, next) => {
@@ -345,19 +605,27 @@ app.use('/uploads', (req, res, next) => {
 });
 
 // --- PERMISSION HELPERS (defined before routes) ---
+// FIX E17 (2026-09-20): alinear con requireAdmin; el owner tambien pasa checkAdmin
+// (antes POST /api/users devolvia 403 al owner).
 const checkAdmin = (req, res, next) => {
-    if (req.user.role !== 'admin' && req.user.email !== ADMIN_EMAIL) {
+    // VIEW-AS: con rol efectivo activo se cierra el bypass por ADMIN_EMAIL
+    // (si no, el dueno "viendo como vendedor" seguiria pasando por su email).
+    const emailBypass = req.user.email === ADMIN_EMAIL && !isViewAsActive(req);
+    if (req.user.role !== 'admin' && req.user.role !== 'owner' && !emailBypass) {
         return res.status(403).json({ error: 'Requiere permisos de administrador.' });
     }
     next();
 };
 
 const checkEditor = (req, res, next) => {
-    if (req.user.role !== 'admin' && req.user.email !== ADMIN_EMAIL && req.user.can_edit !== 1) {
+    // VIEW-AS: idem checkAdmin, cerrar bypass por email con rol efectivo activo.
+    const emailBypass = req.user.email === ADMIN_EMAIL && !isViewAsActive(req);
+    if (req.user.role !== 'admin' && !emailBypass && req.user.can_edit !== 1) {
         return res.status(403).json({ error: 'No tienes permisos para editar el inventario.' });
     }
     next();
 };
+
 
 const requireAdmin = (req, res, next) => {
     if (req.user.role !== 'admin' && req.user.role !== 'owner') {
@@ -371,6 +639,35 @@ const requireEditor = (req, res, next) => {
         return res.status(403).json({ error: 'No tienes permisos para editar.' });
     }
     next();
+};
+
+// --- VIEW-AS (2026-09-27): rol efectivo por sesion, solo para el dueno ---
+// Mapa en memoria: session_token -> rol efectivo ('admin' | 'seller').
+// NO persiste en la DB: si el backend reinicia, el mapa se pierde y todo
+// vuelve al rol real (fail-closed). users.role nunca se modifica.
+// Nexus siempre usa el rol REAL (req.user.real_role), no el efectivo.
+const viewAsRoleByToken = new Map();
+const VIEW_AS_ALLOWED = new Set(['admin', 'seller']);
+const normalizeRoleId = (r) => {
+    const s = String(r || '').toLowerCase().trim();
+    if (['owner', 'dueño', 'dueno'].includes(s)) return 'owner';
+    if (['admin', 'administrador'].includes(s)) return 'admin';
+    if (['seller', 'vendedor'].includes(s)) return 'seller';
+    return s || 'seller';
+};
+const isViewAsActive = (req) => !!(
+    req && req.user && req.user.effective_role && req.user.real_role &&
+    req.user.effective_role !== req.user.real_role
+);
+// Aplica el rol efectivo sobre el user recien leido de la DB.
+// Sin view-as activo, user.role queda intacto (comportamiento identico al anterior).
+// Siempre deja user.real_role (rol de la DB) y user.effective_role.
+const applyEffectiveRole = (req, token, user) => {
+    user.real_role = normalizeRoleId(user.role);
+    const eff = viewAsRoleByToken.get(token);
+    if (eff && VIEW_AS_ALLOWED.has(eff)) user.role = eff;
+    user.effective_role = normalizeRoleId(user.role);
+    req.user = user;
 };
 
 // --- AUTHENTICATION MIDDLEWARE ---
@@ -388,11 +685,18 @@ const getFallbackUser = () => {
 
 const authenticate = (req, res, next) => {
     // Allow public access to login/register/auth
-    if (req.path.startsWith('/api/login') || req.path.startsWith('/api/register') || req.path.startsWith('/api/auth')) {
+    if (req.path.startsWith('/api/login') || req.path.startsWith('/api/register') || req.path.startsWith('/api/auth') || req.path === '/api/health') {
         return next();
     }
     // Allow public access to uploads
     if (req.path.startsWith('/uploads')) {
+        return next();
+    }
+
+    // FIX E18 (2026-09-20): el frontend estatico (PWA) debe cargar sin header
+    // Authorization: el navegador nunca lo envia al navegar. Exigirlo devolvia
+    // 401 JSON en / y en todas las rutas del SPA. La API (/api/*) sigue exigiendo token.
+    if (!req.path.startsWith('/api')) {
         return next();
     }
 
@@ -404,19 +708,26 @@ const authenticate = (req, res, next) => {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
 
-    // If no token, create a default user with a valid existing ID
-    if (!token) {
-        req.user = getFallbackUser();
-        return next();
-    }
-
+    // FIX E1 (2026-09-20): sin token -> 401. El fallback silencioso al owner
+    // permitia escribir en la API sin autenticacion. El frontend ya maneja
+    // 401/403 limpiando la sesion y mostrando el login (api.js).
+    if (!token) { return res.status(401).json({ error: 'No autenticado. Inicia sesion.' }); }
     const user = db.prepare('SELECT * FROM users WHERE session_token = ?').get(token);
     if (!user) {
-        req.user = getFallbackUser();
-        return next();
+        // QA FIX (seguridad/integridad): un token INVÁLIDO nunca debe caer al usuario
+        // fallback. Antes, cualquier request con token vencido (p.ej. el mismo usuario
+        // abrió sesión en otro dispositivo y el token se rotó) terminaba atribuyendo
+        // ventas/gastos/compras al owner real en silencio. Rechazar con 401.
+        return res.status(401).json({ error: 'Sesión inválida o expirada. Volvé a iniciar sesión.' });
     }
 
-    req.user = user;
+    // FIX F4-D2 (2026-09-26): cuenta archivada o desactivada no puede operar,
+    // aunque conserve un token válido (p.ej. de otro dispositivo).
+    if (user.is_archived === 1 || user.authorized_to_work === 0) {
+        return res.status(403).json({ error: 'Cuenta desactivada. Contacta al Dueño.' });
+    }
+
+    applyEffectiveRole(req, token, user);
     next();
 };
 
@@ -427,7 +738,14 @@ app.use(authenticate);
 // This allows the system to work without login
 app.use((req, res, next) => {
     // Skip for login/register/auth endpoints
-    if (req.path.startsWith('/api/login') || req.path.startsWith('/api/register') || req.path.startsWith('/api/auth')) {
+    if (req.path.startsWith('/api/login') || req.path.startsWith('/api/register') || req.path.startsWith('/api/auth') || req.path === '/api/health') {
+        return next();
+    }
+
+    // FIX E18 (2026-09-20): el frontend estatico (PWA) debe cargar sin header
+    // Authorization: el navegador nunca lo envia al navegar. Exigirlo devolvia
+    // 401 JSON en / y en todas las rutas del SPA. La API (/api/*) sigue exigiendo token.
+    if (!req.path.startsWith('/api')) {
         return next();
     }
 
@@ -436,11 +754,17 @@ app.use((req, res, next) => {
         const authHeader = req.headers['authorization'];
         const token = authHeader && authHeader.split(' ')[1];
 
-        if (!token) {
-            req.user = getFallbackUser();
-        } else {
+        if (!token) { return res.status(401).json({ error: 'No autenticado. Inicia sesion.' }); } // FIX E1
+        else {
             const user = db.prepare('SELECT * FROM users WHERE session_token = ?').get(token);
-            req.user = user || getFallbackUser();
+            // QA FIX (consistencia con authenticate): token presente pero inválido → 401,
+            // nunca fallback al owner real (atribución silenciosa de movimientos).
+            if (!user) return res.status(401).json({ error: 'Sesión inválida o expirada. Volvé a iniciar sesión.' });
+            // FIX F4-D2 (2026-09-26): cuenta archivada o desactivada no puede operar.
+            if (user.is_archived === 1 || user.authorized_to_work === 0) {
+                return res.status(403).json({ error: 'Cuenta desactivada. Contacta al Dueño.' });
+            }
+            applyEffectiveRole(req, token, user);
         }
     }
     next();
@@ -459,8 +783,18 @@ const mnxStorage = multer.diskStorage({
 });
 const mnxUpload = multer({ storage: mnxStorage });
 
-// Multer Storage for Product Images (20MB limit)
+// Multer Storage for Product Images (20MB per file; request total guards memory use without capping photo count)
 const productImageStorage = multer.memoryStorage();
+const productImageMaxRequestBytes = Number(process.env.PRODUCT_IMAGE_MAX_REQUEST_BYTES) || 200 * 1024 * 1024;
+const enforceProductImageRequestSize = (req, res, next) => {
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > productImageMaxRequestBytes) {
+        return res.status(413).json({
+            error: `La carga total de imágenes supera el máximo de ${Math.floor(productImageMaxRequestBytes / (1024 * 1024))} MB.`
+        });
+    }
+    next();
+};
 const productImageUpload = multer({ 
     storage: productImageStorage,
     limits: { fileSize: 20 * 1024 * 1024 }, // 20MB limit
@@ -548,6 +882,11 @@ const authenticateAdmin = (req, res) => {
     const user = db.prepare('SELECT * FROM users WHERE session_token = ?').get(token);
     if (!user) {
         res.status(403).json({ error: 'Token inválido o expirado.' });
+        return null;
+    }
+    // FIX F4-D2 (2026-09-26): cuenta archivada o desactivada no puede operar.
+    if (user.is_archived === 1 || user.authorized_to_work === 0) {
+        res.status(403).json({ error: 'Cuenta desactivada. Contacta al Dueño.' });
         return null;
     }
     if (user.role !== 'admin' && user.role !== 'owner') {
@@ -799,7 +1138,7 @@ app.post('/api/admin/csv-historial/import', authenticate, requireAdmin, (req, re
 
                 for (const row of rows) {
                     const total = parseFloat(row['Total'] || '0') || 0;
-                    const date = row['Fecha'] || new Date().toISOString();
+                    const date = row['Fecha'] || fmtLocal(Date.now());
                     const paymentMethod = (row['Forma Pago'] || 'Efectivo').trim() || 'Efectivo';
                     const payments = parseFloat(row['Pagos'] || total.toString()) || total;
 
@@ -839,7 +1178,7 @@ app.post('/api/admin/csv-historial/import', authenticate, requireAdmin, (req, re
 
                 for (const row of rows) {
                     const total = parseFloat(row['Total'] || '0') || 0;
-                    const date = row['Fecha'] || new Date().toISOString();
+                    const date = row['Fecha'] || fmtLocal(Date.now());
                     const supplier = (row['Proveedor'] || row['Información Adicional'] || 'Proveedor General').trim() || 'Proveedor General';
                     const notes = (row['Información Adicional'] || row['Etiquetas'] || '').trim();
 
@@ -1241,7 +1580,29 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
         const adminUser = db.prepare('SELECT id FROM users LIMIT 1').get();
         const defaultUserId = adminUser ? adminUser.id : 1;
 
+        // Fase Empresas (Yoe 11-sep): la importación debe saber a qué empresa entra.
+        // Si el body trae companyId se valida; si no, se usa la empresa default existente.
+        // Sin empresas creadas → la importación NO procede (antes insertaba contra
+        // inventarios inexistentes y "no pasaba nada, no daba error").
+        let importCompanyId = null;
+        if (req.body?.companyId !== undefined && req.body?.companyId !== null && String(req.body.companyId) !== '') {
+            const c = db.prepare('SELECT id, name FROM companies WHERE id = ?').get(Number(req.body.companyId));
+            if (!c) {
+                db.exec('ROLLBACK');
+                return res.status(400).json({ error: `La empresa ${req.body.companyId} no existe. Creala primero en Nexus o Configuración.` });
+            }
+            importCompanyId = c.id;
+        } else {
+            const def = db.prepare('SELECT id, name FROM companies ORDER BY id LIMIT 1').get();
+            if (def) importCompanyId = def.id;
+        }
+        if (!importCompanyId) {
+            db.exec('ROLLBACK');
+            return res.status(400).json({ error: 'No hay ninguna empresa creada. Creá primero una empresa (Nexus Node → Nueva Empresa) y volvé a importar.' });
+        }
+
         const summary = {
+            company: importCompanyId,
             safetyBackup: path.basename(safetyBackupPath),
             processedInventories: [],
             totalProductsUpdated: 0,
@@ -1296,10 +1657,15 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
             VALUES (?, ?, ?, ?, ?, ?, ?)
         `);
         const insertInventory = db.prepare(`
-            INSERT INTO inventories (id, name, code, icon, color, type)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        const getInventoryById = db.prepare('SELECT id FROM inventories WHERE id = ?');
+                            INSERT INTO inventories (id, name, code, icon, color, type, company_id, business)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        `);
+                const getInventoryById = db.prepare('SELECT id, company_id FROM inventories WHERE id = ?');
+                // FIX NEXUS-HIERARCHY 2026-10-15: business del inventario nuevo se deriva del
+                // mapa canónico (sede M&R => 'M&R', resto => 'MCH'). Sin esto, la importación
+                // insertaba 'MCH' por defecto de columna y luego syncNexusFromCRM no podía
+                // enlazar los puntos de venta M&R con su almacén M&R (los dejaba colgando de
+                // la empresa). makeInventoryId normaliza nombres: 'mr_almacen', 'mr_kiosco_1'.
         const makeInventoryId = (baseName) => {
             const raw = String(baseName || 'inventario').toLowerCase()
                 .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -1322,28 +1688,49 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                 createInventoryName,
                 sourceName,
                 isWarehouse: sourceIsWarehouse = false,
+                targetIsWarehouse, // Yoe (11-sep): el dueño decide el tipo al importar (almacén vs punto de venta)
                 importInventory = false,
                 importSales = false,
                 importPurchases = false,
                 importLosses = false
             } = cfg;
 
+            // Tipo del inventario destino: explícito del dueño > sugerencia del origen.
+            const finalIsWarehouse = targetIsWarehouse !== undefined && targetIsWarehouse !== null
+                ? Boolean(targetIsWarehouse)
+                : Boolean(sourceIsWarehouse);
+
             if (importMode === 'create') {
-                const invName = (createInventoryName || sourceName || dbFile || 'Inventario importado').trim();
-                targetInventoryId = makeInventoryId(invName);
-                insertInventory.run(
-                    targetInventoryId,
-                    invName,
-                    targetInventoryId.toUpperCase().substring(0, 12),
-                    sourceIsWarehouse ? 'ph-warehouse' : 'ph-storefront',
-                    sourceIsWarehouse ? '#58a6ff' : '#a855f7',
-                    sourceIsWarehouse ? 'warehouse' : 'kiosk'
-                );
-                if (sourceIsWarehouse) importSales = false;
-            }
+                            const invName = (createInventoryName || sourceName || dbFile || 'Inventario importado').trim();
+                            targetInventoryId = makeInventoryId(invName);
+                            insertInventory.run(
+                                targetInventoryId,
+                                invName,
+                                targetInventoryId.toUpperCase().substring(0, 12),
+                                finalIsWarehouse ? 'ph-warehouse' : 'ph-storefront',
+                                finalIsWarehouse ? '#58a6ff' : '#a855f7',
+                                finalIsWarehouse ? 'warehouse' : 'kiosk',
+                                importCompanyId,
+                                businessOfInventory(targetInventoryId)
+                            );
+                            if (finalIsWarehouse) importSales = false;
+                        }
 
             if (!targetInventoryId) continue;
             if (!importInventory && !importSales && !importPurchases && !importLosses) continue;
+
+            // Fase Empresas (Yoe 11-sep): en replace/merge el destino DEBE existir.
+            // Tras un reset no hay inventarios: si dejábamos pasar, los datos iban a un
+            // inventario fantasma sin error visible. Ahora se rechaza con mensaje claro.
+            if (importMode !== 'create') {
+                const existingDestination = getInventoryById.get(targetInventoryId);
+                if (!existingDestination || Number(existingDestination.company_id) !== Number(importCompanyId)) {
+                    db.exec('ROLLBACK');
+                    return res.status(400).json({
+                        error: `El inventario destino "${targetInventoryId}" no existe dentro de la empresa seleccionada. Elegí un destino válido o “Crear inventario nuevo”.`
+                    });
+                }
+            }
 
             // Extraer DB temporal de la sucursal origen
             const dbEntry = zip.getEntry(dbFile);
@@ -1369,21 +1756,23 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
             };
 
             try {
-                // ==========================================
-                // 1. SOBREESCRITURA DE VENTAS (Si se activa)
-                // ==========================================
-                if (importSales && targetInventoryId !== 'alm') {
-                    // Borrar ventas previas del inventario destino para sobreescribir limpiamente
-                    const existingSales = db.prepare('SELECT id, session_id FROM sales WHERE inventory_id = ?').all(targetInventoryId);
-                    const saleIds = existingSales.map(s => s.id);
-                    if (saleIds.length > 0) {
-                        const placeholders = saleIds.map(() => '?').join(',');
-                        db.prepare(`DELETE FROM sale_items WHERE sale_id IN (${placeholders})`).run(...saleIds);
-                        db.prepare(`DELETE FROM returns WHERE sale_id IN (${placeholders})`).run(...saleIds);
-                        db.prepare(`DELETE FROM sales WHERE id IN (${placeholders})`).run(...saleIds);
-                    }
-                    invSummary.cleared.push('Ventas previas');
-                }
+                            // ==========================================
+                            // 1. SOBREESCRITURA DE VENTAS (Solo modo 'replace'; merge NO borra nada)
+                            // ==========================================
+                            if (importSales && importMode !== 'merge' && targetInventoryId !== 'alm') {
+                                // Borrar ventas previas del inventario destino para sobreescribir limpiamente
+                                const existingSales = db.prepare('SELECT id, session_id FROM sales WHERE inventory_id = ?').all(targetInventoryId);
+                                const saleIds = existingSales.map(s => s.id);
+                                if (saleIds.length > 0) {
+                                    const placeholders = saleIds.map(() => '?').join(',');
+                                    db.prepare(`DELETE FROM sale_items WHERE sale_id IN (${placeholders})`).run(...saleIds);
+                                    db.prepare(`DELETE FROM returns WHERE sale_id IN (${placeholders})`).run(...saleIds);
+                                    db.prepare(`DELETE FROM sales WHERE id IN (${placeholders})`).run(...saleIds);
+                                }
+                                invSummary.cleared.push('Ventas previas');
+                            } else if (importSales && importMode === 'merge') {
+                                invSummary.cleared.push('Ventas: conservadas (modo mezcla, se suman)');
+                            }
 
                 // ==========================================
                 // 2. SOBREESCRITURA DE COMPRAS (Si se activa)
@@ -1395,12 +1784,14 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                 }
 
                 // ==========================================
-                // 3. SOBREESCRITURA DE MERMAS (Si se activa)
-                // ==========================================
-                if (importLosses) {
-                    db.prepare('DELETE FROM losses WHERE inventory = ?').run(targetInventoryId);
-                    invSummary.cleared.push('Mermas previas');
-                }
+                                // 3. SOBREESCRITURA DE MERMAS (Solo modo 'replace')
+                                // ==========================================
+                                if (importLosses && importMode !== 'merge') {
+                                    db.prepare('DELETE FROM losses WHERE inventory = ?').run(targetInventoryId);
+                                    invSummary.cleared.push('Mermas previas');
+                                } else if (importLosses && importMode === 'merge') {
+                                    invSummary.cleared.push('Mermas: conservadas (modo mezcla, se suman)');
+                                }
 
                 // Mapa de ID legacy a ID en nuestro CRM
                 const legacyIdToTargetProductId = new Map();
@@ -1424,39 +1815,56 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                     const code = (item.clave || '').trim();
 
                     let targetProd = getProductByName.get(name);
-                    let targetProdId;
+                                        let targetProdId;
 
-                    if (!targetProd) {
-                        const resProd = insertProduct.run(
-                            name,
-                            importInventory ? stock : 0,
-                            cost,
-                            price,
-                            `Importado desde ${dbFile}`,
-                            code,
-                            null
-                        );
-                        targetProdId = resProd.lastInsertRowid;
-                    } else {
-                        targetProdId = targetProd.id;
-                        if (importInventory) {
-                            updateProductData.run(cost, price, `Importado desde ${dbFile}`, targetProdId);
-                        }
-                    }
+                                        // MODO CREATE (inventario nuevo aislado): si el producto ya existe en el
+                                        // catálogo global, NO reutilizarlo ni pisar sus datos — crear variante
+                                        // exclusiva con sufijo del inventario destino para no contaminar el catálogo.
+                                        if (importMode === 'create') targetProd = null;
+
+                                        if (!targetProd) {
+                                            const resProd = insertProduct.run(
+                                                name,
+                                                importInventory ? stock : 0,
+                                                cost,
+                                                price,
+                                                importMode === 'create'
+                                                    ? `Importado a inventario nuevo (${dbFile})`
+                                                    : `Importado desde ${dbFile}`,
+                                                code,
+                                                null
+                                            );
+                                            targetProdId = resProd.lastInsertRowid;
+                                        } else {
+                                            targetProdId = targetProd.id;
+                                            // Solo modo 'replace' actualiza costo/precio del catálogo global;
+                                            // en 'merge' se respetan los datos existentes del producto.
+                                            if (importInventory && importMode === 'replace') {
+                                                updateProductData.run(cost, price, `Importado desde ${dbFile}`, targetProdId);
+                                            }
+                                        }
 
                     legacyIdToTargetProductId.set(item.id, targetProdId);
 
-                    // Si se seleccionó importar inventario, actualizar product_inventory
-                    if (importInventory) {
-                        upsertProductInventory.run(targetProdId, targetInventoryId, stock);
-                        invSummary.productsImported++;
+                    // Si se seleccionó importar inventario, actualizar product_inventory.
+                                        // MODO MERGE: SUMAR stock al existente (no reemplazar) — permite cargar
+                                        // mercancía nueva del backup sin pisar lo que ya hay en la sede.
+                                        if (importInventory) {
+                                            if (importMode === 'merge') {
+                                                const existing = db.prepare('SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?').get(targetProdId, targetInventoryId);
+                                                const summed = (Number(existing?.quantity) || 0) + Number(stock || 0);
+                                                upsertProductInventory.run(targetProdId, targetInventoryId, summed);
+                                            } else {
+                                                upsertProductInventory.run(targetProdId, targetInventoryId, stock);
+                                            }
+                                            invSummary.productsImported++;
 
-                        // Recalcular stock global del producto
-                        const totalQtyRow = db.prepare('SELECT SUM(quantity) as total FROM product_inventory WHERE product_id = ?').get(targetProdId);
-                        if (totalQtyRow && totalQtyRow.total !== null) {
-                            updateProductGlobalQty.run(totalQtyRow.total, targetProdId);
-                        }
-                    }
+                                            // Recalcular stock global del producto
+                                            const totalQtyRow = db.prepare('SELECT SUM(quantity) as total FROM product_inventory WHERE product_id = ?').get(targetProdId);
+                                            if (totalQtyRow && totalQtyRow.total !== null) {
+                                                updateProductGlobalQty.run(totalQtyRow.total, targetProdId);
+                                            }
+                                        }
                 }
 
                 // ==========================================
@@ -1514,7 +1922,7 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                         }
 
                         if (processedSaleItems.length > 0) {
-                            const date = s.fecha || new Date().toISOString();
+                            const date = s.fecha || fmtLocal(Date.now());
                             const resSale = insertSale.run(
                                 calculatedTotal,
                                 processedSaleItems.length,
@@ -1590,7 +1998,7 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                         }
 
                         if (processedPurchaseItems.length > 0) {
-                            const date = p.fecha || new Date().toISOString();
+                            const date = p.fecha || fmtLocal(Date.now());
                             const supplier = p.info ? p.info.trim() : (targetInventoryId === 'alm' ? 'Proveedor Externo' : 'Almacén MCH');
                             const resPurch = insertPurchase.run(
                                 supplier || (targetInventoryId === 'alm' ? 'Proveedor Externo' : 'Almacén MCH'),
@@ -1637,7 +2045,7 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
                         }
 
                         if (targetPId) {
-                            const date = l.fecha || new Date().toISOString();
+                            const date = l.fecha || fmtLocal(Date.now());
                             const reason = l.info || 'Merma importada de sistema anterior';
                             insertLoss.run(
                                 targetPId,
@@ -1670,6 +2078,12 @@ app.post('/api/admin/mnx/import-modular', (req, res) => {
         }
 
         db.exec('COMMIT');
+
+        // Crear/actualizar inmediatamente los nodos espejo de las sedes importadas.
+        // Cada nodo hereda company_id, tipo (almacén/POS) y parent automático.
+        for (const imported of summary.processedInventories) {
+            refreshNexusInventoryMetrics(imported.targetInventoryId);
+        }
 
         res.json({
             success: true,
@@ -1807,7 +2221,7 @@ app.use((req, res, next) => {
     // Allow auth endpoints
     if (req.path.startsWith('/api/login') ||
         req.path.startsWith('/api/register') ||
-        req.path.startsWith('/api/auth')) {
+        req.path.startsWith('/api/auth') || req.path === '/api/health') {
         return next();
     }
 
@@ -1827,8 +2241,12 @@ app.use((req, res, next) => {
     try {
         const user = db.prepare('SELECT * FROM users WHERE session_token = ?').get(token);
         if (!user) return res.status(403).json({ error: 'Token inválido o expirado.' });
+        // FIX F4-D2 (2026-09-26): cuenta archivada o desactivada no puede operar.
+        if (user.is_archived === 1 || user.authorized_to_work === 0) {
+            return res.status(403).json({ error: 'Cuenta desactivada. Contacta al Dueño.' });
+        }
 
-        req.user = user;
+        applyEffectiveRole(req, token, user);
         next();
     } catch (e) {
         return res.status(500).json({ error: 'Database error in auth middleware' });
@@ -1836,17 +2254,117 @@ app.use((req, res, next) => {
 });
 
 // 3. Create Sale (Checkout) - Updated for Sessions
-app.post('/api/sales', (req, res) => { // Auth checked by middleware
+function notifyStockShortfall(productId, productName, inventoryId, quantityLeft, saleId) {
+    // SOBREGIRO-01: aviso al owner/admin cuando una venta (típicamente offline sincronizada desde
+    // otro dispositivo) deja el stock de un producto por debajo de 0. No bloquea la venta — el dinero
+    // y la mercancía ya cambiaron de manos — solo hace visible el déficit para reposición.
     try {
-        const { items, total, paymentMethod, amountReceived, change, inventoryId, cashAmount, transferAmount, isOfflineSync, offlineId, idempotencyKey } = req.body;
+        const targets = db.prepare("SELECT id FROM users WHERE role IN ('owner','admin') AND (is_archived = 0 OR is_archived IS NULL)").all();
+        if (!targets.length) return;
+        const ins = db.prepare("INSERT INTO notifications (user_id, type, title, message, data, is_read, created_at) VALUES (?, 'stock_shortfall', ?, ?, ?, 0, datetime('now'))");
+        const data = JSON.stringify({ product_id: productId, product_name: productName, inventory_id: inventoryId, quantity_left: quantityLeft, sale_id: saleId });
+        for (const t of targets) {
+            ins.run(t.id, '⚠️ Stock negativo', `${productName} quedó en ${quantityLeft} en ${inventoryId} tras una venta. Enviar entrada o traslado.`, data);
+        }
+    } catch (e) { console.warn('notifyStockShortfall:', e.message); }
+}
+
+app.post('/api/sales', async (req, res) => { // Auth checked by middleware
+    try {
+        const { items, total, paymentMethod, amountReceived, change, inventoryId, cashAmount, transferAmount, isOfflineSync, offlineId, idempotencyKey, date, discount, discountTotal } = req.body;
         const opId = offlineId || idempotencyKey;
+
+        // FASE 4 (2026-09-26): el POS solo envía cash/transfer/mixed (POSLayout.jsx).
+        // Sin validación, un método arbitrario ('usd', ...) creaba ventas que
+        // descontaban stock pero eran invisibles al control de efectivo (DEFECTO-2).
+        const SALE_METHODS = ['cash', 'transfer', 'mixed'];
+        const saleMethod = String(paymentMethod || 'cash').toLowerCase();
+        if (!SALE_METHODS.includes(saleMethod)) {
+            return res.status(400).json({ error: 'Método de pago inválido. Use: cash, transfer o mixed.' });
+        }
 
         if (!items || items.length === 0) return res.status(400).json({ error: "Carrito vacío" });
 
+        // El almacén no vende (regla dura): aunque llegue un POST con su inventario, se rechaza.
+        if (isWarehouseInventory(inventoryId || req.user?.inventory_id)) {
+            return res.status(400).json({ error: 'El almacén no vende. Mueve la mercancía a un kiosco con Traslados.' });
+        }
+
         const validUserId = req.user?.id || getFallbackUser().id;
 
+        // QA-05 (2026-12-01): el total y el desglose de efectivo llegaban del cliente sin
+        // verificacion. Un POST con items de $750 y total $100 grababa la venta en $100:
+        // el stock salia por $750 y la caja/arqueo solo subian $100 (venta invisible).
+        // Ahora el total se recalcula SIEMPRE desde los items (el descuento viaja en
+        // sale_price_manual) y el desglose cash/transfer se deriva del metodo de pago.
+        const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+        const itemUnitPrice = (it) => Number(it.sale_price_manual ?? it.price ?? it.unit_price ?? 0) || 0;
+        const serverTotal = round2(items.reduce((sum, it) => sum + (Number(it.quantity) || 0) * itemUnitPrice(it), 0));
+        const clientTotal = round2(total);
+        if (serverTotal <= 0 && clientTotal > 0) {
+            return res.status(400).json({ error: "Total incoherente: los items del carrito no tienen precio." });
+        }
+
+        // QA-07 (2026-12-01): descuentos POS por producto y por total.
+        // Antes el payload no transportaba descuento alguno: el server recalculaba el
+        // bruto desde los items y cualquier rebaja se perdia (la venta se grababa al
+        // precio de lista y la caja cobraba de mas). Ahora:
+        //   item.discount -> descuento absoluto por linea (limitado al bruto de la linea)
+        //   body.discount -> descuento absoluto sobre el total (limitado al resto)
+        const lineDiscounts = items.map((it) => {
+            const gross = round2((Number(it.quantity) || 0) * itemUnitPrice(it));
+            const d = Number(it.discount ?? it.discount_amount ?? 0) || 0;
+            if (!(d > 0)) return 0;
+            return round2(Math.min(d, gross));
+        });
+        const itemDiscountTotal = round2(lineDiscounts.reduce((a, b) => a + b, 0));
+        const requestedGlobalDiscount = Number(discount ?? discountTotal ?? 0) || 0;
+        if (requestedGlobalDiscount < 0) {
+            return res.status(400).json({ error: 'Descuento total invalido (no puede ser negativo).' });
+        }
+        const maxGlobalDiscount = round2(Math.max(0, serverTotal - itemDiscountTotal));
+        const globalDiscount = round2(Math.min(requestedGlobalDiscount, maxGlobalDiscount));
+        const totalDiscount = round2(itemDiscountTotal + globalDiscount);
+        if (totalDiscount > 0 && !isOfflineSync) {
+            let userPerms = {};
+            try {
+                userPerms = typeof req.user?.permissions === 'string' ? JSON.parse(req.user.permissions || '{}') : (req.user?.permissions || {});
+            } catch (_) { userPerms = {}; }
+            const roleDefaults = getDefaultPermissionsForRole(req.user?.role);
+            const canDiscount = userPerms.pos_discounts !== undefined ? !!userPerms.pos_discounts : !!roleDefaults.pos_discounts;
+            if (!canDiscount) {
+                return res.status(403).json({ error: 'No tienes permiso para aplicar descuentos (pos_discounts).' });
+            }
+        }
+        const expectedTotal = round2(serverTotal - totalDiscount);
+        if (Math.abs(clientTotal - expectedTotal) > 0.01) {
+            console.warn(`SALE-INTEGRITY: total del cliente ${clientTotal} != calculado ${expectedTotal} (bruto ${serverTotal} - descuento ${totalDiscount}); se graba el calculado`);
+        }
+        const saleTotal = expectedTotal;
+
+        let saleCash = round2(cashAmount);
+        let saleTransfer = round2(transferAmount);
+        if (saleMethod === 'cash') {
+            saleCash = saleTotal; saleTransfer = 0;
+        } else if (saleMethod === 'transfer') {
+            saleCash = 0; saleTransfer = saleTotal;
+        } else if (Math.abs(saleCash + saleTransfer - saleTotal) > 0.01) {
+            if (!isOfflineSync) {
+                return res.status(400).json({ error: `Desglose mixto no cuadra: efectivo ${saleCash} + transferencia ${saleTransfer} != total ${saleTotal}.` });
+            }
+            saleTransfer = round2(Math.max(0, Math.min(saleTransfer, saleTotal)));
+            saleCash = round2(saleTotal - saleTransfer);
+        }
+        const saleReceived = Number(amountReceived) > 0 ? round2(amountReceived) : saleCash;
+        if (saleMethod !== 'transfer' && saleReceived + 0.01 < saleCash) {
+            if (!isOfflineSync) {
+                return res.status(400).json({ error: `Efectivo recibido (${saleReceived}) menor al monto en efectivo de la venta (${saleCash}).` });
+            }
+        }
+        const saleChange = saleMethod === 'transfer' ? 0 : round2(Math.max(0, saleReceived - saleCash));
+
         // VERIFY SESSION
-        let session = db.prepare("SELECT id FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(validUserId);
+        let session = db.prepare("SELECT id, inventory_id FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(validUserId);
         if (!session) {
             if (isOfflineSync) {
                 // Para sincronizaciones offline automáticas, buscar la última sesión del usuario o crear una sesión automática del sistema
@@ -1856,8 +2374,8 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
                 } else {
                     const newSess = db.prepare(`
                         INSERT INTO sales_sessions (user_id, status, initial_cash, start_time)
-                        VALUES (?, 'open', 0, datetime('now'))
-                    `).run(validUserId);
+                        VALUES (?, 'open', 0, ?)
+                    `).run(validUserId, await nowIso(date));
                     session = { id: newSess.lastInsertRowid };
                 }
             } else {
@@ -1865,9 +2383,19 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
             }
         }
 
-        const saleDate = new Date().toISOString();
+        // QA-05: una sede inexistente en el payload (el sync offline mandaba 'mch1') hacia
+        // que el UPDATE de stock no tocara ninguna fila: la venta cobraba y el inventario
+        // no bajaba. Se valida contra inventories y se cae a la sede de la sesion.
+        const requestedInv = inventoryId || session.inventory_id || 'mis_ch_1';
+        const saleInventoryId = db.prepare('SELECT id FROM inventories WHERE id = ?').get(requestedInv)
+            ? requestedInv
+            : (session.inventory_id || 'mis_ch_1');
+        if (saleInventoryId !== requestedInv) {
+            console.warn(`SALE-INTEGRITY: sede '${requestedInv}' inexistente; se usa '${saleInventoryId}'`);
+        }
 
-        // Transaction
+        const saleDate = await nowIso(date);
+        let stockWarnings = []; // SOBREGIRO-01: déficits de stock causados por esta venta
         const transaction = db.transaction(() => {
             // Verificar si esta venta ya se había insertado antes (idempotencia opId / offlineId / idempotencyKey)
             // POS-02: guard anti-doble-clic — exact match por índice (antes LIKE %…% = full scan)
@@ -1883,22 +2411,23 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
             // 1. Insert Sale Record
             // POS-02: idempotency_key columna dedicada con índice único — el 2º POST con la misma clave falla silenciosamente y devuelve la venta original
             const sale = db.prepare(`
-                INSERT INTO sales (total, items_count, payment_method, cash_amount, transfer_amount, amount_received, change_amount, date, user_id, inventory_id, session_id, notes, idempotency_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sales (total, items_count, payment_method, cash_amount, transfer_amount, amount_received, change_amount, date, user_id, inventory_id, session_id, notes, idempotency_key, discount_total)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
-                total,
+                saleTotal,
                 items.length,
-                paymentMethod || 'cash',
-                Number(cashAmount) || 0,
-                Number(transferAmount) || 0,
-                Number(amountReceived) || 0,
-                Number(change) || 0,
+                saleMethod,
+                saleCash,
+                saleTransfer,
+                saleReceived,
+                saleChange,
                 saleDate,
                 validUserId,
-                inventoryId || 'mch1',
+                saleInventoryId,
                 session.id,
                 saleNotes,
-                opId ? String(opId) : null
+                opId ? String(opId) : null,
+                totalDiscount
             );
 
             const saleId = sale.lastInsertRowid;
@@ -1906,8 +2435,8 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
             // 2. Process Items & Update Stock
             // POS-01 (perf): statements preparados UNA sola vez fuera del loop (antes se re-preparaban por ítem = cuello de botella en tickets grandes)
             const insertItem = db.prepare(`
-                INSERT INTO sale_items (sale_id, product_id, quantity, price, cost)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO sale_items (sale_id, product_id, quantity, price, cost, discount)
+                VALUES (?, ?, ?, ?, ?, ?)
             `);
 
             const updateStock = db.prepare(`
@@ -1920,16 +2449,20 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
                 SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?
             `);
 
-            const getProductById = db.prepare('SELECT id FROM products WHERE id = ?');
-            const getProductByCode = db.prepare('SELECT id FROM products WHERE (code IS NOT NULL AND code != \'\' AND code = ?) OR (name IS NOT NULL AND LOWER(TRIM(name)) = LOWER(TRIM(?))) LIMIT 1');
+            const getProductById = db.prepare('SELECT id, cost_mx FROM products WHERE id = ?');
+            const getProductByCode = db.prepare('SELECT id, cost_mx FROM products WHERE (code IS NOT NULL AND code != \'\' AND code = ?) OR (name IS NOT NULL AND LOWER(TRIM(name)) = LOWER(TRIM(?))) LIMIT 1');
             const insFallbackProduct = db.prepare(`
                 INSERT INTO products (name, code, barcode, quantity, cost_mx, sale_price_manual)
                 VALUES (?, ?, ?, 0, ?, ?)
             `);
             const insInventoryRow = db.prepare('INSERT OR IGNORE INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, 0)');
 
-            items.forEach(item => {
-                const targetInv = inventoryId || 'mch1';
+            const getProductNameForWarn = db.prepare('SELECT name FROM products WHERE id = ?');
+
+            items.forEach((item, itemIdx) => {
+                // FIX 2026-12-01: antes caía a 'mch1', una sede que ya no existe: el
+                // UPDATE no tocaba ninguna fila y el stock NUNCA se descontaba.
+                const targetInv = saleInventoryId;
                 // Resolver el ID real del producto si viene anidado o numérico
                 let realProductId = item.id || item.product_id;
                 
@@ -1945,14 +2478,21 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
                 if (!prodExists && (item.code || item.barcode || item.name)) {
                     prodExists = getProductByCode.get(item.code || '', item.name || '');
                 }
+                // COST-AUTH 2026-09-27: el costo del item se toma del maestro del servidor
+                // (products.cost_mx), nunca del valor enviado por el cliente. Una cache vieja
+                // del POS grabo $18,907.50 en la venta 4220 y puso la ganancia en negativo.
+                // Solo los productos creados al vuelo (fallback) usan el costo del cliente.
+                let snapshotCost;
 
                 if (!prodExists) {
                     // Si el producto no existía en el servidor, crearlo para satisfacer clave foránea y no fallar la venta
                     const fallbackName = item.name || `Producto #${realProductId || 'S/N'}`;
-                    const insProd = insFallbackProduct.run(fallbackName, item.code || '', item.barcode || '', Number(item.cost_mn || item.cost || 0), Number(item.sale_price_manual || item.price || 0));
+                    snapshotCost = Number(item.cost_mn || item.cost || 0);
+                    const insProd = insFallbackProduct.run(fallbackName, item.code || '', item.barcode || '', snapshotCost, Number(item.sale_price_manual || item.price || 0));
                     realProductId = insProd.lastInsertRowid;
                 } else {
                     realProductId = prodExists.id;
+                    snapshotCost = Number(prodExists.cost_mx) || 0;
                 }
 
                 // Descontar inventario de forma segura
@@ -1963,8 +2503,25 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
                 }
                 updateStock.run(item.quantity, realProductId, targetInv);
 
-                insertItem.run(saleId, realProductId, item.quantity, item.sale_price_manual || item.price || 0, item.cost_mn || item.cost || 0);
+                // SOBREGIRO-01: si esta venta cruzó el stock a negativo por primera vez (conflicto
+                // clásico: dos dispositivos vendieron lo mismo sin conexión), registrar aviso visible.
+                const afterQty = checkStock.get(realProductId, targetInv)?.quantity ?? 0;
+                if (afterQty < 0 && (!current || current.quantity >= 0)) {
+                    const warnName = (getProductNameForWarn.get(realProductId))?.name || `Producto #${realProductId}`;
+                    stockWarnings.push({ product_id: realProductId, name: warnName, inventory_id: targetInv, quantity_left: afterQty, sold: item.quantity });
+                    notifyStockShortfall(realProductId, warnName, targetInv, afterQty, saleId);
+                }
+
+                insertItem.run(saleId, realProductId, item.quantity, item.sale_price_manual || item.price || 0, snapshotCost, lineDiscounts[itemIdx] || 0);
             });
+
+            // FIX 2026-12-01: el espejo global products.quantity se quedaba congelado
+            // (las ventas solo tocaban product_inventory) y divergía del stock real.
+            // Se recalcula desde product_inventory para que cualquier lector legado
+            // (importaciones, reportes viejos) vea el número correcto.
+            db.exec(`UPDATE products SET quantity = (
+                SELECT COALESCE(SUM(quantity), 0) FROM product_inventory WHERE product_id = products.id
+            )`);
 
             return saleId;
         });
@@ -1985,6 +2542,12 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
         }
         console.log(`Sale #${newSaleId} completed in Session #${session.id}`);
 
+        // EXCEL-12: chequeo de bonus post-venta (hitos del vendedor: ventas del día)
+        let bonusResult = null;
+        try {
+            bonusResult = (app.excelBonusesAfterSale || (() => null))(validUserId, saleInventoryId);
+        } catch (bErr) { console.warn("EXCEL-12 post-sale bonus check:", bErr.message); }
+
         // Fetch the complete sale with items for the response
         const saleItems = db.prepare(`
             SELECT si.product_id, si.quantity, si.price, si.cost, p.name, p.code
@@ -1994,12 +2557,19 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
         `).all(newSaleId);
 
         // Sincronizar Nexus en tiempo real (stock/ventas de la sede)
-        refreshNexusInventoryMetrics(inventoryId || 'mch1');
+        refreshNexusInventoryMetrics(saleInventoryId);
 
         res.json({
             success: true,
             saleId: newSaleId,
-            items: saleItems
+            items: saleItems,
+            // SOBREGIRO-01: si la venta dejó stock negativo, el cliente puede avisar al operador
+            ...(stockWarnings.length ? { stock_warnings: stockWarnings } : {}),
+            // EXCEL-12: flags de bonus para que el cliente dispare la celebración
+            bonus_awarded: bonusResult?.bonus_awarded || false,
+            bonus_amount: bonusResult?.bonus_amount || 0,
+            bonus_type: bonusResult?.bonus_type || null,
+            bonus_progress: bonusResult?.bonus_progress || null
         });
 
                 } catch (e) {
@@ -2106,7 +2676,7 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
                             qrData.method || 'cash',
                             Number(qrData.cash_paid || 0),
                             Number(qrData.trans_paid || 0),
-                            qrData.date || new Date().toISOString(),
+                            toLocalDT(qrData.date),
                             req.user.id,
                             inv,
                             (qrData.notes || '') + ` [QR_CODE:${saleCode}]`
@@ -2142,18 +2712,28 @@ app.post('/api/sales', (req, res) => { // Auth checked by middleware
 // --- SESSION MANAGEMENT ---
 
 // Open Session
-app.post('/api/sessions/open', (req, res) => {
+app.post('/api/sessions/open', async (req, res) => {
     try {
-        const { initial_cash, inventory_id } = req.body;
+        const { initial_cash, inventory_id, date } = req.body;
         const userId = req.user.id;
 
         const existing = db.prepare("SELECT id FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (existing) return res.status(400).json({ error: "Ya tienes una sesión abierta." });
 
+        // Fallback: si el cliente no envía sede, usar la sede asignada al usuario.
+        let resolvedInv = inventory_id || null;
+        if (!resolvedInv) {
+            const u = db.prepare("SELECT inventory_id FROM users WHERE id = ?").get(userId);
+            resolvedInv = u?.inventory_id || null;
+        }
+        if (isWarehouseInventory(resolvedInv)) {
+            return res.status(400).json({ error: "El almacén no vende: no se puede abrir una sesión de venta allí. Usa Traslados para mover mercancía a un kiosco." });
+        }
+
         const info = db.prepare(`
             INSERT INTO sales_sessions (user_id, start_time, initial_cash, status, inventory_id)
             VALUES (?, ?, ?, 'open', ?)
-        `).run(userId, new Date().toISOString(), initial_cash || 0, inventory_id || null);
+        `).run(userId, await nowIso(date), initial_cash || 0, resolvedInv);
 
         res.json({ success: true, sessionId: info.lastInsertRowid });
     } catch (e) {
@@ -2233,33 +2813,28 @@ app.get('/api/sessions/injections', (req, res) => {
 });
 
 // Close Session & Calculate Wages
-app.post('/api/sessions/close', (req, res) => {
+app.post('/api/sessions/close', async (req, res) => {
     try {
-        const { declared_cash, notes, leftover_cash, cash_delivered } = req.body;
+        const { notes, date } = req.body;
+        const sessionTime = await nowIso(date);
         const userId = req.user.id;
 
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
+        // QA-CAJA-04 (auditoría ChatGPT): validación monetaria ANTES de cualquier escritura.
+        // Un valor NaN/Infinity/negativo/malformado ya no puede llegar a un INSERT.
+        const declaredCash = parseMoney(req.body.declared_cash, 'declared_cash');
+        const declaredLeftoverInput = parseMoney(req.body.leftover_cash, 'leftover_cash');
+        const requestedDelivery = parseMoney(req.body.cash_delivered, 'cash_delivered');
+        const registerDeficit = req.body.register_deficit === true;
+
         // Calculate Sales Totals
         const salesData = db.prepare(`
             SELECT 
-                COALESCE(SUM(s.total), 0) as total_sales,
-                COALESCE(SUM(si.quantity * si.cost), 0) as total_cost
-            FROM sales s
-            JOIN sale_items si ON s.id = si.sale_id
-            WHERE s.session_id = ?
-        `).get(session.id);
-
-        // Calculate Sales by Payment Method
-        const salesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(total), 0) as total
-            FROM sales
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
+                COALESCE((SELECT SUM(total) FROM sales WHERE session_id = ?), 0) as total_sales,
+                COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
+            `).get(session.id, session.id);
 
         // Calculate Expenses Totals
         const expensesData = db.prepare(`
@@ -2269,104 +2844,192 @@ app.post('/api/sessions/close', (req, res) => {
             WHERE session_id = ?
         `).get(session.id);
 
-        // Calculate Expenses by Payment Method
-        const expensesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(amount), 0) as total
-            FROM expenses
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
+        const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+        // Fórmula del Excel (§15): ventas del corte × margen × (5% MCH / 3% M&R), redondeado a centenas.
+        const wageCalc = computeWage(db, { business: businessOfInventory(session.inventory_id), salesTotal: salesData.total_sales });
+        const wage = wageCalc.wage;
 
-        const totalProfit = salesData.total_sales - salesData.total_cost;
-        const wage = totalProfit > 0 ? (totalProfit * 0.05) : 0; // 5% of profit
+        // QA-CAJA-04: arqueo desde la única fuente de verdad (misma cifra que
+        // /api/sessions/available-cash, /metrics y el envío a revisión).
+        const cash = computeSessionCash(session);
+        const cashSales = cash.cash_sales;
+        const transferSales = cash.transfer_sales;
+        const cashExpenses = cash.cash_expenses;
+        const transferExpenses = cash.transfer_expenses;
+        const totalInjections = cash.injections;
+        const finalCash = cash.available;
+        const finalTransfer = cash.transfer_available;
 
-        // SES-02/03: liquidación de salario en el cierre (opcional, solo cierre directo)
-        const { wage_withdrawal } = req.body || {};
-        const wantWageWithdrawal = !!wage_withdrawal;
-        let wageSettled = 0;   // pagado desde el efectivo de esta sesión
-        let wageDeferred = 0;  // diferido a caja central (queda pendiente como hoy)
-        let wagePaymentId = null;
-
-        // Calculate final cash to deliver
-        // Efectivo en ventas - Gastos en efectivo
-        // Los pagos mixtos se distribuyen por importe real, no por el método principal.
-        const paymentTotals = db.prepare(`
-            SELECT
-                COALESCE(SUM(cash_amount), 0) AS cash_total,
-                COALESCE(SUM(transfer_amount), 0) AS transfer_total
-            FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-        const transferSales = paymentTotals.transfer_total || 0;
-        const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-        const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
-        
-        // Injections (aportes al turno, separados de ventas)
-        const injectionsData = db.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM cash_injections WHERE session_id = ?").get(session.id);
-        const totalInjections = injectionsData.total || 0;
-
-        // Devoluciones en efectivo (dinero ya devuelto al cliente, resta de la caja)
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-
-        // Compras de divisas del turno (dinero MN entregado a cambio de divisas)
-        const cashCurrencyPurchases = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
-
-        // finalCash = Fondo inicial + Inyecciones + Ventas efectivo - Gastos efectivo - Devoluciones - Compras de divisas
-        // (consistente con GET /api/sessions/available-cash)
-        const finalCash = (session.initial_cash || 0) + totalInjections + cashSales - cashExpenses - cashReturns - cashCurrencyPurchases;
-        const finalTransfer = transferSales - transferExpenses;
+        // QA-CAJA-04: un efectivo negativo no se puede "ocultar" entregando cero.
+        // El cierre ordinario se bloquea; con register_deficit:true se asienta el déficit
+        // explícitamente en las notas y en la respuesta (queda auditable).
+        if (finalCash < 0 && !registerDeficit) {
+            return res.status(409).json({
+                error: `El efectivo calculado es negativo (${finalCash.toFixed(2)}). Regulariza la caja o registra el déficit explícitamente (register_deficit: true).`,
+                deficit: Math.abs(finalCash),
+                calculated_cash: finalCash
+            });
+        }
 
         // SES-02: si pidió liquidar el salario, validar contra el efectivo disponible (server-side, nunca confiar en el cliente)
         // Salario liquidable = salario de esta sesión + acumulado pendiente de sesiones previas ya cerradas/aprobadas
+        const { wage_withdrawal } = req.body || {};
+        const wantWageWithdrawal = !!wage_withdrawal;
         const prevPending = db.prepare(`
             SELECT COALESCE(SUM(wage_amount), 0) as total
             FROM sales_sessions
             WHERE user_id = ? AND id != ? AND status = 'closed'
                 AND wage_payment_id IS NULL
         `).get(userId, session.id).total || 0;
-        const withdrawableWage = wage + Math.max(0, prevPending);
+        const withdrawableWage = r2(wage + Math.max(0, prevPending));
 
+        // QA-CAJA-04: la liquidación se CALCULA acá y se ESCRIBE dentro de la transacción del
+        // cierre. Antes escribía antes del UPDATE de la sesión, así que un fallo posterior
+        // dejaba pagos de salario registrados sin cierre (o al revés).
+        let wageSettled = 0;   // pagado desde el efectivo de esta sesión
+        let wageDeferred = 0;  // diferido a caja central (queda pendiente como hoy)
+        let wagePaymentId = null;
+        let settledPrev = [];
+        let currentSettled = 0;
+        let prevUnpaid = [];
         if (wantWageWithdrawal && withdrawableWage > 0) {
             // Nunca liquidar más que el efectivo disponible en caja
             const availableForWage = Math.max(0, finalCash);
-            wageSettled = Math.min(withdrawableWage, availableForWage);
-            wageDeferred = withdrawableWage - wageSettled;
+            const settleTarget = Math.min(withdrawableWage, availableForWage);
 
-            const userRow = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
-            if (wageSettled > 0) {
-                // Solicitud creada y pagada directamente desde el efectivo del turno
-                // Nota: insert en dos pasos (insert + update) — con el INSERT de 10 columnas
-                // mejor-sqlite3 v12 disparó SQLITE_CONSTRAINT_FOREIGNKEY de forma espuria.
-                let insW;
-                try {
-                    insW = db.prepare(`
-                        INSERT INTO wage_payments (user_id, session_id, amount, paid_at, paid_by, notes, paid_from_session)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                    `).run(
-                        userId, session.id, wageSettled, new Date().toISOString(),
-                        req.user.id, `Liquidado en cierre de sesión #${session.id}`, session.id
-                    );
-                    db.prepare(`UPDATE wage_payments SET payment_method = 'cash', status = 'paid', source = 'session_close' WHERE id = ?`)
-                        .run(insW.lastInsertRowid);
-                } catch (wErr) {
-                    logError("Wage settlement insert", wErr, { userId, session_id: session.id, wageSettled });
-                    throw wErr;
+            // QA-T19 (2026-12-01): antes el cierre liquidaba el salario ACUMULADO (sesiones
+            // previas + actual) en UN solo wage_payment atado a la sesion que cierra. Las
+            // sesiones previas quedaban con wage_payment_id NULL, asi que su salario seguia
+            // contando como "pendiente" para siempre (riesgo de pago doble y arqueo inflado).
+            // Ahora se salda sesion por sesion, de la mas vieja a la mas nueva.
+            prevUnpaid = db.prepare(`
+                SELECT id, wage_amount FROM sales_sessions
+                WHERE user_id = ? AND id != ? AND status = 'closed'
+                  AND wage_payment_id IS NULL AND wage_amount > 0
+                ORDER BY id ASC
+            `).all(userId, session.id);
+
+            let remainingWage = settleTarget;
+            for (const ps of prevUnpaid) {
+                const amt = r2(ps.wage_amount || 0);
+                if (amt > 0 && amt <= remainingWage + 0.005) {
+                    remainingWage = r2(remainingWage - amt);
+                    settledPrev.push({ id: ps.id, amount: amt });
                 }
-                wagePaymentId = insW.lastInsertRowid;
             }
-            if (wageDeferred > 0) {
-                // Diferido a caja central: queda pendiente de pago como hoy
-                const insD = db.prepare(`
+            currentSettled = Math.min(wage, Math.max(0, remainingWage));
+            wageSettled = r2(settledPrev.reduce((a, s) => a + s.amount, 0) + currentSettled);
+            wageDeferred = r2(withdrawableWage - wageSettled);
+        }
+
+        // Calculate ACCUMULATED WAGE (all unpaid sessions) BEFORE updating this session
+        const accumulatedWages = db.prepare(`
+            SELECT 
+                COALESCE(SUM(wage_amount), 0) as total_pending_wage,
+                COUNT(*) as pending_sessions
+            FROM sales_sessions 
+            WHERE user_id = ?
+                AND (status = 'closed' OR status = 'pending_review')
+                AND wage_payment_id IS NULL
+                AND wage_amount > 0
+        `).get(userId);
+
+        // KANB-F: el efectivo total es calculado y JAMÁS editable; la liquidación del salario
+        // es un desglose del destino: se resta de lo que el admin recibe, no del total en caja.
+        // QA-CAJA-03/04 (auditoría ChatGPT): una sola fuente de verdad para el reparto del cajón.
+        // Orden obligatorio: primero sale el salario liquidado, después la entrega (redondeada a
+        // centenas) y el remanente se deriva de lo que sobra. Así nunca puede aparecer más dinero
+        // repartido que el efectivo calculado, y el redondeo no se come plata.
+        const declaredLeftover = declaredLeftoverInput != null && declaredLeftoverInput > 0 ? declaredLeftoverInput : 0;
+        const cashAfterWage = r2(Math.max(0, finalCash - wageSettled));
+        let deliveredCash;
+        if (declaredLeftover > 0) {
+            const desiredLeftover = Math.min(declaredLeftover, cashAfterWage);
+            deliveredCash = r2(Math.max(0, cashAfterWage - desiredLeftover));
+        } else if (requestedDelivery != null) {
+            deliveredCash = r2(Math.min(requestedDelivery, cashAfterWage));
+        } else {
+            deliveredCash = cashAfterWage;
+        }
+
+        // SES-04: el redondeo a centenas aplica al importe que se entrega, pero NUNCA puede
+        // asentar más dinero del que existe en el cajón (auditoría: 60 en caja asentaba 100).
+        // Si el redondeo excede el efectivo disponible, se entrega el efectivo exacto.
+        const roundedCash = r2(Math.min(roundToHundreds(deliveredCash), cashAfterWage));
+        const roundingAdjustment = r2(roundedCash - deliveredCash);
+        // El remanente SIEMPRE se deriva del importe ya redondeado: el remanente declarado es una
+        // intención, no un dato contable. Cuadre exigido: salario + entregado + remanente = efectivo.
+        const leftoverFinal = r2(Math.max(0, finalCash - wageSettled - roundedCash));
+        const deficit = finalCash < 0 ? r2(Math.abs(finalCash)) : 0;
+        const notesFinal = deficit > 0
+            ? `${notes ? String(notes).trim() + ' ' : ''}[Déficit de caja registrado: $${deficit.toFixed(2)}]`
+            : (notes || '');
+
+        // FASE A: settlement automático de la ENTREGA de efectivo kiosco→caja por divisa.
+        // La sesión vive en una sede (inventory_id) que pertenece a un negocio (inventories.business);
+        // alm (Almacén MCH) → MCH, alm_mr (Almacén M&R) → M&R. El settlement source='auto' es el
+        // movimiento REAL; NO es doble contabilización (no se suma como ingreso extra: ya está en
+        // ventas del período).
+        const sessionInv = db.prepare('SELECT business FROM inventories WHERE id = ?')
+            .get(session.inventory_id || '');
+        const sessionBusiness = sessionInv?.business || businessOfInventory(session.inventory_id);
+        const autoDeliveries = [];
+
+        // QA-CAJA-04 (auditoría ChatGPT): TODO el cierre —liquidación de salario, asiento de
+        // entrega y UPDATE de la sesión— ocurre en UNA transacción. Antes, si algo fallaba
+        // después de insertar el salario, quedaba un pago registrado sin cierre (o al revés).
+        const closeTx = db.transaction(() => {
+            if (wantWageWithdrawal && (wageSettled > 0 || wageDeferred > 0)) {
+                const userRow = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
+                const insPaid = db.prepare(`
+                    INSERT INTO wage_payments (user_id, session_id, amount, paid_at, paid_by, notes, paid_from_session)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                `);
+                const markPaid = db.prepare(`UPDATE wage_payments SET payment_method = 'cash', status = 'paid', source = 'session_close' WHERE id = ?`);
+                const linkSession = db.prepare('UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?');
+
+                // 1) Saldo de sesiones anteriores incluido en esta liquidación
+                for (const ps of settledPrev) {
+                    const insP = insPaid.run(userId, ps.id, ps.amount, sessionTime, req.user.id,
+                        `Liquidado en cierre de sesion #${session.id} (saldo de sesion #${ps.id})`, session.id);
+                    markPaid.run(insP.lastInsertRowid);
+                    linkSession.run(insP.lastInsertRowid, ps.id);
+                }
+
+                // 2) Salario de la sesión que se cierra (insert + update en dos pasos: con el
+                // INSERT de 10 columnas, better-sqlite3 v12 disparaba un FK espurio).
+                if (currentSettled > 0) {
+                    const insW = insPaid.run(userId, session.id, currentSettled, sessionTime, req.user.id,
+                        `Liquidado en cierre de sesion #${session.id}`, session.id);
+                    markPaid.run(insW.lastInsertRowid);
+                    wagePaymentId = insW.lastInsertRowid;
+                    linkSession.run(wagePaymentId, session.id);
+                }
+                // QA-SAL-02 (auditoría ChatGPT): la deuda diferida conserva SIEMPRE su sesión de
+                // origen. Antes se creaba un único pago pendiente atado a la sesión que cierra
+                // mientras las sesiones anteriores seguían sin vincular: su salario se podía
+                // reclamar otra vez (duplicación). Ahora cada sesión impaga recibe su propio
+                // pago pendiente y queda ligada a él, así que /api/wages/request la rechaza.
+                const insPending = db.prepare(`
                     INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status, source)
                     VALUES (?, ?, ?, 'cash', 'pending', 'session_close')
-                `).run(userId, session.id, wageDeferred);
-                wagePaymentId = wagePaymentId || insD.lastInsertRowid;
-            }
-            if (wagePaymentId) {
-                db.prepare('UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?').run(wagePaymentId, session.id);
-                // Notificar a admins
+                `);
+                for (const ps of prevUnpaid) {
+                    if (settledPrev.some(s => s.id === ps.id)) continue;
+                    const amount = r2(ps.wage_amount || 0);
+                    if (amount <= 0) continue;
+                    const insD = insPending.run(userId, ps.id, amount);
+                    linkSession.run(insD.lastInsertRowid, ps.id);
+                }
+                const deferredCurrent = r2(Math.max(0, wage - currentSettled));
+                if (deferredCurrent > 0) {
+                    const insC = insPending.run(userId, session.id, deferredCurrent);
+                    if (!wagePaymentId) {
+                        wagePaymentId = insC.lastInsertRowid;
+                        linkSession.run(wagePaymentId, session.id);
+                    }
+                }
+
                 const adminsW = db.prepare("SELECT id FROM users WHERE role = 'admin' OR role = 'owner'").all();
                 const insNotif = db.prepare(`
                     INSERT INTO notifications (user_id, type, title, message, data)
@@ -2381,104 +3044,99 @@ app.post('/api/sessions/close', (req, res) => {
                     } else {
                         msg = `${userRow?.username || 'Vendedor'}: $${wageDeferred.toFixed(2)} diferidos a caja central (sin saldo en el turno)`;
                     }
-                    insNotif.run(a.id, 'Liquidación de salario en cierre', msg,
-                        JSON.stringify({ session_id: session.id, settled: wageSettled, deferred: wageDeferred, wage_payment_id: wagePaymentId }));
+                    insNotif.run(a.id, 'Liquidacion de salario en cierre', msg,
+                        JSON.stringify({ session_id: session.id, settled: wageSettled, deferred: wageDeferred, wage_payment_id: wagePaymentId, settled_previous_sessions: settledPrev }));
                 }
             }
+
+            // QA-T19 (2026-12-01): el asiento de entrega kiosco→caja registraba deliveredCash
+            // (antes del redondeo) mientras la sesión guardaba rounded_cash: la caja central
+            // quedaba descuadrada por el ajuste. Se asienta el efectivo REALMENTE entregado.
+            if (roundedCash > 0) {
+                db.prepare(`
+                    INSERT INTO cash_deliveries (date, business, currency, amount, note, source, session_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'auto', ?, ?)
+                `).run(sessionTime, sessionBusiness, 'mn', roundedCash,
+                    `Settlement automático cierre sesión #${session.id} (efectivo entregado kiosco→caja)`,
+                    String(session.id), sessionTime);
+                autoDeliveries.push({ currency: 'mn', amount: roundedCash });
+            }
+            // Nota: las transferencias del cierre van a la bolsa 'transfer' del negocio (no son
+            // entrega física de caja); el flujo del cierre no maneja efectivo USD, por eso solo 'mn'.
+
+            db.prepare(`
+                UPDATE sales_sessions
+                SET end_time = ?,
+                    declared_cash = ?,
+                    total_sales = ?,
+                    total_cost = ?,
+                    total_profit = ?,
+                    wage_amount = ?,
+                    status = 'closed',
+                    notes = ?,
+                    leftover_cash = ?,
+                    cash_delivered = ?,
+                    wage_settled = ?,
+                    wage_deferred = ?,
+                    rounded_cash = ?,
+                    rounding_adjustment = ?
+                WHERE id = ?
+            `).run(
+                sessionTime,
+                declaredCash ?? 0,
+                salesData.total_sales,
+                salesData.total_cost,
+                totalProfit,
+                wage,
+                notesFinal,
+                leftoverFinal,
+                roundedCash,
+                wageSettled,
+                wageDeferred,
+                roundedCash,
+                roundingAdjustment,
+                session.id
+            );
+        });
+        closeTx();
+
+        // FONDO DE VENDEDORA: si el cierre deja efectivo en el kiosco, queda una posición
+        // en CARRY_PENDING a nombre de quien lo dejó. Quien abra mañana tiene que confirmarla;
+        // si no confirma, la responsabilidad sigue en la vendedora anterior (reglas §18/§25).
+        let fundCreatedId = null;
+        try {
+            if (leftoverFinal > 0 && fundRoutes?.createFundFromSessionClose) {
+                fundCreatedId = fundRoutes.createFundFromSessionClose({
+                    session, inventoryId: session.inventory_id,
+                    business: sessionBusiness, userId, amount: leftoverFinal, companyId: null
+                });
+            }
+        } catch (fundErr) {
+            logError('createFundFromSessionClose', fundErr);
         }
-
-        // Calculate ACCUMULATED WAGE (all unpaid sessions) BEFORE updating this session
-        const accumulatedWages = db.prepare(`
-            SELECT 
-                COALESCE(SUM(wage_amount), 0) as total_pending_wage,
-                COUNT(*) as pending_sessions
-            FROM sales_sessions 
-            WHERE user_id = ?
-                AND (status = 'closed' OR status = 'pending_review')
-                AND wage_payment_id IS NULL
-        `).get(userId);
-
-        // KANB-F: el efectivo total es calculado y JAMÁS editable; la liquidación del salario
-        // es un desglose del destino: se resta de lo que el admin recibe, no del total en caja.
-        // Base de entrega según destino elegido (el total de caja es calculado, no editable);
-        // la liquidación del salario se descuenta acá, en el servidor, del efectivo a entregar.
-        const deliveredBase = (leftover_cash != null && leftover_cash > 0) ? Math.max(0, finalCash - leftover_cash) : (cash_delivered != null ? cash_delivered : finalCash);
-        const deliveredCash = Math.max(0, deliveredBase - wageSettled);
-
-        // SES-04: redondeo del pago final a centenas (±$50). El total de caja queda histórico;
-        // el ajuste es un desglose del destino: si termina en <50 se redondea hacia abajo (el
-        // vendedor absorbe la diferencia como propina/diferencia de caja); si termina en >=50,
-        // hacia arriba (el admin pone la diferencia).
-        const roundedCash = Math.round(deliveredCash / 100) * 100;
-        const roundingAdjustment = roundedCash - deliveredCash;
-
-        // FASE A: settlement automático de la ENTREGA de efectivo kiosco→caja por divisa.
-        // La sesión vive en una sede (inventory_id) que pertenece a un negocio (inventories.business);
-        // alm (Almacén MCH) → MCH, alm_mr (Almacén M&R) → M&R. El settlement source='auto' es el
-        // movimiento REAL; NO es doble contabilización (no se suma como ingreso extra: ya está en
-        // ventas del período).
-        const sessionInv = db.prepare('SELECT business FROM inventories WHERE id = ?')
-            .get(session.inventory_id || '');
-        const sessionBusiness = sessionInv?.business || businessOfInventory(session.inventory_id);
-        const nowIsoA = new Date().toISOString();
-        const insDeliveryAuto = db.prepare(`
-            INSERT INTO cash_deliveries (date, business, currency, amount, note, source, session_id, created_at)
-            VALUES (?, ?, ?, ?, ?, 'auto', ?, ?)
-        `);
-        const autoDeliveries = [];
-        if (deliveredCash > 0) {
-            insDeliveryAuto.run(nowIsoA, sessionBusiness, 'mn', deliveredCash,
-                `Settlement automático cierre sesión #${session.id} (efectivo entregado kiosco→caja)`,
-                String(session.id), nowIsoA);
-            autoDeliveries.push({ currency: 'mn', amount: deliveredCash });
-        }
-        // Nota: las transferencias del cierre van a la bolsa 'transfer' del negocio (no son entrega
-        // física de caja); el flujo del cierre no maneja efectivo USD, por eso solo se registra 'mn'.
-
-        db.prepare(`
-            UPDATE sales_sessions
-            SET end_time = ?,
-                declared_cash = ?,
-                total_sales = ?,
-                total_cost = ?,
-                total_profit = ?,
-                wage_amount = ?,
-                status = 'closed',
-                notes = ?,
-                leftover_cash = ?,
-                cash_delivered = ?,
-                wage_settled = ?,
-                wage_deferred = ?,
-                rounded_cash = ?,
-                rounding_adjustment = ?
-            WHERE id = ?
-        `).run(
-            new Date().toISOString(),
-            declared_cash || 0,
-            salesData.total_sales,
-            salesData.total_cost,
-            totalProfit,
-            wage,
-            notes || '',
-            leftover_cash || 0,
-            deliveredCash,
-            wageSettled,
-            wageDeferred,
-            roundedCash,
-            roundingAdjustment,
-            session.id
-        );
 
         res.json({ 
             success: true, 
             session_id: session.id,
+            fund_id: fundCreatedId,
             wage: wage,
             wage_settlement: {
                 requested: wantWageWithdrawal,
                 settled: wageSettled,
                 deferred: wageDeferred,
                 wage_payment_id: wagePaymentId,
-                cash_delivered: deliveredCash
+                cash_delivered: roundedCash
+            },
+            // QA-T19: arqueo explicito - lo contado por el cajero contra lo calculado por el sistema
+            arqueo: {
+                declared_cash: declaredCash,
+                calculated_cash: finalCash,
+                difference: declaredCash != null ? r2(declaredCash - finalCash) : null,
+                wage_settled: wageSettled,
+                wage_deferred: wageDeferred,
+                cash_delivered: roundedCash,
+                leftover_cash: leftoverFinal,
+                deficit
             },
             business_settlement: {
                 business: sessionBusiness,
@@ -2493,7 +3151,7 @@ app.post('/api/sessions/close', (req, res) => {
                 current_session_wage: wage,
                 previous_sessions_wage: accumulatedWages.total_pending_wage,
                 total_pending_wage: Math.max(0, accumulatedWages.total_pending_wage + wage - wageSettled),
-                pending_sessions_count: accumulatedWages.pending_sessions + 1
+                pending_sessions_count: accumulatedWages.pending_sessions + (wage > 0 ? 1 : 0)
             },
             summary: {
                 sales: {
@@ -2517,47 +3175,38 @@ app.post('/api/sessions/close', (req, res) => {
                     cash: finalCash,
                     transfer: finalTransfer,
                     total: finalCash + finalTransfer,
-                    leftover_cash: leftover_cash || 0,
-                    cash_delivered: cash_delivered || Math.max(0, finalCash - (leftover_cash || 0))
+                    leftover_cash: leftoverFinal,
+                    cash_delivered: roundedCash
                 }
             }
         });
 
     } catch (e) {
         logError("Close Session", e);
-        res.status(500).json({ error: e.message });
+        res.status(e.status || 500).json({ error: e.message });
     }
 });
 
 // Send Session for Review (Seller)
-app.post('/api/sessions/send-for-review', (req, res) => {
+app.post('/api/sessions/send-for-review', async (req, res) => {
     try {
-        const { declared_cash, notes } = req.body;
+        const { notes, date } = req.body;
+        const reviewTime = await nowIso(date);
         const userId = req.user.id;
         const username = req.user.username || 'Vendedor';
 
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
+        // QA-CAJA-04: validación monetaria antes de escribir.
+        const declaredCash = parseMoney(req.body.declared_cash, 'declared_cash');
+
         // Calculate Sales Totals
         const salesData = db.prepare(`
             SELECT 
-                COALESCE(SUM(s.total), 0) as total_sales,
-                COALESCE(SUM(si.quantity * si.cost), 0) as total_cost
-            FROM sales s
-            JOIN sale_items si ON s.id = si.sale_id
-            WHERE s.session_id = ?
-        `).get(session.id);
-
-        // Calculate Sales by Payment Method
-        const salesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(total), 0) as total
-            FROM sales
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
+                COALESCE((SELECT SUM(total) FROM sales WHERE session_id = ?), 0) as total_sales,
+                COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
+            `).get(session.id, session.id);
 
         // Calculate Expenses Totals
         const expensesData = db.prepare(`
@@ -2567,36 +3216,19 @@ app.post('/api/sessions/send-for-review', (req, res) => {
             WHERE session_id = ?
         `).get(session.id);
 
-        // Calculate Expenses by Payment Method
-        const expensesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(amount), 0) as total
-            FROM expenses
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
+        const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+        const wageCalc = computeWage(db, { business: businessOfInventory(session.inventory_id), salesTotal: salesData.total_sales });
+        const wage = wageCalc.wage;
 
-        const totalProfit = salesData.total_sales - salesData.total_cost;
-        const wage = totalProfit > 0 ? (totalProfit * 0.05) : 0;
-
-        // Los pagos mixtos se distribuyen por importe real, no por el método principal.
-        const paymentTotals = db.prepare(`
-            SELECT
-                COALESCE(SUM(cash_amount), 0) AS cash_total,
-                COALESCE(SUM(transfer_amount), 0) AS transfer_total
-            FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-        const transferSales = paymentTotals.transfer_total || 0;
-        const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-        const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
-
-        // Devoluciones en efectivo (dinero ya devuelto al cliente, resta de la caja)
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-
-        const finalCash = cashSales - cashExpenses - cashReturns;
-        const finalTransfer = transferSales - transferExpenses;
+        // QA-CAJA-04: arqueo desde la única fuente de verdad. El envío a revisión debe dar
+        // EXACTAMENTE lo mismo que el modal del POS (available-cash) y que el cierre.
+        const cash = computeSessionCash(session);
+        const cashSales = cash.cash_sales;
+        const transferSales = cash.transfer_sales;
+        const cashExpenses = cash.cash_expenses;
+        const transferExpenses = cash.transfer_expenses;
+        const finalCash = cash.available;
+        const finalTransfer = cash.transfer_available;
 
         // Calculate ACCUMULATED WAGE (all unpaid sessions) BEFORE updating this session
         const accumulatedWages = db.prepare(`
@@ -2607,6 +3239,7 @@ app.post('/api/sessions/send-for-review', (req, res) => {
             WHERE user_id = ? 
                 AND (status = 'closed' OR status = 'pending_review')
                 AND wage_payment_id IS NULL
+                AND wage_amount > 0
         `).get(userId);
 
         // Update session status to 'pending_review'
@@ -2622,8 +3255,8 @@ app.post('/api/sessions/send-for-review', (req, res) => {
                 notes = ?
             WHERE id = ?
         `).run(
-            new Date().toISOString(),
-            declared_cash || 0,
+            reviewTime,
+            declaredCash ?? 0,
             salesData.total_sales,
             salesData.total_cost,
             totalProfit,
@@ -2665,7 +3298,7 @@ app.post('/api/sessions/send-for-review', (req, res) => {
                 current_session_wage: wage,
                 previous_sessions_wage: accumulatedWages.total_pending_wage,
                 total_pending_wage: accumulatedWages.total_pending_wage + wage,
-                pending_sessions_count: accumulatedWages.pending_sessions + 1
+                pending_sessions_count: accumulatedWages.pending_sessions + (wage > 0 ? 1 : 0)
             },
             summary: {
                 sales: {
@@ -2691,7 +3324,7 @@ app.post('/api/sessions/send-for-review', (req, res) => {
 
     } catch (e) {
         logError("Send Session for Review", e);
-        res.status(500).json({ error: e.message });
+        res.status(e.status || 500).json({ error: e.message });
     }
 });
 
@@ -2802,16 +3435,37 @@ app.post('/api/wages/request', (req, res) => {
             return res.status(400).json({ error: "El salario de esta sesión ya fue solicitado." });
         }
 
-        // Create payment request
-        const result = db.prepare(`
-            INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status)
-            VALUES (?, ?, ?, ?, 'pending')
-        `).run(userId, session_id, amount || session.wage_amount, payment_method || 'cash');
+        // QA-SAL-01 (auditoría ChatGPT): el monto NO lo decide el cliente. Se usa el salario
+        // persistido de la sesión (importe pendiente exacto). El redondeo a centenas del salario
+        // es una política que se resuelve en el módulo 3, no en este parche de seguridad.
+        const requestedAmount = parseMoney(amount, 'amount');
+        const maxWage = r2(session.wage_amount || 0);
+        const payableAmount = maxWage;
+        if (requestedAmount != null && requestedAmount > maxWage + 0.005) {
+            return res.status(400).json({
+                error: `El monto solicitado ($${requestedAmount.toFixed(2)}) supera el salario pendiente ($${maxWage.toFixed(2)}).`,
+                max_wage: maxWage,
+                payable_amount: payableAmount
+            });
+        }
+        // QA-SAL-02: una sesión no puede tener dos solicitudes (aunque el vínculo se haya perdido).
+        const pendingDup = db.prepare("SELECT id FROM wage_payments WHERE session_id = ? AND status = 'pending'").get(session_id);
+        if (pendingDup) {
+            return res.status(400).json({ error: "El salario de esta sesión ya tiene una solicitud pendiente.", wage_payment_id: pendingDup.id });
+        }
+        const method = payment_method === 'transfer' ? 'transfer' : 'cash';
 
-        // Link payment to session
-        db.prepare(`
-            UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?
-        `).run(result.lastInsertRowid, session_id);
+        // Create payment request + link, atomically.
+        const requestTx = db.transaction(() => {
+            const result = db.prepare(`
+                INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status)
+                VALUES (?, ?, ?, ?, 'pending')
+            `).run(userId, session_id, payableAmount, method);
+            db.prepare(`UPDATE sales_sessions SET wage_payment_id = ? WHERE id = ?`)
+                .run(result.lastInsertRowid, session_id);
+            return result.lastInsertRowid;
+        });
+        const paymentId = requestTx();
 
         // Create notification for admins
         const user = db.prepare('SELECT username FROM users WHERE id = ?').get(userId);
@@ -2826,12 +3480,12 @@ app.post('/api/wages/request', (req, res) => {
             insertNotification.run(
                 admin.id,
                 'Solicitud de pago de salario',
-                `${user?.username || 'Vendedor'} solicita pago de $${(amount || session.wage_amount).toFixed(2)}`,
+                `${user?.username || 'Vendedor'} solicita pago de $${payableAmount.toFixed(2)}`,
                 JSON.stringify({ 
-                    wage_payment_id: result.lastInsertRowid,
+                    wage_payment_id: paymentId,
                     session_id: session_id,
                     seller_id: userId,
-                    amount: amount || session.wage_amount
+                    amount: payableAmount
                 })
             );
         }
@@ -2839,12 +3493,13 @@ app.post('/api/wages/request', (req, res) => {
         res.json({ 
             success: true, 
             message: 'Solicitud de pago enviada',
-            wage_payment_id: result.lastInsertRowid
+            wage_payment_id: paymentId,
+            amount: payableAmount
         });
 
     } catch (e) {
         logError("Request Wage Payment", e);
-        res.status(500).json({ error: e.message });
+        res.status(e.status || 500).json({ error: e.message });
     }
 });
 
@@ -2860,12 +3515,21 @@ app.post('/api/wages/:id/pay', checkAdmin, (req, res) => {
         if (!payment) return res.status(404).json({ error: "Solicitud de pago no encontrada." });
         if (payment.status !== 'pending') return res.status(400).json({ error: "Esta solicitud ya fue procesada." });
 
-        // Update payment status
+        // FIX 2026-12-01 (DINERO): pagar un salario no movía la caja. El reporte solo
+        // resta los wage_payments con source='admin_period', pero el DEFAULT de la tabla
+        // es source='central' y las solicitudes del vendedor nacen así: el dinero salía
+        // de la bolsa física y el sistema seguía mostrándolo. Ahora:
+        //  - si ya se liquidó con el efectivo del turno (paid_from_session), se respeta;
+        //    ese dinero ya se descontó de la sesión al cerrar.
+        //  - si no, sale de la caja central → source='central' (el reporte resta ambos).
+        const alreadySettled = !!payment.paid_from_session;
         db.prepare(`
             UPDATE wage_payments 
-            SET status = 'paid', paid_at = ?, paid_by = ?, notes = ?
+            SET status = 'paid', paid_at = ?, paid_by = ?, notes = ?,
+                source = CASE WHEN ? THEN source ELSE 'central' END,
+                currency = COALESCE(currency, 'mn')
             WHERE id = ?
-        `).run(new Date().toISOString(), adminId, notes || '', paymentId);
+        `).run(fmtLocal(Date.now()), adminId, notes || '', alreadySettled ? 1 : 0, paymentId);
 
         // Create notification for seller
         db.prepare(`
@@ -3030,17 +3694,19 @@ app.get('/api/wages/pending', checkAdmin, (req, res) => {
 // GET /api/wages/diff?period=YYYY-MM → por pago de salario del período:
 // {worker, business, sales_corte, formula (5% de ventas del corte), paid_cash, diff=paid_cash-formula}
 // business: si wage_payments no tiene business, se deriva del usuario/sede (users.inventory_id).
-app.get('/api/wages/diff', (req, res) => {
+// QA Módulo 5 (2026-12-12): este reporte expone salarios de todos los trabajadores;
+// estaba sin ninguna barrera (un vendedor, o cualquiera con sesión, veía la nómina entera).
+app.get('/api/wages/diff', authenticate, checkAdmin, (req, res) => {
     try {
         const { period } = req.query;
         if (!period || !/^\d{4}-\d{2}$/.test(period)) {
             return res.status(400).json({ error: "period YYYY-MM obligatorio." });
         }
         const [year, month] = period.split('-').map(Number);
-        const startIso = new Date(year, month - 1, 1).toISOString();
-        const endIso = new Date(year, month, 0, 23, 59, 59, 999).toISOString();
+        const startIso = fmtLocal(new Date(year, month - 1, 1).getTime()); // formato local (era ISO: hueco de 4h)
+        const endIso = fmtLocal(new Date(year, month, 0, 23, 59, 59, 999).getTime()); // formato local
 
-        // Pagos de salario del período (paid o pending pero del período; usamos paid_at/requested_at ISO)
+        // Pagos de salario del período (paid o pending pero del período; paid_at/requested_at en formato local)
         const payments = db.prepare(`
             SELECT wp.*, u.username as seller_name, u.inventory_id as user_inventory_id
             FROM wage_payments wp
@@ -3050,7 +3716,19 @@ app.get('/api/wages/diff', (req, res) => {
         `).all(startIso, endIso);
 
         const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        // Fase Empresas: scope por empresa (company_id) — filtra por sede del trabajador.
+        // Empresa sin sedes (ej. Leo) → items vacío (no se muestran salarios de otra empresa).
+        const companyIdQ = req.query.company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
+        // La sede del trabajador se atribuye por businessOfInventory (legado: 'alm'→MCH);
+        // el salario pertenece a la empresa si su negocio es de la empresa.
+        const companyBusinessesW = companyId !== null
+            ? [...new Set(db.prepare('SELECT business FROM inventories WHERE company_id = ?').all(companyId)
+                .map(r => r.business).filter(b => b != null && String(b).trim() !== ''))]
+            : null;
         const items = payments.map(wp => {
+            if (companyBusinessesW && !companyBusinessesW.includes(businessOfInventory(wp.user_inventory_id))) return null;
             // Ventas del corte (sesión) del vendedor en el período
             let salesCorte = 0;
             if (wp.session_id) {
@@ -3065,12 +3743,10 @@ app.get('/api/wages/diff', (req, res) => {
                 `).get(wp.user_id, startIso, endIso);
                 salesCorte = s?.t || 0;
             }
-            // 5% de ventas del corte (formulación del negocio; el 5% de ganancia de cierre usa profit,
-            // acá la auditoría usa ventas para comparar pagado vs formulado)
-            const formula = r2v(salesCorte * 0.05);
-            const paidCash = r2v(wp.amount || 0);
-            // Business derivado: del usuario/sede si wage_payments no lo tiene
+            // Fórmula del Excel (§15): ventas del corte × margen × (5% MCH / 3% M&R), a centenas.
             const biz = businessOfInventory(wp.user_inventory_id);
+            const formula = r2v(computeWage(db, { business: biz, salesTotal: salesCorte }).wage);
+            const paidCash = r2v(wp.amount || 0);
             return {
                 worker: wp.seller_name || `user ${wp.user_id}`,
                 business: biz,
@@ -3085,9 +3761,157 @@ app.get('/api/wages/diff', (req, res) => {
             };
         });
 
-        res.json({ success: true, period, items });
+        res.json({ success: true, period, items: items.filter(Boolean), company_id: companyId });
     } catch (e) {
         logError("Get Wages Diff", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// EXCEL-01: Historial de Salarios — lista pagos (incluye liquidaciones SES-02/03 y pagos /api/wages/pay)
+// GET /api/wages/history?from=YYYY-MM-DD&to=YYYY-MM-DD&business=MCH&worker=nombre&status=paid
+app.get('/api/wages/history', checkAdmin, (req, res) => {
+    try {
+        const { from, to, business, worker, status } = req.query;
+        const conditions = [];
+        const params = [];
+        if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+            conditions.push("COALESCE(wp.paid_at, wp.requested_at) >= ?");
+            params.push(`${from} 00:00:00`);
+        }
+        if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+            conditions.push("COALESCE(wp.paid_at, wp.requested_at) <= ?");
+            params.push(`${to} 23:59:59`);
+        }
+        if (business && isValidBusiness(business)) {
+            conditions.push("COALESCE(wp.business, ?) = ?");
+            params.push(business, business);
+        }
+        if (worker && String(worker).trim() !== '') {
+            conditions.push("u.username LIKE ?");
+            params.push(`%${String(worker).trim()}%`);
+        }
+        if (status && status !== 'all') {
+            conditions.push("wp.status = ?");
+            params.push(status);
+        }
+        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const rows = db.prepare(`
+            SELECT wp.id, wp.user_id, wp.session_id, wp.amount, wp.payment_method,
+                   wp.status, wp.requested_at, wp.paid_at, wp.notes, wp.source,
+                   COALESCE(wp.currency, 'mn') AS currency,
+                   wp.business AS business, u.inventory_id AS user_inventory_id,
+                   u.username AS worker_name,
+                   pa.username AS paid_by_name,
+                   ss.start_time AS session_date
+            FROM wage_payments wp
+            JOIN users u ON wp.user_id = u.id
+            LEFT JOIN users pa ON wp.paid_by = pa.id
+            LEFT JOIN sales_sessions ss ON wp.session_id = ss.id
+            ${where}
+            ORDER BY COALESCE(wp.paid_at, wp.requested_at) DESC
+            LIMIT 500
+        `).all(...params);
+        const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        const byBusiness = Object.fromEntries(allowedBusinesses().map(x => [x, 0]));
+        let total = 0;
+        for (const r of rows) {
+            // businessOfInventory es helper JS, no función SQL: derivamos acá (fix SQLite "no such function")
+            if (!r.business) r.business = businessOfInventory(r.user_inventory_id);
+            r.amount = r2v(r.amount);
+            if (r.status === 'paid') {
+                total = r2v(total + r.amount);
+                if (byBusiness[r.business] !== undefined) byBusiness[r.business] = r2v(byBusiness[r.business] + r.amount);
+            }
+        }
+        res.json({ success: true, count: rows.length, total_paid: total, by_business: byBusiness, payments: rows });
+    } catch (e) {
+        logError("Get Wages History", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// EXCEL-02: GET /api/history/currency-purchases?from=&to=&currency=USD&user=nombre
+// Historial global de compras de divisas (regla de negocio: las divisas son GLOBALES,
+// un solo registro por empresa completa, NO separadas MCH vs M&R). Solo Dueño/Admin.
+// Bitácora de auditoría de divisas: qué compra se borró, quién lo hizo y por qué (regla del ticket)
+app.get('/api/history/divisas-audit', checkAdmin, (req, res) => {
+    try {
+        const limit = Math.min(Number(req.query.limit) || 100, 500);
+        const rows = db.prepare(`
+            SELECT a.*, u.username AS actor_username
+            FROM divisas_audit_log a
+            LEFT JOIN users u ON u.id = a.actor_user_id
+            ORDER BY a.id DESC
+            LIMIT ?
+        `).all(limit);
+        res.json({ entries: rows });
+    } catch (e) {
+        logError('Divisas Audit', e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.get('/api/history/currency-purchases', checkAdmin, (req, res) => {
+    try {
+        const { from, to, currency, user, status } = req.query;
+        const conditions = [];
+        const params = [];
+        if (from && /^\d{4}-\d{2}-\d{2}$/.test(from)) {
+            conditions.push("cp.date >= ?");
+            params.push(`${from} 00:00:00`);
+        }
+        if (to && /^\d{4}-\d{2}-\d{2}$/.test(to)) {
+            conditions.push("cp.date <= ?");
+            params.push(`${to} 23:59:59`);
+        }
+        if (currency && String(currency).trim() !== '' && String(currency).toLowerCase() !== 'all') {
+            conditions.push("cp.currency = ?");
+            params.push(String(currency).trim().toUpperCase());
+        }
+        if (user && String(user).trim() !== '') {
+            conditions.push("u.username LIKE ?");
+            params.push(`%${String(user).trim()}%`);
+        }
+        if (status && String(status).trim() !== '' && String(status).toLowerCase() !== 'all') {
+            conditions.push("cp.status = ?");
+            params.push(String(status).trim());
+        }
+        const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const rows = db.prepare(`
+            SELECT cp.id, cp.session_id, cp.user_id, cp.currency, cp.amount_divisas,
+                   cp.cost_per_divisa, cp.amount_mn, cp.payment_method, cp.date,
+                   cp.status, cp.reason,
+                   u.username AS purchased_by
+            FROM currency_purchases cp
+            LEFT JOIN users u ON u.id = cp.user_id
+            ${where}
+            ORDER BY cp.date DESC
+            LIMIT 1000
+        `).all(...params);
+        const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
+        const byCurrency = {};
+        let totalMn = 0;
+        for (const r of rows) {
+            r.amount_divisas = r2v(r.amount_divisas);
+            r.cost_per_divisa = r2v(r.cost_per_divisa);
+            r.amount_mn = r2v(r.amount_mn);
+            if (r.status !== 'rejected' && r.status !== 'deleted') {
+                totalMn = r2v(totalMn + r.amount_mn);
+                const c = r.currency || 'USD';
+                byCurrency[c] = r2v((byCurrency[c] || 0) + r.amount_divisas);
+            }
+        }
+        res.json({
+            success: true,
+            count: rows.length,
+            total_mn: totalMn,
+            by_currency: byCurrency,
+            business: 'Global',
+            purchases: rows
+        });
+    } catch (e) {
+        logError("Get Currency Purchases History", e);
         res.status(500).json({ error: e.message });
     }
 });
@@ -3203,12 +4027,9 @@ app.get('/api/sessions/metrics', (req, res) => {
         // Calculate Sales Totals with COSTS
         const salesData = db.prepare(`
             SELECT 
-                COALESCE(SUM(s.total), 0) as total_sales,
-                COALESCE(SUM(si.quantity * si.cost), 0) as total_cost
-            FROM sales s
-            JOIN sale_items si ON s.id = si.sale_id
-            WHERE s.session_id = ?
-        `).get(session.id);
+                COALESCE((SELECT SUM(total) FROM sales WHERE session_id = ?), 0) as total_sales,
+                COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
+            `).get(session.id, session.id);
 
         // Calculate Sales by Payment Method
         const salesByMethod = db.prepare(`
@@ -3228,43 +4049,30 @@ app.get('/api/sessions/metrics', (req, res) => {
             WHERE session_id = ?
         `).get(session.id);
 
-        // Calculate Expenses by Payment Method
-        const expensesByMethod = db.prepare(`
-            SELECT 
-                payment_method,
-                COALESCE(SUM(amount), 0) as total
-            FROM expenses
-            WHERE session_id = ?
-            GROUP BY payment_method
-        `).all(session.id);
-
         // Current session calculations
-        const totalProfit = salesData.total_sales - salesData.total_cost;
-        const currentWage = totalProfit > 0 ? (totalProfit * 0.05) : 0;
+        const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+        const currentWage = computeWage(db, { business: businessOfInventory(session.inventory_id), salesTotal: salesData.total_sales }).wage;
 
-        // Los pagos mixtos se distribuyen por importe real, no por el método principal.
-        const paymentTotals = db.prepare(`
-            SELECT
-                COALESCE(SUM(cash_amount), 0) AS cash_total,
-                COALESCE(SUM(transfer_amount), 0) AS transfer_total
-            FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-        const transferSales = paymentTotals.transfer_total || 0;
-        const otherSales = salesByMethod.find(s => s.payment_method !== 'cash' && s.payment_method !== 'transfer')?.total || 0;
-        const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-        const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
-
-        // Devoluciones en efectivo (dinero ya devuelto al cliente, resta de la caja)
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
+        // QA-CAJA-04: arqueo desde la única fuente de verdad (computeSessionCash).
+        const cash = computeSessionCash(session);
+        const cashSales = cash.cash_sales;
+        const transferSales = cash.transfer_sales;
+        // QA-T6 (2026-12-01): 'other' sumaba el total de las ventas mixtas COMPLETO, cuando su
+        // parte en efectivo/transferencia ya está contada en cashSales/transferSales: la suma
+        // cash+transfer+other daba 15600 sobre un total real de 9600. Ahora es el residual no
+        // atribuible (total - desglose) para que cash + transfer + other == total.
+        const otherSales = Math.max(0, r2((salesData.total_sales || 0) - (cashSales || 0) - (transferSales || 0)));
+        // QA-T9 (2026-12-01): los gastos MIXTOS quedaban fuera de ambas columnas.
+        const cashExpenses = cash.cash_expenses;
+        const transferExpenses = cash.transfer_expenses;
 
         // KANB-F: Inyecciones de efectivo durante el turno
-        const metricsInjections = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(session.id)?.t || 0;
-        const cashCurrencyPurchasesMetrics = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
+        const metricsInjections = cash.injections;
+        const cashCurrencyPurchasesMetrics = cash.currency_purchases;
 
         // Efectivo disponible en caja = fondo inicial + inyecciones + ventas - gastos - devoluciones - divisas
-        const finalCash = (session.initial_cash || 0) + metricsInjections + cashSales - cashExpenses - cashReturns - cashCurrencyPurchasesMetrics;
-        const finalTransfer = transferSales - transferExpenses;
+        const finalCash = cash.available;
+        const finalTransfer = cash.transfer_available;
 
         // Calculate ACCUMULATED WAGE (all unpaid sessions)
         const accumulatedWages = db.prepare(`
@@ -3275,6 +4083,7 @@ app.get('/api/sessions/metrics', (req, res) => {
             WHERE user_id = ? 
                 AND (status = 'closed' OR status = 'pending_review')
                 AND wage_payment_id IS NULL
+                AND wage_amount > 0
         `).get(userId);
 
         res.json({
@@ -3310,9 +4119,11 @@ app.get('/api/sessions/metrics', (req, res) => {
             },
             accumulated: {
                 current_session_wage: currentWage,
-                previous_sessions_wage: accumulatedWages.total_pending_wage - currentWage,
-                total_pending_wage: accumulatedWages.total_pending_wage,
-                pending_sessions_count: accumulatedWages.pending_sessions
+                // QA-T19: restaba currentWage de un total que NO incluye la sesion abierta
+                // (el SQL filtra closed/pending_review): el modal mostraba un saldo negativo.
+                previous_sessions_wage: accumulatedWages.total_pending_wage,
+                total_pending_wage: accumulatedWages.total_pending_wage + currentWage,
+                pending_sessions_count: accumulatedWages.pending_sessions + (currentWage > 0 ? 1 : 0)
             }
         });
 
@@ -3330,10 +4141,27 @@ app.post('/api/expenses', (req, res) => {
         const { type, amount, description, payment_method, amount_cash, amount_transfer } = req.body;
         // type: area ($3000), cleaning ($100), other (manual)
 
+        // FIX 2026-11-30: validar 'type' ANTES del INSERT. Antes, sin type, el
+        // INSERT reventaba con "NOT NULL constraint failed" y devolvía 500 al
+        // cliente en vez de un 400 con mensaje claro.
+        const cleanType = (type === undefined || type === null) ? '' : String(type).trim();
+        if (!cleanType) {
+            return res.status(400).json({ error: 'El tipo de gasto es requerido.' });
+        }
+
         const totalAmount = parseFloat(amount) || 0;
         if (totalAmount <= 0) return res.status(400).json({ error: "El monto del gasto debe ser mayor a 0." });
 
-        let method = payment_method || 'cash';
+        // QA-T9 (2026-12-01): whitelist del método de pago. Antes cualquier valor
+        // arbitrario ('usd', 'efectivo', typo) se guardaba con amount_cash/amount_transfer
+        // en NULL: el gasto existía en la tabla pero NO restaba de ninguna bolsa de caja
+        // (cash-control y /api/sessions/metrics filtran por cash/transfer) => la caja
+        // no bajaba y el dinero quedaba invisible en los reportes.
+        const EXPENSE_METHODS = ['cash', 'transfer', 'mixed'];
+        let method = String(payment_method || 'cash').toLowerCase().trim();
+        if (!EXPENSE_METHODS.includes(method)) {
+            return res.status(400).json({ error: "Método de pago inválido. Use: cash, transfer o mixed." });
+        }
         let cashPart = null;
         let transferPart = null;
 
@@ -3341,12 +4169,25 @@ app.post('/api/expenses', (req, res) => {
         if (method === 'mixed') {
             cashPart = parseFloat(amount_cash) || 0;
             transferPart = parseFloat(amount_transfer) || 0;
+            if (cashPart < 0 || transferPart < 0) {
+                // QA-CAJA-03 (auditoría ChatGPT, P0): con cash negativo y transferencia mayor
+                // se cumplía la suma y el efectivo disponible SUBÍA. Se rechaza el desglose.
+                return res.status(400).json({ error: "Las porciones del pago mixto no pueden ser negativas." });
+            }
             if (cashPart <= 0 && transferPart <= 0) {
                 return res.status(400).json({ error: "En pago mixto debés indicar el desglose (efectivo y/o transferencia)." });
             }
             if (Math.abs((cashPart + transferPart) - totalAmount) > 0.01) {
                 return res.status(400).json({ error: `El desglose ($${(cashPart + transferPart).toFixed(2)}) no coincide con el monto total ($${totalAmount.toFixed(2)}).` });
             }
+        } else if (method === 'cash') {
+            // FIX 2026-11-30: dejar el desglose explícito. Antes amount_cash quedaba
+            // NULL y cualquier reporte que lo leyera directo perdía el gasto.
+            cashPart = totalAmount;
+            transferPart = 0;
+        } else if (method === 'transfer') {
+            cashPart = 0;
+            transferPart = totalAmount;
         }
 
         // Optional: Link to session
@@ -3356,8 +4197,8 @@ app.post('/api/expenses', (req, res) => {
         const info = db.prepare(`
             INSERT INTO expenses (session_id, user_id, type, amount, description, payment_method, amount_cash, amount_transfer, date)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(sessionId, req.user.id, type, totalAmount, description || '', method,
-            cashPart, transferPart, new Date().toISOString());
+        `).run(sessionId, req.user.id, cleanType, totalAmount, description || '', method,
+            cashPart, transferPart, fmtLocal(Date.now()));
 
         res.json({ success: true, id: info.lastInsertRowid, payment_method: method, amount_cash: cashPart, amount_transfer: transferPart });
     } catch (e) {
@@ -3386,6 +4227,18 @@ app.post('/api/returns', upload.any(), (req, res) => {
         } else if (!product_id) {
             return res.status(400).json({ error: "La devolución debe incluir productos." });
         }
+        // QA-08 (2026-12-01): validaciones que faltaban y dejaban devoluciones fantasma.
+        // 1) Un total <= 0 reingresaba stock sin devolver un centavo (devolución gratis).
+        // 2) payment_method arbitrario ('usd', ...) hacía la devolución invisible al control
+        //    de efectivo, igual que el DEFECTO-2 de /api/sales.
+        const RETURN_METHODS = ['cash', 'transfer', 'mixed'];
+        const returnMethod = String(payment_method || 'cash').toLowerCase();
+        if (!RETURN_METHODS.includes(returnMethod)) {
+            return res.status(400).json({ error: "Método de pago inválido. Use: cash, transfer o mixed." });
+        }
+        if (!(totalAmount > 0)) {
+            return res.status(400).json({ error: "El monto a devolver debe ser mayor a 0." });
+        }
         // Fotos: multer .any() guarda evidence_N o evidence en req.files
         const evidenceUrls = (req.files || []).map(f => '/uploads/returns/' + f.filename);
         if (evidenceUrls.length === 0) return res.status(400).json({ error: "La evidencia (foto) es obligatoria." });
@@ -3406,8 +4259,8 @@ app.post('/api/returns', upload.any(), (req, res) => {
             JSON.stringify(evidenceUrls),
             JSON.stringify(items),
             notes,
-            new Date().toISOString(),
-            payment_method || 'cash'
+            fmtLocal(Date.now()),
+            returnMethod
         );
 
         // DEV-06: SIN efectos inmediatos — el ticket queda 'pending' esperando aprobación del Dueño/Admin.
@@ -3469,12 +4322,15 @@ app.post('/api/returns/:id/approve', authenticate, checkAdmin, (req, res) => {
 
         let items = [];
         try { items = JSON.parse(ret.items_json || '[]'); } catch (_) { items = []; }
+        // FIX E3 (2026-09-20): el inventario de origen es el de la venta original, no 'mch1'
+        const saleInvId = ret.sale_id ? db.prepare('SELECT inventory_id FROM sales WHERE id = ?').get(ret.sale_id)?.inventory_id : null;
 
         db.transaction(() => {
             // Restaurar stock por cada ítem (solo devoluciones con producto reingresable)
             const restockable = ['new_product'].includes(ret.type);
             if (restockable) {
-                const invId = items[0]?.inventory_id || 'mch1';
+                const invId = items[0]?.inventory_id || saleInvId; // FIX E3
+                if (!invId) throw new Error('Devolucion sin inventario de origen determinable.');
                 const stockStmt = db.prepare(`
                     UPDATE product_inventory
                     SET quantity = quantity + ?
@@ -3484,13 +4340,16 @@ app.post('/api/returns/:id/approve', authenticate, checkAdmin, (req, res) => {
                     for (const it of items) {
                         const qty = Number(it.quantity) || 1;
                         stockStmt.run(qty, it.product_id || ret.product_id, invId);
+                        recalcProductQty(it.product_id || ret.product_id);
                     }
                 } else if (ret.product_id) {
-                    stockStmt.run(1, ret.product_id, 'mch1');
+                    if (!saleInvId) throw new Error('Devolucion sin inventario de origen determinable.'); // FIX E3
+                    stockStmt.run(1, ret.product_id, saleInvId);
+                    recalcProductQty(ret.product_id);
                 }
             }
             db.prepare("UPDATE returns SET status = 'approved', stock_restored = ?, approved_by = ?, approved_at = ? WHERE id = ?")
-                .run(restockable ? 1 : 0, req.user.id, new Date().toISOString(), ret.id);
+                .run(restockable ? 1 : 0, req.user.id, fmtLocal(Date.now()), ret.id);
         })();
 
         const updated = db.prepare("SELECT * FROM returns WHERE id = ?").get(ret.id);
@@ -3508,7 +4367,7 @@ app.post('/api/returns/:id/reject', authenticate, checkAdmin, (req, res) => {
         if (!ret) return res.status(404).json({ error: "Devolución no encontrada." });
         if (ret.status !== 'pending') return res.status(400).json({ error: "La devolución ya fue procesada." });
         db.prepare("UPDATE returns SET status = 'rejected', approved_by = ?, approved_at = ? WHERE id = ?")
-            .run(req.user.id, new Date().toISOString(), ret.id);
+            .run(req.user.id, fmtLocal(Date.now()), ret.id);
         res.json({ success: true });
     } catch (e) {
         logError("Reject Return", e);
@@ -3553,6 +4412,22 @@ app.delete('/api/currency-purchases/:id', authenticate, requireAdmin, (req, res)
     try {
         const cp = db.prepare("SELECT * FROM currency_purchases WHERE id = ?").get(req.params.id);
         if (!cp) return res.status(404).json({ error: "Compra de divisas no encontrada." });
+        const session = cp.session_id
+            ? db.prepare("SELECT status FROM sales_sessions WHERE id = ?").get(cp.session_id)
+            : null;
+        // El dinero ya salió del efectivo: borrar la compra de un día cerrado altera la caja y la banca históricas.
+        if (session && session.status !== 'open') {
+            return res.status(400).json({ error: "No se puede eliminar una compra de divisas de una sesión cerrada. Registra un ajuste." });
+        }
+        // Ticket de auditoría: se guarda la fila completa antes de borrarla.
+        const { recordDivisasAudit } = require('./divisas_audit');
+        recordDivisasAudit(db, {
+            action: 'delete_purchase',
+            purchase: cp,
+            sessionStatus: session ? session.status : null,
+            actor: req.user,
+            reason: req.body && req.body.reason
+        });
         db.prepare("DELETE FROM currency_purchases WHERE id = ?").run(req.params.id);
         res.json({ success: true });
     } catch (e) {
@@ -3570,6 +4445,10 @@ app.delete('/api/sales/:id', authenticate, requireAdmin, (req, res) => {
         if (session && session.status !== 'open') {
             return res.status(400).json({ error: "No se puede eliminar una venta de una sesión cerrada." });
         }
+        // FIX E3 (2026-09-20): nunca revertir a un inventario inventado ('mch1' no existe).
+        if (!sale.inventory_id || !db.prepare('SELECT 1 FROM inventories WHERE id = ?').get(sale.inventory_id)) {
+            return res.status(400).json({ error: 'La venta no tiene un inventario valido asociado; no se puede revertir el stock.' });
+        }
         const tx = db.transaction(() => {
             // Devolver stock
             const items = db.prepare("SELECT product_id, quantity FROM sale_items WHERE sale_id = ?").all(req.params.id);
@@ -3579,7 +4458,7 @@ app.delete('/api/sales/:id', authenticate, requireAdmin, (req, res) => {
                 WHERE product_id = ? AND inventory_id = ?
             `);
             items.forEach(it => {
-                updateStock.run(it.quantity, it.product_id, sale.inventory_id || 'mch1');
+                updateStock.run(it.quantity, it.product_id, sale.inventory_id); // FIX E3
             });
             db.prepare("DELETE FROM sale_items WHERE sale_id = ?").run(req.params.id);
             db.prepare("DELETE FROM sales WHERE id = ?").run(req.params.id);
@@ -3600,38 +4479,16 @@ app.get('/api/sessions/available-cash', authenticate, (req, res) => {
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(req.user.id);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
-        const paymentTotals = db.prepare(`
-            SELECT COALESCE(SUM(cash_amount), 0) AS cash_total FROM sales WHERE session_id = ?
-        `).get(session.id);
-        const cashSales = paymentTotals.cash_total || 0;
-
-        const cashExpenses = db.prepare(`
-            SELECT COALESCE(SUM(amount), 0) AS t FROM expenses WHERE session_id = ? AND payment_method = 'cash'
-        `).get(session.id).t || 0;
-
-        const cashReturns = db.prepare(`
-                    SELECT COALESCE(SUM(amount_returned), 0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'
-                `).get(session.id)?.t || 0;
-
-                const cashPurchases = db.prepare(`
-                    SELECT COALESCE(SUM(amount_mn), 0) AS t FROM currency_purchases WHERE session_id = ?
-                `).get(session.id)?.t || 0;
-
-                // Inyecciones de efectivo: el admin puede dar más fondo durante el turno (cuentan como ingreso de la sesión)
-                const injections = db.prepare(`
-                    SELECT COALESCE(SUM(amount), 0) AS t FROM cash_injections WHERE session_id = ?
-                `).get(session.id)?.t || 0;
-
-                // Disponible = Fondo inicial + Inyecciones + Ventas efectivo - Gastos - Devoluciones - Compras de divisas
-                const available = (session.initial_cash || 0) + injections + cashSales - cashExpenses - cashReturns - cashPurchases;
-                res.json({ success: true, available, breakdown: {
-                    initial_cash: session.initial_cash || 0,
-                    injections: injections,
-                    cash_sales: cashSales,
-                    cash_expenses: cashExpenses,
-                    cash_returns: cashReturns,
-                    currency_purchases: cashPurchases
-                }});
+        // QA-CAJA-04: arqueo desde la única fuente de verdad (computeSessionCash).
+        const breakdown = computeSessionCash(session);
+        res.json({ success: true, available: breakdown.available, breakdown: {
+            initial_cash: breakdown.initial_cash,
+            injections: breakdown.injections,
+            cash_sales: breakdown.cash_sales,
+            cash_expenses: breakdown.cash_expenses,
+            cash_returns: breakdown.cash_returns,
+            currency_purchases: breakdown.currency_purchases
+        }});
     } catch (e) {
         logError("Available Cash", e);
         res.status(500).json({ error: e.message });
@@ -3641,35 +4498,40 @@ app.get('/api/sessions/available-cash', authenticate, (req, res) => {
 // Register currency purchase (compra de divisas) - descuenta del efectivo del turno
 app.post('/api/currency-purchase', authenticate, (req, res) => {
     try {
-        const { amount_divisas, cost_per_divisa, currency, payment_method } = req.body;
+        const { amount_divisas, cost_per_divisa, currency, payment_method, reason } = req.body;
         const userId = req.user.id;
-        const amountDivisas = parseFloat(amount_divisas) || 0;
-        const unitCost = parseFloat(cost_per_divisa) || 0;
-        if (amountDivisas <= 0 || unitCost <= 0) return res.status(400).json({ error: "Cantidad y costo de la divisa deben ser mayores a 0." });
+        // QA-CAJA-04: validación monetaria previa a cualquier escritura.
+        const amountDivisas = parseMoney(amount_divisas, 'amount_divisas', { required: true });
+        const unitCost = parseMoney(cost_per_divisa, 'cost_per_divisa', { required: true });
+        if (!(amountDivisas > 0) || !(unitCost > 0)) return res.status(400).json({ error: "Cantidad y costo de la divisa deben ser mayores a 0." });
 
-        const totalMn = amountDivisas * unitCost;
+        const totalMn = r2(amountDivisas * unitCost);
 
         const session = db.prepare("SELECT * FROM sales_sessions WHERE user_id = ? AND status = 'open'").get(userId);
         if (!session) return res.status(400).json({ error: "No hay sesión abierta." });
 
-        // Validate available cash
-        const paymentTotals = db.prepare("SELECT COALESCE(SUM(cash_amount),0) AS t FROM sales WHERE session_id = ?").get(session.id);
-        const cashSales = paymentTotals.t || 0;
-        const cashExpenses = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM expenses WHERE session_id = ? AND payment_method = 'cash'").get(session.id).t || 0;
-        const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-        const cashPurchases = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(session.id)?.t || 0;
-                const sessionInjections = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(session.id)?.t || 0;
-                const available = (session.initial_cash || 0) + sessionInjections + cashSales - cashExpenses - cashReturns - cashPurchases;
+        // Validate available cash contra el arqueo canónico.
+        const available = computeSessionCash(session).available;
 
         if (totalMn > available) {
             return res.status(400).json({ error: `Efectivo insuficiente. Disponible: $${available.toFixed(2)} MN, la compra requiere $${totalMn.toFixed(2)} MN.` });
         }
 
-        const nowIso = new Date().toISOString();
+        // IDEMPOTENCIA (2026-09-30): evita compras duplicadas por doble clic (misma solicitud en 60 s)
+        const dupBuy = db.prepare(`
+            SELECT id FROM currency_purchases
+            WHERE user_id = ? AND currency = ? AND amount_divisas = ? AND cost_per_divisa = ?
+              AND (julianday('now','localtime') - julianday(date)) BETWEEN 0 AND 60.0/86400
+        `).get(userId, currency || 'USD', amountDivisas, unitCost);
+        if (dupBuy) {
+            return res.status(409).json({ error: 'Compra duplicada: ya se registró una compra idéntica hace menos de un minuto. Revísala antes de intentarlo de nuevo.', duplicate_purchase_id: dupBuy.id });
+        }
+
+        const nowIso = fmtLocal(Date.now());
         const info = db.prepare(`
-            INSERT INTO currency_purchases (session_id, user_id, currency, amount_divisas, cost_per_divisa, amount_mn, payment_method, date, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review')
-        `).run(session.id, userId, currency || 'USD', amountDivisas, unitCost, totalMn, payment_method || 'cash', nowIso);
+            INSERT INTO currency_purchases (session_id, user_id, currency, amount_divisas, cost_per_divisa, amount_mn, payment_method, date, status, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_review', ?)
+        `).run(session.id, userId, currency || 'USD', amountDivisas, unitCost, totalMn, payment_method || 'cash', nowIso, (reason && String(reason).trim()) || null);
 
         // Notify admins
         const admins = db.prepare("SELECT id FROM users WHERE role = 'admin' OR role = 'owner'").all();
@@ -3723,59 +4585,82 @@ app.get('/api/sessions/currency-purchases', authenticate, (req, res) => {
 // cierre; source='manual' = registro manual a efectos de trazabilidad).
 const getPeriodRange = (periodMonth) => {
     const [year, month] = periodMonth.split('-').map(Number);
-    const startIso = new Date(year, month - 1, 1).toISOString();
-    const endIso = new Date(year, month, 0, 23, 59, 59, 999).toISOString();
+    const startIso = fmtLocal(new Date(year, month - 1, 1).getTime()); // formato local (era ISO: hueco de 4h)
+    const endIso = fmtLocal(new Date(year, month, 0, 23, 59, 59, 999).getTime()); // formato local
     return { startIso, endIso };
+};
+
+// Fase Empresas: un scope de negocio puede ser un negocio (string) o varios (array, scope por empresa).
+// business: string | string[] | null. Array vacío → scope vacío seguro (no devuelve filas).
+const bizInClause = (business) => {
+    const list = Array.isArray(business)
+        ? business.filter(b => b != null && String(b).trim() !== '')
+        : (business != null && String(business).trim() !== '' ? [String(business).trim()] : []);
+    if (!list.length) return { clause: 'AND 1 = 0', params: [] };
+    return { clause: `AND business IN (${list.map(() => '?').join(',')})`, params: list };
 };
 
 const getDeliveries = (business, periodMonth) => {
     const { startIso, endIso } = getPeriodRange(periodMonth);
+    const { clause, params } = bizInClause(business);
     return db.prepare(`
         SELECT * FROM cash_deliveries
-        WHERE business = ? AND date >= ? AND date <= ?
+        WHERE 1=1 ${clause} AND date >= ? AND date <= ?
         ORDER BY date ASC
-    `).all(business, startIso, endIso);
+    `).all(...params, startIso, endIso);
 };
 
 // Totales de entregas por divisa del período [{currency, total, count}]
 const getDeliveriesByCurrency = (business, periodMonth) => {
     const { startIso, endIso } = getPeriodRange(periodMonth);
+    const { clause, params } = bizInClause(business);
     return db.prepare(`
         SELECT currency, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
         FROM cash_deliveries
-        WHERE business = ? AND date >= ? AND date <= ?
+        WHERE 1=1 ${clause} AND date >= ? AND date <= ?
         GROUP BY currency
-    `).all(business, startIso, endIso);
+    `).all(...params, startIso, endIso);
 };
 
 // Ingresos externos (Efectivo Entregado en USA) del período por negocio
 const getExternalIncome = (business, periodMonth) => {
     const { startIso, endIso } = getPeriodRange(periodMonth);
+    const { clause, params } = bizInClause(business);
     return db.prepare(`
         SELECT * FROM external_income
-        WHERE business = ? AND date >= ? AND date <= ?
+        WHERE 1=1 ${clause} AND date >= ? AND date <= ?
         ORDER BY date ASC
-    `).all(business, startIso, endIso);
+    `).all(...params, startIso, endIso);
 };
 
 // Totales de ingresos externos por divisa [{currency, total, count}] — se suman como INGRESO en su bolsa
 const getExternalIncomeByCurrency = (business, periodMonth) => {
     const { startIso, endIso } = getPeriodRange(periodMonth);
+    const { clause, params } = bizInClause(business);
     return db.prepare(`
         SELECT currency, COALESCE(SUM(amount), 0) AS total, COUNT(*) AS count
         FROM external_income
-        WHERE business = ? AND date >= ? AND date <= ?
+        WHERE 1=1 ${clause} AND date >= ? AND date <= ?
         GROUP BY currency
-    `).all(business, startIso, endIso);
+    `).all(...params, startIso, endIso);
 };
 
 // Salario Admin de apertura (settings): clave admin_salary_opening_<period>_<business>
+// Fase Empresas: business puede ser un negocio (string) o varios (array, scope por empresa → suma).
 const getAdminSalary = (periodMonth, business) => {
-    const key = `admin_salary_opening_${periodMonth}_${business}`;
-    const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
-    if (!row) return 0;
-    const v = parseFloat(row.value);
-    return Number.isFinite(v) ? v : 0;
+    const list = Array.isArray(business)
+        ? business.filter(b => b != null && String(b).trim() !== '')
+        : (business != null && String(business).trim() !== '' ? [String(business).trim()] : []);
+    let total = 0;
+    for (const b of list) {
+        const key = `admin_salary_opening_${periodMonth}_${b}`;
+        const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+        if (row) {
+            const v = parseFloat(row.value);
+            if (Number.isFinite(v)) total += v;
+        }
+    }
+    return total;
 };
 
 // --- CASH CONTROL (KANB-F: Control de Efectivo global por moneda y período) ---
@@ -3834,6 +4719,16 @@ app.post('/api/cash-control/physical-count', authenticate, (req, res) => {
         const ce = parseFloat(counted_eur) || 0;
         const ct = parseFloat(counted_transfer) || 0;
 
+        // QA FIX (CAJA-CNT): un conteo con TODOS los campos vacíos guardaba 0 en
+        // las 4 divisas y generaba un diff de −48M contra la caja real. Al menos
+        // un valor debe estar presente y ser numérico.
+        const provided = [counted_mn, counted_usd, counted_eur, counted_transfer].filter(
+            v => v !== undefined && v !== null && String(v).trim() !== ''
+        );
+        if (provided.length === 0) {
+            return res.status(400).json({ error: "Ingresá al menos un valor contado (MN, USD, EUR o Transferencia)." });
+        }
+
         // Snapshot del saldo del sistema para el mes (bolsa MN y transfer) para calcular el diff
         const systemSnapshot = computeBagsSnapshot(db, period_month, inventory_id);
 
@@ -3874,8 +4769,8 @@ app.post('/api/cash-control/physical-count', authenticate, (req, res) => {
  */
 function computeBagsSnapshot(db, periodMonth, inventoryId) {
     const [year, month] = periodMonth.split('-').map(Number);
-    const startIso = new Date(year, month - 1, 1).toISOString();
-    const endIso = new Date(year, month, 0, 23, 59, 59, 999).toISOString();
+    const startIso = fmtLocal(new Date(year, month - 1, 1).getTime()); // formato local (era ISO: hueco de 4h)
+    const endIso = fmtLocal(new Date(year, month, 0, 23, 59, 59, 999).getTime()); // formato local
     return computeBags(db, startIso, endIso, inventoryId);
 }
 
@@ -3883,15 +4778,21 @@ function computeBagsSnapshot(db, periodMonth, inventoryId) {
  * Bolsas del período [startIso, endIso|∞]. saldo_anterior = acumulado histórico previo a startIso.
  * Estructura por bolsa: { saldo_anterior, ingresos, egresos, saldo } + detalle.
  */
-function computeBags(db, startIso, endIso, inventoryId) {
+function computeBags(db, startIso, endIso, inventoryId, includeNull = false) {
     // FASE A: inventoryId puede ser un id (string) o un CONJUNTO de ids (array) para el scope de un negocio.
     const invIds = Array.isArray(inventoryId) ? inventoryId : (inventoryId ? [inventoryId] : null);
     const hasInv = !!(invIds && invIds.length > 0);
     const invPlaceholder = hasInv ? invIds.map(() => '?').join(',') : '';
-    const invFilter = (alias) => hasInv ? ` AND ${alias}.inventory_id IN (${invPlaceholder})` : '';
+    // Fase Empresas: includeNull=true → los movimientos sin sede atribuible (inventory_id NULL)
+    // también pertenecen al scope (convención businessOfInventory → negocio por defecto 'MCH').
+    const invFilter = (alias) => hasInv
+        ? ` AND (${alias}.inventory_id IN (${invPlaceholder})${includeNull ? ` OR ${alias}.inventory_id IS NULL` : ''})`
+        : '';
     // Filtro por sede de ORIGEN para tablas sin inventory_id (expenses/returns/currency_purchases):
     // se atribuye por la sesión (ss.inventory_id) o por el usuario (u.inventory_id) si no hay sesión.
-    const originFilter = hasInv ? ` AND COALESCE(ss.inventory_id, u.inventory_id, '') IN (${invPlaceholder})` : '';
+    const originFilter = hasInv
+        ? ` AND (COALESCE(ss.inventory_id, u.inventory_id, '') IN (${invPlaceholder})${includeNull ? ' OR (ss.inventory_id IS NULL AND u.inventory_id IS NULL)' : ''})`
+        : '';
     const invParam = hasInv ? [...invIds] : [];
 
     const q = (sql, params) => db.prepare(sql).all(...params);
@@ -3900,11 +4801,16 @@ function computeBags(db, startIso, endIso, inventoryId) {
     // --- Movimientos dentro del período ---
     const periodCond = endIso ? "date >= ? AND date <= ?" : "date >= ?";
 
-    // Ventas (ingresos): cash → MN, transfer → bolsa transferencias
+    // Ventas (ingresos): cash → MN, transfer → bolsa transferencias.
+    // FASE 4 (2026-09-26): las ventas mixtas y cualquier otro método válido se
+    // desglosan por cash_amount/transfer_amount (simetría con gastos EXP-02);
+    // antes 'mixed' caía en ELSE 0 y era invisible al control (DEFECTO-1 fase3a).
     const salesP = q(`
         SELECT
-            COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash,
-            COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total ELSE 0 END), 0) AS transfer
+            COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total
+                              ELSE COALESCE(cash_amount, 0) END), 0) AS cash,
+            COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total
+                              ELSE COALESCE(transfer_amount, 0) END), 0) AS transfer
         FROM sales s WHERE ${periodCond}${invFilter('s')}
     `, endIso ? [startIso, endIso, ...invParam] : [startIso, ...invParam]);
 
@@ -3961,8 +4867,10 @@ function computeBags(db, startIso, endIso, inventoryId) {
 
     const salesB = one(`
         SELECT
-            COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash,
-            COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total ELSE 0 END), 0) AS transfer
+            COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total
+                              ELSE COALESCE(cash_amount, 0) END), 0) AS cash,
+            COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total
+                              ELSE COALESCE(transfer_amount, 0) END), 0) AS transfer
         FROM sales s WHERE ${beforeCond}${invFilter('s')}
     `, [before, ...invParam]);
 
@@ -4005,6 +4913,49 @@ function computeBags(db, startIso, endIso, inventoryId) {
     const cpUsdB = cpB.find(r => r.currency === 'USD') || { mn: 0, divisas: 0 };
     const cpEurB = cpB.find(r => r.currency === 'EUR') || { mn: 0, divisas: 0 };
 
+    // EXCEL-09: pagos al administrador (source='admin_period') ya PAGADOS en el período
+    // son un EGRESO real de caja en la moneda elegida (mn → bolsa MN, usd → bolsa USD, NO MN).
+    // Atribuidos por el negocio del admin pagado (users.inventory_id → businessOfInventory).
+    let admPayP = { mn: 0, usd: 0 };
+    try {
+        const admRows = db.prepare(`
+            SELECT COALESCE(wp.currency, 'mn') AS currency, COALESCE(SUM(wp.amount), 0) AS t
+            FROM wage_payments wp
+            JOIN users u ON u.id = wp.user_id
+            WHERE wp.source IN ('admin_period', 'central') AND wp.status = 'paid'
+              AND COALESCE(wp.paid_at, wp.requested_at) >= ? ${endIso ? "AND COALESCE(wp.paid_at, wp.requested_at) <= ?" : ""}
+              ${hasInv ? `AND u.inventory_id IN (${invPlaceholder})` : ''}
+            GROUP BY wp.currency
+        `).all(...(endIso ? [startIso, endIso, ...invParam] : [startIso, ...invParam]));
+        for (const r of admRows) {
+            const c = String(r.currency).toLowerCase();
+            if (c === 'mn' || c === 'usd') admPayP[c] = r.t || 0;
+        }
+    } catch (e) { /* tabla/columna aún no migrada: 0 */ }
+
+    // EXCEL-10 / QA-13: entregas al banquero (custodio) son un EGRESO real de la
+    // bolsa USD. Antes computeBags las ignoraba, así que Control de Efectivo
+    // mostraba 5.00 USD mientras la pantalla Banquero mostraba 4.00 USD.
+    // Las devoluciones del banquero entran con amount_usd NEGATIVO, por lo que
+    // SUM(amount_usd) ya es el NETO entregado (entregas − devoluciones).
+    // banker_deliveries no tiene inventory_id: la bolsa USD es GLOBAL.
+    let bankerPeriod = 0;
+    let bankerBefore = 0;
+    try {
+        // banker_deliveries.date es 'YYYY-MM-DD' y startIso/endIso son 'YYYY-MM-DD HH:MM:SS':
+        // comparar con el día calendario (substr) para que el día de inicio cuente en el período.
+        const dayStart = String(startIso).slice(0, 10);
+        const dayEnd = endIso ? String(endIso).slice(0, 10) : null;
+        const bq = db.prepare(
+            `SELECT COALESCE(SUM(amount_usd), 0) AS t FROM banker_deliveries
+             WHERE date >= ?${dayEnd ? ' AND date <= ?' : ''}`
+        );
+        bankerPeriod = bq.get(...(dayEnd ? [dayStart, dayEnd] : [dayStart]))?.t || 0;
+        bankerBefore = db.prepare(
+            `SELECT COALESCE(SUM(amount_usd), 0) AS t FROM banker_deliveries WHERE date < ?`
+        ).get(dayStart)?.t || 0;
+    } catch (e) { /* tabla banker_deliveries aún no migrada: 0 */ }
+
     // Fondo inicial histórico de MN: el initial_cash de la primera sesión de la sede (o 0)
     const firstSession = hasInv
         ? one(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE inventory_id IN (${invPlaceholder}) ORDER BY start_time ASC LIMIT 1`, invParam)
@@ -4022,22 +4973,25 @@ function computeBags(db, startIso, endIso, inventoryId) {
     const trIngresos = r2(sales.transfer || 0);
     const trEgresos = r2(exp.transfer || 0);
 
-    // Bolsas de divisas (ingresos = compras de divisas; egresos = 0 por ahora, campo para el futuro)
+    // Bolsas de divisas (ingresos = compras de divisas; egresos = pagos al admin en divisas EXCEL-09)
     const usdAnterior = r2(cpUsdB.divisas || 0);
     const eurAnterior = r2(cpEurB.divisas || 0);
+    const admPayMN = r2(admPayP.mn || 0);
+    const admPayUSD = r2(admPayP.usd || 0);
 
     return {
         mn: {
             saldo_anterior: mnAnterior,
             ingresos: mnIngresos,
-            egresos: mnEgresos,
-            saldo: r2(mnAnterior + mnIngresos - mnEgresos),
+            egresos: r2(mnEgresos + admPayMN),
+            saldo: r2(mnAnterior + mnIngresos - mnEgresos - admPayMN),
             detalle: {
                 ventas_cash: r2(sales.cash || 0),
                 inyecciones: r2(injP.total || 0),
                 gastos_cash: r2(exp.cash || 0),
                 devoluciones_cash: r2(retP.total || 0),
-                compras_divisas_mn: r2((cpUsd.mn || 0) + (cpEur.mn || 0))
+                compras_divisas_mn: r2((cpUsd.mn || 0) + (cpEur.mn || 0)),
+                pagos_admin_mn: admPayMN
             }
         },
         transfer: {
@@ -4048,11 +5002,16 @@ function computeBags(db, startIso, endIso, inventoryId) {
             detalle: { ventas_transfer: r2(sales.transfer || 0), gastos_transfer: r2(exp.transfer || 0) }
         },
         usd: {
-            saldo_anterior: usdAnterior,
+            saldo_anterior: r2(usdAnterior - bankerBefore),
             ingresos: r2(cpUsd.divisas || 0),
-            egresos: 0,
-            saldo: r2(usdAnterior + (cpUsd.divisas || 0)),
-            detalle: { compras_divisas: r2(cpUsd.divisas || 0) }
+            egresos: r2(admPayUSD + bankerPeriod),
+            saldo: r2(usdAnterior - bankerBefore + (cpUsd.divisas || 0) - admPayUSD - bankerPeriod),
+            detalle: {
+                compras_divisas: r2(cpUsd.divisas || 0),
+                pagos_admin_usd: admPayUSD,
+                entregas_banquero: r2(bankerPeriod),
+                banquero_anterior: r2(bankerBefore)
+            }
         },
         eur: {
             saldo_anterior: eurAnterior,
@@ -4067,7 +5026,10 @@ function computeBags(db, startIso, endIso, inventoryId) {
 // Control de efectivo: ingresos, egresos, divisas y saldos por rango de fechas.
 // Rangos: today | week | month (default) | year | custom (from, to).
 // Solo cuenta sesiones CERRADAS (closed/approved); sesiones abiertas van aparte como "circulante".
-app.get('/api/cash-control', (req, res) => {
+// FIX 2026-11-30: el control de efectivo expone saldos de TODA la empresa.
+// Antes no tenía guardia de rol y un vendedor podía leerlo por esta ruta,
+// mientras /api/cash-company/v1/period-summary sí lo bloqueaba.
+app.get('/api/cash-control', authenticate, requireAdmin, (req, res) => {
     try {
         const { range, from, to, inventory_id, business, period } = req.query;
 
@@ -4079,6 +5041,30 @@ app.get('/api/cash-control', (req, res) => {
             return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R (M&R URL-encoded)." });
         }
 
+        // Fase Empresas: scope por EMPRESA activa (company_id). Si viene, tiene prioridad sobre
+        // business (mismo patrón que /api/analysis): empresa > negocio > consolidado.
+        const companyIdQ = req.query.company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
+        let companyInventoryIds = null;
+        let companyBusinesses = [];
+        if (companyId !== null) {
+            const cRows = db.prepare('SELECT id, business FROM inventories WHERE company_id = ? ORDER BY id').all(companyId);
+            companyInventoryIds = cRows.map(r => r.id);
+            companyBusinesses = [...new Set(cRows.map(r => r.business).filter(b => b != null && String(b).trim() !== ''))];
+            // Legado: sedes históricas sin registro en inventories (p.ej. '1.0') se atribuyen por
+            // businessOfInventory cuando su negocio pertenece a la empresa (igual que FASE A con MCH).
+            for (const legacyId of ['1.0']) {
+                if (!companyInventoryIds.includes(legacyId) && companyBusinesses.includes(businessOfInventory(legacyId))) {
+                    companyInventoryIds.push(legacyId);
+                }
+            }
+        }
+        // Scope con 0 sedes (empresa sin inventarios, ej. Leo recién creada) → TODO en cero.
+        // IMPORTANTE: no quitar el filtro en ese caso o contaríamos TODAS las sedes.
+        const emptyCompanyScope = companyId !== null && companyInventoryIds.length === 0;
+        const scopeByCompany = companyId !== null;
+
         // FASE A: ?period=YYYY-MM calcula las bolsas sobre el mes calendario completo (no sobre el
         // mes en curso "hasta ahora"). Sin period se usa el rango legacy (range/today/week/custom).
         const hasPeriodFilter = period && /^\d{4}-\d{2}$/.test(period);
@@ -4088,7 +5074,7 @@ app.get('/api/cash-control', (req, res) => {
 
         const startOfDay = (d) => { const x = new Date(d); x.setHours(0,0,0,0); return x; };
         const endOfDay = (d) => { const x = new Date(d); x.setHours(23,59,59,999); return x; };
-        const fmt = (d) => d.toISOString();
+        const fmt = (d) => fmtLocal(d.getTime()); // fronteras en formato local
 
         if (hasPeriodFilter) {
             const pr = getPeriodRange(period);
@@ -4105,9 +5091,24 @@ app.get('/api/cash-control', (req, res) => {
             start = d;
         } else if (range === 'year') {
             start = new Date(now.getFullYear(), 0, 1);
+        } else if (range === 'all') {
+            // FIX 2026-12-01: 'all' caía en el else y se trataba como "mes en curso",
+            // devolviendo 0 gastos aunque hubiera movimientos anteriores.
+            start = new Date(1970, 0, 1);
+        } else if (range === 'last_month') {
+            // FIX 2026-12-01: 'last_month' tampoco existía y caía en "mes en curso".
+            start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+            end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
         } else if (range === 'custom' && from && to) {
-            start = startOfDay(new Date(from));
-            end = endOfDay(new Date(to));
+            // QA-13: new Date('YYYY-MM-DD') se interpreta como UTC → en zona local
+            // negativa (EST) corría un día: from=2026-12-01 daba inicio 2026-11-30.
+            // Las fechas sin hora se parsean como fecha LOCAL.
+            const parseLocalDate = (v) => {
+                const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(String(v || '').trim());
+                return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(v);
+            };
+            start = startOfDay(parseLocalDate(from));
+            end = endOfDay(parseLocalDate(to));
         } else {
             // month (default): mes en curso hasta ahora
             start = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -4116,13 +5117,15 @@ app.get('/api/cash-control', (req, res) => {
         const startIso = fmt(start);
         const endIso = end ? fmt(end) : null;
 
-        // Sedes del negocio filtrado (inventories.business). Si no hay filtro: todas.
+        // Sedes del scope: empresa activa (si viene company_id) > negocio > todas.
         let businessInventoryIds = businessFilter
             ? db.prepare('SELECT id FROM inventories WHERE business = ?').all(businessFilter).map(r => r.id)
             : null;
+        if (scopeByCompany) businessInventoryIds = companyInventoryIds;
         // FASE A: sedes legacy sin registro en inventories (p.ej. '1.0' de imports históricos) se
         // atribuyen a MCH por defecto (businessOfInventory) para que sus movimientos no se pierdan.
-        if (businessFilter === 'MCH' && !businessInventoryIds.includes('1.0')) {
+        // Con scope por empresa el legado ya se resolvió arriba (solo si su negocio es de la empresa).
+        if (!scopeByCompany && businessFilter === 'MCH' && !businessInventoryIds.includes('1.0')) {
             businessInventoryIds = [...businessInventoryIds, '1.0'];
         }
         // FASE A: con negocio filtrado, inyecciones de sedes sin business mapeado (histórico) se
@@ -4144,29 +5147,73 @@ app.get('/api/cash-control', (req, res) => {
         // FASE A: filtro por NEGOCIO (bloque del Excel). Las sedes del negocio definen el scope:
         // las ventas/gastos se filtran por sede de origen; inyecciones y devoluciones se atribuyen
         // por el negocio de la sesión/sede (incluye histórico sin business mapeado).
-        const bizInvIds = businessInventoryIds || [];
+        // Fase Empresas: con company_id el scope lo definen las sedes de la empresa.
+        let bizInvIds = businessInventoryIds || [];
+        // Scope vacío de empresa: sentinela que no matchea ninguna sede (IN (...) → 0 filas).
+        // Sin esto, un array vacío quitaría el filtro y contaría TODAS las sedes.
+        if (emptyCompanyScope) bizInvIds = ['__empty_company_scope__'];
         const bizInvPlaceholder = bizInvIds.map(() => '?').join(',');
-        const bizSalesExpCond = bizInvIds.length ? ` AND inventory_id IN (${bizInvPlaceholder})` : " AND 1=0";
-        const bizInvParams = [...bizInvIds];
+        // Fase Empresas: convención businessOfInventory — los movimientos sin sede atribuible
+        // (inventory_id NULL) pertenecen al negocio por defecto ('MCH'). Si la empresa posee
+        // ese negocio, sus filtros SQL los incluyen (si no, la empresa perdería datos propios
+        // que el consolidado sí muestra).
+        const companyOwnsDefaultBiz = scopeByCompany && companyBusinesses.includes(businessOfInventory(null));
+        // Condición SQL por sede del scope, con alias de tabla opcional.
+        const invInCond = (alias) => {
+            if (emptyCompanyScope) return " AND 1=0";
+            if (!bizInvIds.length) return " AND 1=0";
+            const col = alias ? `${alias}.inventory_id` : 'inventory_id';
+            const nullPart = companyOwnsDefaultBiz ? ` OR ${col} IS NULL` : "";
+            return ` AND (${col} IN (${bizInvPlaceholder})${nullPart})`;
+        };
+        const bizSalesExpCond = invInCond(null);
+        // Scope vacío: invInCond devuelve "AND 1=0" (sin placeholder) → no se pasan params.
+        const bizInvParams = emptyCompanyScope ? [] : [...bizInvIds];
+
+        // Scope efectivo unificado: empresa > negocio > consolidado.
+        const scopeFiltered = scopeByCompany || !!businessFilter;
+        // Negocios del scope (tablas con clave business): empresa → sus negocios; negocio → [él].
+        const scopeBusinesses = scopeByCompany ? companyBusinesses : (businessFilter ? [businessFilter] : []);
+        // Predicado JS-side: ¿esta sede pertenece al scope?
+        const inCashScope = (invId) => {
+            if (scopeByCompany) {
+                if (emptyCompanyScope) return false;
+                return companyBusinesses.includes(businessOfSession(invId));
+            }
+            return businessOfSession(invId) === businessFilter;
+        };
+        // Nombre de la empresa para el label del período
+        const companyName = scopeByCompany
+            ? (db.prepare('SELECT name FROM companies WHERE id = ?').get(companyId)?.name || `Empresa ${companyId}`)
+            : null;
 
         // 1) Saldo inicial: fondo dejado de la última sesión cerrada ANTES del período.
         //    Usamos leftover_cash de la última sesión cerrada previa al inicio del rango.
+        //    Fase Empresas: con company_id el saldo inicial respeta el scope de la empresa
+        //    (o Leo heredaría el fondo de Miss Chulerías).
+        const prevScopeCond = scopeByCompany
+            ? invInCond(null)
+            : (inventory_id ? "AND inventory_id = ?" : "");
+        const prevScopeParams = scopeByCompany ? (emptyCompanyScope ? [] : [...bizInvIds]) : invParams;
         const prevSession = db.prepare(`
             SELECT id, leftover_cash, end_time FROM sales_sessions
             WHERE status IN ('closed','approved') AND end_time < ?
-            ${inventory_id ? "AND inventory_id = ?" : ""}
+            ${prevScopeCond}
             ORDER BY end_time DESC LIMIT 1
-        `).get(...[startIso], ...invParams);
+        `).get(...[startIso], ...prevScopeParams);
         const openingBalance = prevSession ? (prevSession.leftover_cash || 0) : 0;
 
         // 2) Ventas: efectivo y transferencia (de sesiones cerradas y también en vivo — tiempo real)
         // FASE A: con negocio filtrado, se atribuyen por sede de origen (inventories.business)
-        const bizSalesCond = businessFilter ? bizSalesExpCond.replace('inventory_id', 's.inventory_id') : invCond.replace('inventory_id', 's.inventory_id');
-        const bizSalesParams = businessFilter ? bizInvParams : invParams;
+        const bizSalesCond = scopeFiltered ? invInCond('s') : invCond.replace('inventory_id', 's.inventory_id');
+        const bizSalesParams = scopeFiltered ? bizInvParams : invParams;
+        // QA-05 (2026-12-01): las ventas MIXTAS quedaban fuera del efectivo (solo se sumaba
+        // payment_method='cash'), asi que la caja en vivo y el arqueo perdian la parte en
+        // efectivo de cada venta mixta. Ahora se usa cash_amount/transfer_amount del registro.
         const salesRows = db.prepare(`
             SELECT
-                COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash,
-                COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total ELSE 0 END), 0) AS transfer,
+                COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE COALESCE(cash_amount, 0) END), 0) AS cash,
+                COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total ELSE COALESCE(transfer_amount, 0) END), 0) AS transfer,
                 COUNT(*) AS count
             FROM sales s WHERE ${dateCond}${bizSalesCond}
         `).all(...dateParams, ...bizSalesParams);
@@ -4174,13 +5221,13 @@ app.get('/api/cash-control', (req, res) => {
 
         // 3) Inyecciones de efectivo del período (atribuidas por negocio de la sesión)
         let injections = { total: 0, count: 0 };
-        if (businessFilter) {
+        if (scopeFiltered) {
             const injAll = db.prepare(`
                 SELECT ci.amount, ss.inventory_id FROM cash_injections ci
                 JOIN sales_sessions ss ON ss.id = ci.session_id
                 WHERE ci.created_at >= ? ${endIso ? "AND ci.created_at <= ?" : ""}
             `).all(...(endIso ? [startIso, endIso] : [startIso]));
-            const bizInj = injAll.filter(r => businessOfSession(r.inventory_id) === businessFilter);
+            const bizInj = injAll.filter(r => inCashScope(r.inventory_id));
             injections = { total: bizInj.reduce((a, r) => a + (r.amount || 0), 0), count: bizInj.length };
         } else {
             const injRows = db.prepare(`
@@ -4192,13 +5239,27 @@ app.get('/api/cash-control', (req, res) => {
             injections = injRows[0] || { total: 0, count: 0 };
         }
 
+        // QA-T9 (2026-12-01): desglose efectivo/transferencia de un gasto.
+        // Usa amount_cash/amount_transfer (fuente de verdad del INSERT) y cae al
+        // monto completo según payment_method para filas legacy con NULL.
+        const expenseSplit = (e) => {
+            const amount = Number(e.amount) || 0;
+            const c = (e.amount_cash === null || e.amount_cash === undefined)
+                ? (e.payment_method === 'cash' ? amount : 0)
+                : (Number(e.amount_cash) || 0);
+            const t = (e.amount_transfer === null || e.amount_transfer === undefined)
+                ? (e.payment_method === 'transfer' ? amount : 0)
+                : (Number(e.amount_transfer) || 0);
+            return { c, t };
+        };
+
         // 4) Gastos por método de pago
         // FASE A: expenses NO tiene inventory_id → se atribuye por negocio de la sesión de origen
         // (sales_sessions.inventory_id) o del usuario (users.inventory_id) si no tiene sesión.
         let expenses = { cash: 0, transfer: 0, count: 0 };
-        if (businessFilter) {
+        if (scopeFiltered) {
             const expAll = db.prepare(`
-                SELECT amount, payment_method, session_id, user_id
+                SELECT amount, payment_method, amount_cash, amount_transfer, session_id, user_id
                 FROM expenses WHERE ${dateCond}
             `).all(...dateParams);
             const sessInvCache = new Map();
@@ -4222,33 +5283,72 @@ app.get('/api/cash-control', (req, res) => {
             };
             let ec = 0, et = 0, ecnt = 0;
             expAll.forEach(e => {
-                if (businessOfSession(expInvOf(e)) !== businessFilter) return;
+                if (!inCashScope(expInvOf(e))) return;
                 ecnt++;
-                if (e.payment_method === 'cash') ec += e.amount || 0;
-                else if (e.payment_method === 'transfer') et += e.amount || 0;
+                // QA-T9 (2026-12-01): usar el desglose real. Antes se clasificaba por
+                // payment_method exacto, así que un gasto 'mixed' no sumaba a NINGUNA
+                // columna (las bolsas sí lo restaban por amount_cash/amount_transfer)
+                // y el resumen de gastos no cuadraba con la caja.
+                const { c, t } = expenseSplit(e);
+                ec += c; et += t;
+            });
+            expenses = { cash: Math.round(ec * 100) / 100, transfer: Math.round(et * 100) / 100, count: ecnt };
+        } else if (inventory_id) {
+            // FIX QA-T6 (2026-12-01): expenses NO tiene columna inventory_id; el filtro por sede
+            // se aplicaba como 's.inventory_id' sobre la tabla expenses y rompía /api/cash-control
+            // con 500 "no such column: s.inventory_id". Se atribuye por la sede de la sesión de
+            // origen (o del usuario) igual que el scope por negocio.
+            const expAll = db.prepare(`
+                SELECT amount, payment_method, amount_cash, amount_transfer, session_id, user_id
+                FROM expenses WHERE ${dateCond}
+            `).all(...dateParams);
+            const sessInvCache = new Map();
+            const userInvCache = new Map();
+            let ec = 0, et = 0, ecnt = 0;
+            expAll.forEach(e => {
+                let inv = null;
+                if (e.session_id) {
+                    if (!sessInvCache.has(e.session_id)) {
+                        sessInvCache.set(e.session_id, db.prepare('SELECT inventory_id FROM sales_sessions WHERE id = ?').get(e.session_id)?.inventory_id ?? null);
+                    }
+                    inv = sessInvCache.get(e.session_id);
+                }
+                if (!inv && e.user_id) {
+                    if (!userInvCache.has(e.user_id)) {
+                        userInvCache.set(e.user_id, db.prepare('SELECT inventory_id FROM users WHERE id = ?').get(e.user_id)?.inventory_id ?? null);
+                    }
+                    inv = userInvCache.get(e.user_id);
+                }
+                if (inv !== inventory_id) return;
+                ecnt++;
+                // QA-T9 (2026-12-01): desglose real (soporta 'mixed')
+                const { c, t } = expenseSplit(e);
+                ec += c; et += t;
             });
             expenses = { cash: Math.round(ec * 100) / 100, transfer: Math.round(et * 100) / 100, count: ecnt };
         } else {
+            // QA-T9 (2026-12-01): sumar por desglose (amount_cash/amount_transfer) y no por
+            // payment_method exacto, para que 'mixed' cuente en ambas columnas.
             const expRows = db.prepare(`
                 SELECT
-                    COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END), 0) AS cash,
-                    COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN amount ELSE 0 END), 0) AS transfer,
+                    COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)), 0) AS cash,
+                    COALESCE(SUM(COALESCE(amount_transfer, CASE WHEN payment_method = 'transfer' THEN amount ELSE 0 END)), 0) AS transfer,
                     COUNT(*) AS count
-                FROM expenses WHERE ${dateCond}${invCond.replace('inventory_id', 's.inventory_id')}
-            `).all(...dateParams, ...invParams);
+                FROM expenses WHERE ${dateCond}
+            `).all(...dateParams);
             expenses = expRows[0] || { cash: 0, transfer: 0, count: 0 };
         }
 
         // 5) Devoluciones en efectivo (salida de caja) — atribuidas por negocio de la sesión
         let returnsCash = { cash: 0, count: 0 };
-        if (businessFilter) {
+        if (scopeFiltered) {
             const retAll = db.prepare(`
                 SELECT r.amount_returned, r.session_id FROM returns r
                 WHERE r.payment_method = 'cash' AND r.status = 'approved' AND ${dateCond}
             `).all(...dateParams);
             const bizRets = retAll.filter(r => {
                 const ss = r.session_id ? db.prepare('SELECT inventory_id FROM sales_sessions WHERE id = ?').get(r.session_id) : null;
-                return businessOfSession(ss?.inventory_id) === businessFilter;
+                return inCashScope(ss?.inventory_id);
             });
             returnsCash = { cash: bizRets.reduce((a, r) => a + (r.amount_returned || 0), 0), count: bizRets.length };
         } else {
@@ -4261,7 +5361,7 @@ app.get('/api/cash-control', (req, res) => {
 
         // 6) Compras de divisas: salida MN (cash) y entrada de divisas por moneda — atribuidas por negocio de la sesión
         let currencyPurchases = [];
-        if (businessFilter) {
+        if (scopeFiltered) {
             const cpAll = db.prepare(`
                 SELECT cp.currency, cp.amount_mn, cp.amount_divisas, cp.session_id
                 FROM currency_purchases cp WHERE ${dateCond.replace('date', 'cp.date')}
@@ -4269,7 +5369,7 @@ app.get('/api/cash-control', (req, res) => {
             const byCurrency = {};
             cpAll.forEach(r => {
                 const ss = r.session_id ? db.prepare('SELECT inventory_id FROM sales_sessions WHERE id = ?').get(r.session_id) : null;
-                if (businessOfSession(ss?.inventory_id) !== businessFilter) return;
+                if (!inCashScope(ss?.inventory_id)) return;
                 if (!byCurrency[r.currency]) byCurrency[r.currency] = { currency: r.currency, mn_spent: 0, divisas_bought: 0 };
                 byCurrency[r.currency].mn_spent += r.amount_mn || 0;
                 byCurrency[r.currency].divisas_bought += r.amount_divisas || 0;
@@ -4293,28 +5393,32 @@ app.get('/api/cash-control', (req, res) => {
             FROM sales_sessions WHERE status = 'open'
             ${inventory_id ? "AND inventory_id = ?" : ""}
         `).all(...invParams);
-        const bizCirculating = businessFilter
-            ? openSessions.filter(s => businessOfSession(s.inventory_id) === businessFilter)
+        const bizCirculating = scopeFiltered
+            ? openSessions.filter(s => inCashScope(s.inventory_id))
             : openSessions;
         const circulating = bizCirculating.map(s => {
-            const inj = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(s.id).t || 0;
-            const cashSales = db.prepare("SELECT COALESCE(SUM(total),0) AS t FROM sales WHERE session_id = ? AND payment_method = 'cash'").get(s.id).t || 0;
-            const exp = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM expenses WHERE session_id = ? AND payment_method = 'cash'").get(s.id).t || 0;
-            const ret = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(s.id).t || 0;
-            const cp = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(s.id).t || 0;
+            // QA-CAJA-10 (auditoría ChatGPT): esta copia manual del arqueo era la última que
+            // quedaba fuera de computeSessionCash(). Ahora el efectivo circulante sale de la
+            // MISMA función canónica que el cierre, la compra de divisas y el envío a revisión.
+            const full = db.prepare("SELECT * FROM sales_sessions WHERE id = ?").get(s.id);
+            const c = computeSessionCash(full);
             return {
                 session_id: s.id,
                 user_id: s.user_id,
                 inventory_id: s.inventory_id,
                 start_time: s.start_time,
-                circulating_cash: (s.initial_cash || 0) + inj + cashSales - exp - ret - cp
+                circulating_cash: r2(c.available)
             };
         });
 
         // Totales consolidados
+        // QA-CAJA-05 (auditoría ChatGPT): el resumen legacy omitía las compras de divisas en los
+        // egresos, así que su closing_balance no coincidía con la bolsa mn (diferencia medida:
+        // $1.750). Se restan igual que en computeBags.
+        const totalCurrencyPurchasesMn = (currencyPurchases || []).reduce((a, c) => a + (Number(c.mn_spent) || 0), 0);
         const totalIncomeCash = (sales.cash || 0) + (injections.total || 0);
-        const totalExpenseCash = (expenses.cash || 0) + (returnsCash.cash || 0);
-        const closingBalance = openingBalance + totalIncomeCash - totalExpenseCash;
+        const totalExpenseCash = (expenses.cash || 0) + (returnsCash.cash || 0) + totalCurrencyPurchasesMn;
+        const closingBalance = r2(openingBalance + totalIncomeCash - totalExpenseCash);
 
         // Control Definitivo: breakdown por bolsas de moneda (auto-herencia del mes anterior).
         // Para range=month, las bolsas cubren el mes calendario completo (hasta ahora si es el mes en curso);
@@ -4322,17 +5426,33 @@ app.get('/api/cash-control', (req, res) => {
         // FASE A: con business filtrado, las bolsas cubren TODAS las sedes del negocio en una sola
         // pasada (computeBags acepta un array de sedes y atribuye por origen sin doble conteo).
         const r2v = (v) => Math.round((Number(v) || 0) * 100) / 100;
-        let bags;
-        if (businessFilter) {
-            bags = computeBags(db, startIso, endIso, bizInvIds);
+                // Override del saldo anterior (SOLO Dueño): delta sobre el saldo heredado de cada bolsa.
+                // Se aplica a ambos branches (por negocio y consolidado) ANTES de responder.
+                const openingOverrides = getBagOpeningOverrides(hasPeriodFilter ? period : `${startIso.slice(0, 7)}`, scopeBusinesses);
+                const applyOpeningOverrides = (b) => {
+                    ['mn', 'transfer', 'usd', 'eur'].forEach((k) => {
+                        if (b[k] && Number.isFinite(openingOverrides[k]) && openingOverrides[k] !== 0) {
+                            b[k].saldo_anterior = r2v(b[k].saldo_anterior + openingOverrides[k]);
+                            b[k].saldo = r2v(b[k].saldo_anterior + b[k].ingresos - b[k].egresos);
+                            b[k].opening_override = openingOverrides[k];
+                        }
+                    });
+                    return b;
+                };
+                let bags;
+                if (scopeFiltered) {
+                    bags = computeBags(db, startIso, endIso, bizInvIds, companyOwnsDefaultBiz);
+                    // El saldo acumulado de la banca es exclusivo del Dueño (regla 13)
+                    if (req.user.role !== 'owner' && bags?.usd?.detalle) delete bags.usd.detalle.banquero_anterior;
+                    applyOpeningOverrides(bags);
 
             // FASE A: bloques por negocio (formato del Excel de Yoe)
             const periodForBlocks = hasPeriodFilter ? period : `${startIso.slice(0, 7)}`;
-            const deliveries = getDeliveries(businessFilter, periodForBlocks);
-            const deliveriesByCur = getDeliveriesByCurrency(businessFilter, periodForBlocks);
-            const extRows = getExternalIncome(businessFilter, periodForBlocks);
-            const extByCur = getExternalIncomeByCurrency(businessFilter, periodForBlocks);
-            const adminSalaryAmount = getAdminSalary(periodForBlocks, businessFilter);
+            const deliveries = getDeliveries(scopeBusinesses, periodForBlocks);
+            const deliveriesByCur = getDeliveriesByCurrency(scopeBusinesses, periodForBlocks);
+            const extRows = getExternalIncome(scopeBusinesses, periodForBlocks);
+            const extByCur = getExternalIncomeByCurrency(scopeBusinesses, periodForBlocks);
+            const adminSalaryAmount = getAdminSalary(periodForBlocks, scopeBusinesses);
 
             // external_income se suma como INGRESO en su bolsa del negocio
             const extMn = extByCur.find(r => String(r.currency).toLowerCase() === 'mn')?.total || 0;
@@ -4347,24 +5467,27 @@ app.get('/api/cash-control', (req, res) => {
                 bags.mn.saldo = r2v(bags.mn.saldo_anterior + bags.mn.ingresos - bags.mn.egresos);
             }
 
-            // Conteos físicos del negocio en el período
-            const physicalCounts = db.prepare(`
+            // Conteos físicos del scope (negocio o empresa) en el período
+            // Fase Empresas: con empresa se usan sus negocios; scope vacío → [].
+            const physicalCounts = scopeBusinesses.length ? db.prepare(`
                 SELECT * FROM cash_physical_counts
-                WHERE period_month = ? AND business = ?
+                WHERE period_month = ? AND business IN (${scopeBusinesses.map(() => '?').join(',')})
                 ORDER BY created_at DESC
-            `).all(periodForBlocks, businessFilter);
+            `).all(periodForBlocks, ...scopeBusinesses) : [];
 
             res.json({
                 period: {
                     range: hasPeriodFilter ? 'period' : (range || 'month'),
                     start: startIso,
                     end: endIso,
-                    label: businessFilter === 'M&R' ? 'M&R' : 'MCH',
+                    label: scopeByCompany ? companyName : (businessFilter === 'M&R' ? 'M&R' : 'MCH'),
                     period: periodForBlocks,
-                    business: businessFilter
+                    business: scopeByCompany ? null : businessFilter,
+                    company_id: scopeByCompany ? companyId : null
                 },
                 bags,
-                business: businessFilter,
+                business: scopeByCompany ? null : businessFilter,
+                company_id: scopeByCompany ? companyId : null,
                 opening_balance: openingBalance,
                 income: {
                     sales_cash: sales.cash || 0,
@@ -4396,15 +5519,17 @@ app.get('/api/cash-control', (req, res) => {
                 real_time: !endIso
             });
         } else {
-            bags = computeBags(db, startIso, endIso, inventory_id);
-        }
+                    bags = computeBags(db, startIso, endIso, inventory_id);
+                    if (req.user.role !== 'owner' && bags?.usd?.detalle) delete bags.usd.detalle.banquero_anterior;
+                    applyOpeningOverrides(bags);
+                }
 
-        if (!businessFilter) res.json({
+        if (!scopeFiltered) res.json({
             period: {
                 range: range || 'month',
                 start: startIso,
                 end: endIso,
-                label: range === 'today' ? 'Hoy' : range === 'week' ? 'Esta semana' : range === 'year' ? 'Este año' : range === 'custom' ? 'Personalizado' : 'Mes en curso'
+                label: range === 'today' ? 'Hoy' : range === 'week' ? 'Esta semana' : range === 'year' ? 'Este año' : range === 'custom' ? 'Personalizado' : range === 'all' ? 'Todo el histórico' : range === 'last_month' ? 'Mes anterior' : 'Mes en curso'
             },
             bags,
             opening_balance: openingBalance,
@@ -4439,11 +5564,14 @@ app.get('/api/cash-control', (req, res) => {
 // IMPORTANTE: NO doble-contabilizan dinero. Los movimientos reales ya fluyen por el cierre de sesión
 // (al cerrar se crea automáticamente el settlement source='auto'). Un registro source='manual' es
 // trazabilidad pura (nota el kiosco entregó tal divisa a la caja), NO suma un ingreso extra.
-app.post('/api/cash-deliveries', (req, res) => {
+// FIX 2026-12-01: el `authenticate` global (línea 620) ya protege este endpoint,
+// pero faltaba el control de ROL: cualquier usuario autenticado podía escribir en
+// el libro de caja. La única pantalla que lo usa es Control de Efectivo (Dueño/Admin).
+app.post('/api/cash-deliveries', authenticate, requireAdmin, (req, res) => {
     try {
         const { business, currency, amount, note, date } = req.body || {};
         if (!business || !isValidBusiness(business)) {
-            return res.status(400).json({ error: "business inválido. Valores: 'MCH' o 'M&R'." });
+            return res.status(400).json({ error: `business inválido. Valores: ${allowedBusinesses().join(', ')}.` });
         }
         if (!currency || !['mn', 'usd'].includes(String(currency).toLowerCase())) {
             return res.status(400).json({ error: "currency inválida. Valores: 'mn' o 'usd'." });
@@ -4453,8 +5581,8 @@ app.post('/api/cash-deliveries', (req, res) => {
             return res.status(400).json({ error: "El monto debe ser mayor a 0." });
         }
         const cur = String(currency).toLowerCase();
-        const dateIso = date ? new Date(date).toISOString() : new Date().toISOString();
-        const nowIso = new Date().toISOString();
+        const dateIso = toLocalDT(date);
+        const nowIso = fmtLocal(Date.now());
 
         // La sede de origen es opcional para el ledger manual (trazabilidad)
         const cleanNote = (note || '').trim();
@@ -4495,7 +5623,7 @@ app.post('/api/external-income', (req, res) => {
     try {
         const { business, currency, amount, description, date } = req.body || {};
         if (!business || !isValidBusiness(business)) {
-            return res.status(400).json({ error: "business inválido. Valores: 'MCH' o 'M&R'." });
+            return res.status(400).json({ error: `business inválido. Valores: ${allowedBusinesses().join(', ')}.` });
         }
         if (!currency || !['mn', 'usd'].includes(String(currency).toLowerCase())) {
             return res.status(400).json({ error: "currency inválida. Valores: 'mn' o 'usd'." });
@@ -4506,8 +5634,8 @@ app.post('/api/external-income', (req, res) => {
         }
         const cur = String(currency).toLowerCase();
         const desc = (description || '').trim();
-        const dateIso = date ? new Date(date).toISOString() : new Date().toISOString();
-        const nowIso = new Date().toISOString();
+        const dateIso = toLocalDT(date);
+        const nowIso = fmtLocal(Date.now());
 
         const info = db.prepare(`
             INSERT INTO external_income (date, business, currency, amount, description, created_at)
@@ -4526,16 +5654,148 @@ app.post('/api/external-income', (req, res) => {
 
 // --- FASE A: SALARIO ADMIN DE APERTURA (settings por mes y negocio) ---
 // Clave: admin_salary_opening_<YYYY-MM>_<MCH|M&R> (valor numérico MN). Se REDONDEA a centenas.
-app.get('/api/cash-control/admin-salary', (req, res) => {
+
+// --- OVERRIDE DEL SALDO ANTERIOR (SOLO DUEÑO) ---
+// Regla de negocio (Yoe, 11/09): el saldo anterior de cada bolsa se AUTO-HEREDE del histórico
+// (computeBags) pero el Dueño puede ajustarlo manualmente por período/negocio/bolsa.
+// Clave: bag_opening_override_<YYYY-MM>[_<MCH|M&R>]_<mn|transfer|usd|eur> (valor numérico).
+// El ajuste es un DELTA sobre el saldo heredado (positive/negative), NO un reemplazo: así la
+// trazabilidad queda "heredado + ajuste = saldo anterior efectivo" y no se pierde el cálculo.
+// Fase Empresas: biz puede ser un negocio (string) o varios (array, scope por empresa).
+// Con array: para cada bolsa gana el override específico del primer negocio que lo tenga;
+// si ninguno lo tiene, el _all_; si no, el global (sin duplicar el _all_/global por negocio).
+// Array vacío (empresa sin negocios/sedes) → todo en cero: no se aplican overrides
+// globales a una empresa sin datos.
+function getBagOpeningOverrides(periodMonth, biz) {
+    const out = { mn: 0, transfer: 0, usd: 0, eur: 0, note: null, set_by: null, set_at: null };
+    const bizList = Array.isArray(biz)
+        ? biz.filter(b => b != null && String(b).trim() !== '')
+        : (biz != null && String(biz).trim() !== '' ? [String(biz).trim()] : []);
+    if (Array.isArray(biz) && bizList.length === 0) return out; // scope vacío: sin overrides
+    let metaKey = `bag_opening_override_${periodMonth}_${bizList[0] || 'all'}`;
+    const meta = db.prepare('SELECT value FROM settings WHERE key = ?').get(`bag_opening_override_meta_${periodMonth}_${bizList[0] || 'all'}`);
+    if (meta) {
+        try {
+            const m = JSON.parse(String(meta.value));
+            out.set_by = m.set_by || null;
+            out.set_at = m.set_at || null;
+            out.note = m.note || '';
+        } catch (_) {}
+    }
+    const wanted = bizList;
+    for (const bagKey of ['mn', 'transfer', 'usd', 'eur']) {
+        // Override específico del negocio primero, luego el global (período sin negocio)
+        const candidates = [];
+        for (const b of wanted) {
+            const normBiz = b === 'M&R' ? 'M%26R' : b;
+            candidates.push(`bag_opening_override_${periodMonth}_${normBiz}_${bagKey}`);
+        }
+        candidates.push(`bag_opening_override_${periodMonth}_all_${bagKey}`);
+        candidates.push(`bag_opening_override_${periodMonth}_${bagKey}`);
+        for (const k of candidates) {
+            const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(k);
+            if (row && Number.isFinite(parseFloat(row.value))) {
+                out[bagKey] = Math.round(parseFloat(row.value) * 100) / 100;
+                if (!out.set_by) {
+                    const m2 = db.prepare('SELECT value FROM settings WHERE key = ?').get(`bag_opening_override_meta_${periodMonth}_${k.split(`bag_opening_override_${periodMonth}_`)[1].replace(`_${bagKey}`, '') || 'all'}`);
+                    if (m2) { try { const m = JSON.parse(String(m2.value)); out.set_by = m.set_by; out.set_at = m.set_at; out.note = m.note || ''; } catch (_) {} }
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+app.get('/api/cash-control/bag-opening-override', (req, res) => {
     try {
         const { period, business } = req.query;
         if (!period || !/^\d{4}-\d{2}$/.test(period)) {
             return res.status(400).json({ error: "period YYYY-MM obligatorio." });
         }
-        const biz = business && String(business).trim() !== '' ? String(business).trim() : 'MCH';
-        if (!isValidBusiness(biz)) return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R." });
-        const amount = getAdminSalary(period, biz);
-        res.json({ success: true, period, business: biz, amount: Math.round(amount * 100) / 100 });
+        let biz = business && String(business).trim() !== '' ? String(business).trim() : null;
+        if (biz && !isValidBusiness(biz)) return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R." });
+        // Fase Empresas: con company_id se resuelven los overrides de los negocios de la empresa
+        // (específico por negocio primero, luego _all_, luego global; empresa sin negocios → ceros).
+        const companyIdQ = req.query.company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
+        let bizScope = biz;
+        if (companyId !== null) {
+            bizScope = db.prepare('SELECT DISTINCT business FROM inventories WHERE company_id = ?').all(companyId)
+                .map(r => r.business).filter(b => b != null && String(b).trim() !== '');
+            biz = null;
+        }
+        const overrides = getBagOpeningOverrides(period, bizScope);
+        res.json({ success: true, period, business: biz, company_id: companyId, overrides });
+    } catch (e) {
+        logError("Get Bag Opening Override", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.put('/api/cash-control/bag-opening-override', (req, res) => {
+    try {
+        if ((req.user?.role || '') !== 'owner') {
+            return res.status(403).json({ error: "Solo el Dueño puede modificar el saldo anterior heredado." });
+        }
+        const { period, business, bag, delta, note } = req.body || {};
+        if (!period || !/^\d{4}-\d{2}$/.test(period)) {
+            return res.status(400).json({ error: "period YYYY-MM obligatorio." });
+        }
+        const BAGS = ['mn', 'transfer', 'usd', 'eur'];
+        if (!BAGS.includes(bag)) return res.status(400).json({ error: `bag inválido. Valores: ${BAGS.join(', ')}.` });
+        const d = parseFloat(delta);
+        if (!Number.isFinite(d)) return res.status(400).json({ error: "El ajuste (delta) debe ser numérico." });
+        const rounded = Math.round(d * 100) / 100;
+        let biz = business && String(business).trim() !== '' ? String(business).trim() : 'all';
+        if (biz !== 'all') {
+            if (!isValidBusiness(biz)) return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R." });
+            if (biz === 'M&R') biz = 'M%26R';
+        }
+        const key = `bag_opening_override_${period}_${biz}_${bag}`;
+        const existing = db.prepare('SELECT key FROM settings WHERE key = ?').get(key);
+        if (existing) {
+            db.prepare('UPDATE settings SET value = ? WHERE key = ?').run(rounded, key);
+        } else {
+            db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(key, rounded);
+        }
+        const metaKey = `bag_opening_override_meta_${period}_${biz}`;
+        const meta = { set_by: req.user.username || 'owner', set_at: new Date().toISOString(), note: String(note || '').trim(), bag, delta: rounded };
+        const existingMeta = db.prepare('SELECT value FROM settings WHERE key = ?').get(metaKey);
+        let metaVal;
+        try { metaVal = existingMeta ? JSON.parse(String(existingMeta.value)) : {}; } catch (_) { metaVal = {}; }
+        metaVal[bag] = meta;
+        db.prepare(existingMeta ? 'UPDATE settings SET value = ? WHERE key = ?' : 'INSERT INTO settings (key, value) VALUES (?, ?)')
+            .run(JSON.stringify(metaVal), metaKey);
+        res.json({ success: true, period, business: biz, bag, delta: rounded });
+    } catch (e) {
+        logError("Save Bag Opening Override", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.get('/api/cash-control/admin-salary', (req, res) => {
+    try {
+        const { period, business, company_id } = req.query;
+        if (!period || !/^\d{4}-\d{2}$/.test(period)) {
+            return res.status(400).json({ error: "period YYYY-MM obligatorio." });
+        }
+        // Fase Empresas: con company_id se suman los salarios de los negocios de la empresa.
+        const companyIdQ = company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
+        let biz = business && String(business).trim() !== '' ? String(business).trim() : 'MCH';
+        let bizScope = biz;
+        if (companyId !== null) {
+            bizScope = db.prepare('SELECT DISTINCT business FROM inventories WHERE company_id = ?').all(companyId)
+                .map(r => r.business).filter(b => b != null && String(b).trim() !== '');
+            biz = null;
+        } else if (!isValidBusiness(biz)) {
+            return res.status(400).json({ error: "business inválido. Valores: MCH o M%26R." });
+        }
+        const amount = getAdminSalary(period, bizScope);
+        res.json({ success: true, period, business: biz, company_id: companyId, amount: Math.round(amount * 100) / 100 });
     } catch (e) {
         logError("Get Admin Salary", e);
         res.status(500).json({ error: e.message });
@@ -4865,6 +6125,19 @@ try {
         console.log("Migrating: Adding permissions to users table...");
         db.exec("ALTER TABLE users ADD COLUMN permissions TEXT DEFAULT '{}'");
     }
+    // QA-07 (2026-12-01): columnas de descuento POS (por producto y por total)
+    try {
+        const salesCols = db.prepare("PRAGMA table_info(sales)").all().map(c => c.name);
+        if (!salesCols.includes('discount_total')) {
+            console.log("Migrating: Adding discount_total to sales table...");
+            db.exec("ALTER TABLE sales ADD COLUMN discount_total REAL DEFAULT 0");
+        }
+        const saleItemCols = db.prepare("PRAGMA table_info(sale_items)").all().map(c => c.name);
+        if (!saleItemCols.includes('discount')) {
+            console.log("Migrating: Adding discount to sale_items table...");
+            db.exec("ALTER TABLE sale_items ADD COLUMN discount REAL DEFAULT 0");
+        }
+    } catch (mErr) { console.error('Migration discount columns:', mErr.message); }
 
     if (!columns.includes('authorized_to_work')) {
         console.log("Migrating: Adding authorized_to_work to users table...");
@@ -4909,8 +6182,24 @@ try {
 
     if (!columns.includes('inventory_id')) {
         console.log("Migrating: Adding inventory_id to users table...");
-        db.exec("ALTER TABLE users ADD COLUMN inventory_id TEXT DEFAULT 'alm'");
+        // FIX 2026-11-30: el DEFAULT apuntaba a 'alm', un ID que NO existe en inventories
+        // (el almacén real es 'almacen'). Eso dejaba usuarios huérfanos y sus gastos
+        // fuera de los informes por negocio. Se corrige el DEFAULT y se normaliza lo legado.
+        db.exec("ALTER TABLE users ADD COLUMN inventory_id TEXT DEFAULT 'almacen'");
     }
+
+    // FIX 2026-11-30: normalización idempotente del ID legado 'alm' → 'almacen'
+    try {
+        const realWarehouse = db.prepare("SELECT id FROM inventories WHERE type = 'warehouse' AND business = 'MCH' LIMIT 1").get();
+        if (realWarehouse && realWarehouse.id) {
+            const fixUsers = db.prepare("UPDATE users SET inventory_id = ? WHERE inventory_id = 'alm' OR inventory_id IS NULL").run(realWarehouse.id);
+            const fixSessions = db.prepare("UPDATE sales_sessions SET inventory_id = ? WHERE inventory_id = 'alm'").run(realWarehouse.id);
+            const fixPurchases = db.prepare("UPDATE purchases SET inventory_id = ? WHERE inventory_id = 'alm'").run(realWarehouse.id);
+            if (fixUsers.changes || fixSessions.changes || fixPurchases.changes) {
+                console.log(`Migrating: normalized 'alm' → '${realWarehouse.id}' (users=${fixUsers.changes}, sessions=${fixSessions.changes}, purchases=${fixPurchases.changes})`);
+            }
+        }
+    } catch (e) { console.error("Migration error (normalize alm):", e.message); }
 
     if (!columns.includes('two_factor_enabled')) {
         console.log("Migrating: Adding two_factor_enabled to users table...");
@@ -4978,7 +6267,8 @@ try {
     }
     if (!columns.includes('inventory_id')) {
         console.log("Migrating: Adding inventory_id to purchases...");
-        db.exec("ALTER TABLE purchases ADD COLUMN inventory_id TEXT DEFAULT 'alm'");
+        // FIX 2026-11-30: DEFAULT 'alm' no existe en inventories (el almacén real es 'almacen').
+        db.exec("ALTER TABLE purchases ADD COLUMN inventory_id TEXT DEFAULT 'almacen'");
     }
     if (!columns.includes('status')) {
         console.log("Migrating: Adding status to purchases...");
@@ -5111,7 +6401,14 @@ db.exec(`
   )
 `);
 
-// Cash Injections table (aportes de dinero al turno, separados de ventas)
+// EXCEL-02: migración idempotente — campo libre descripción/razón para compras de divisas
+{
+    const cpCols = db.prepare("PRAGMA table_info(currency_purchases)").all().map(c => c.name);
+    if (!cpCols.includes('reason')) {
+        db.exec("ALTER TABLE currency_purchases ADD COLUMN reason TEXT");
+        console.log("Migrated currency_purchases: added 'reason' column.");
+    }
+}
 console.log("Creating cash_injections table...");
 db.exec(`
   CREATE TABLE IF NOT EXISTS cash_injections (
@@ -5125,6 +6422,9 @@ db.exec(`
     FOREIGN KEY(user_id) REFERENCES users(id)
   )
 `);
+
+// Ledger de efectivo por empresa: solo esquema aditivo; no crea cuentas ni activa rollout.
+initCashCompanyLedgerSchema(db);
 
 // Expense Types table for predefined expenses
 // Expenses table (idempotente: en instalaciones nuevas no existe porque se creaba por migración POS)
@@ -5331,6 +6631,21 @@ try {
     }
 } catch (e) { console.log("Migration check (wage_payments source/paid_from_session):", e.message); }
 
+// EXCEL-01 Migration: moneda y negocio de cada pago de salario (para el Historial de Salarios)
+// Idempotente: PRAGMA table_info + ALTER TABLE solo si falta la columna.
+try {
+    const wpColsX = db.prepare("PRAGMA table_info(wage_payments)").all();
+    const wpColsXToAdd = {
+        'currency': "TEXT DEFAULT 'mn'",              // 'mn' | 'usd' | 'eur' (los salarios se pagan en MN)
+        'business': "TEXT"                            // 'MCH' | 'M&R' (nullable: histórico se deriva del usuario/sede)
+    };
+    for (const [col, def] of Object.entries(wpColsXToAdd)) {
+        if (!wpColsX.some(c => c.name === col)) {
+            db.exec(`ALTER TABLE wage_payments ADD COLUMN ${col} ${def}`);
+        }
+    }
+} catch (e) { console.log("Migration check (wage_payments currency/business):", e.message); }
+
 // Migration: Add wage_payment_id to sales_sessions
 try {
     const sessionCols = db.prepare("PRAGMA table_info(sales_sessions)").all();
@@ -5401,6 +6716,94 @@ const getSystemConfig = (key) => {
         return null;
     }
 };
+
+// --- RELOJ OPERATIVO CONFIGURABLE (Origen de fecha) ---
+// 'server' conserva el comportamiento histórico (reloj del proceso).
+// 'ntp'   consulta una fuente horaria pública (HTTPS) y cachea el offset 60s;
+//         sin Internet, cae a la hora del servidor sin falsear registros.
+// 'device' usa la fecha del cliente cuando el payload la trae y es plausible
+//         (dentro de ±365 días de la hora local), si no, hora del servidor.
+const TIME_SOURCES = ['server', 'ntp', 'device'];
+let ntpClockOffsetMs = 0;
+let ntpClockExpiresAt = 0;
+let ntpClockRefresh = null;
+const readTimeSource = () => {
+    const configured = getSystemConfig('time_source');
+    return TIME_SOURCES.includes(configured) ? configured : 'server';
+};
+const refreshNtpClock = async () => {
+    if (Date.now() < ntpClockExpiresAt) return;
+    if (!ntpClockRefresh) ntpClockRefresh = (async () => {
+        try {
+            const response = await fetch('https://timeapi.io/api/Time/current/zone?timeZone=UTC', { signal: AbortSignal.timeout(2500) });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            const remoteMs = Date.parse(data.dateTime);
+            if (!Number.isFinite(remoteMs)) throw new Error('Respuesta horaria inválida');
+            ntpClockOffsetMs = remoteMs - Date.now();
+            ntpClockExpiresAt = Date.now() + 60000;
+        } catch (error) {
+            ntpClockOffsetMs = 0;
+            ntpClockExpiresAt = Date.now() + 15000;
+            console.warn('Origen horario internet no disponible; se usa hora del servidor:', error.message);
+        } finally { ntpClockRefresh = null; }
+    })();
+    await ntpClockRefresh;
+};
+// Formato canónico de fechas en la DB: 'YYYY-MM-DD HH:MM:SS' en hora local del servidor
+// (America/New_York en la laptop). El histórico usa este formato; el ISO-8601 UTC
+// ('...T...Z') rompía comparaciones lexicográficas (bug gráfica en cero, 2026-09-27).
+const fmtLocal = (ms) => {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
+// Normaliza cualquier entrada al formato canónico local:
+// 'YYYY-MM-DD' -> 'YYYY-MM-DD 00:00:00' (mismo día calendario),
+// 'YYYY-MM-DD HH:MM[:SS]' -> se completa/preserva, ISO-8601 -> hora local,
+// null/vacío -> ahora; texto no parseable -> se deja igual (legado).
+const toLocalDT = (v) => {
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return fmtLocal(Date.now());
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s + ' 00:00:00';
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(s)) return s.length === 16 ? s + ':00' : s;
+  }
+  const ms = Date.parse(v);
+  if (!Number.isFinite(ms)) return String(v);
+  return fmtLocal(ms);
+};
+// nowIso: se conserva el nombre por compatibilidad con los call sites; ahora devuelve
+// el formato canónico local en vez de ISO-8601. La lógica de origen de fecha
+// (server/ntp/device) no cambia.
+const nowIso = async (deviceTime = null) => {
+    const source = readTimeSource();
+    if (source === 'device') {
+        const candidate = typeof deviceTime === 'string' ? Date.parse(deviceTime) : NaN;
+        if (Number.isFinite(candidate) && Math.abs(candidate - Date.now()) < 365 * 24 * 60 * 60 * 1000) return fmtLocal(candidate);
+        return fmtLocal(Date.now());
+    }
+    if (source === 'ntp') await refreshNtpClock();
+    return fmtLocal(Date.now() + (source === 'ntp' ? ntpClockOffsetMs : 0));
+};
+
+// Origen de fecha operativo (admin/dueño). Lectura: autenticado; escritura: admin/dueño.
+app.get('/api/time-source', authenticate, (req, res) => {
+    res.json({ source: readTimeSource(), options: TIME_SOURCES });
+});
+app.put('/api/time-source', authenticate, requireAdmin, (req, res) => {
+    const { source } = req.body || {};
+    if (!TIME_SOURCES.includes(source)) {
+        return res.status(400).json({ error: 'Origen de fecha inválido. Use server, ntp o device.' });
+    }
+    try {
+        db.prepare('INSERT INTO system_config (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+            .run('time_source', source);
+        res.json({ success: true, source });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
 
 // --- EXPENSE TYPES ENDPOINTS ---
 
@@ -5477,7 +6880,14 @@ app.get('/api/mermas', authenticate, (req, res) => {
             params.push(inventory);
         }
         
-        query += ' ORDER BY l.date DESC';
+        query += ' ORDER BY l.date DESC, l.id DESC';
+        // FIX QA 2026-12-01 (tarea 12): límite opcional para listar las últimas mermas
+        // desde la pantalla sin traer las 400+ históricas.
+        const limit = parseInt(req.query.limit, 10);
+        if (Number.isFinite(limit) && limit > 0) {
+            query += ' LIMIT ?';
+            params.push(Math.min(limit, 200));
+        }
         
         const mermas = db.prepare(query).all(...params);
         res.json(mermas);
@@ -5487,19 +6897,32 @@ app.get('/api/mermas', authenticate, (req, res) => {
 });
 
 // Create new merma
-app.post('/api/mermas', authenticate, (req, res) => {
+app.post('/api/mermas', authenticate, upload.single('evidence'), (req, res) => {
     try {
         const { type, product_id, quantity, reason, inventory } = req.body;
         
         if (!type || !product_id || !quantity) {
             return res.status(400).json({ error: 'Tipo, producto y cantidad son requeridos' });
         }
+        // QA Módulo 4: un tipo desconocido se aceptaba y NO tocaba el stock (pérdida fantasma).
+        const MERMA_TYPES = ['rotura_interna', 'devolucion_nuevo', 'devolucion_danado'];
+        if (!MERMA_TYPES.includes(String(type))) {
+            return res.status(400).json({ error: `Tipo de merma inválido. Usa: ${MERMA_TYPES.join(', ')}.` });
+        }
+        if (!(parseInt(quantity, 10) > 0)) {
+            return res.status(400).json({ error: 'La cantidad debe ser mayor que cero.' });
+        }
         
+        // FIX QA 2026-12-01 (tarea 12): la evidencia se subía a disco pero NUNCA se
+        // guardaba en losses.evidence -> la foto quedaba huérfana y la pantalla no
+        // podía mostrarla. Se persiste la ruta pública del archivo.
+        const evidencePath = req.file ? ('/uploads/returns/' + req.file.filename) : null;
+
         // Insertar la merma
         const result = db.prepare(`
-            INSERT INTO losses (product_id, quantity, reason, type, inventory, user_id, date)
-            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-        `).run(product_id, quantity, reason || '', type, inventory || 'mch1', req.user.id);
+            INSERT INTO losses (product_id, quantity, reason, type, inventory, user_id, date, evidence)
+            VALUES (?, ?, ?, ?, ?, ?, datetime('now'), ?)
+        `).run(product_id, quantity, reason || '', type, inventory || 'mis_ch_1', req.user.id, evidencePath);
         
         // Actualizar stock según el tipo de merma
         const product = db.prepare('SELECT * FROM products WHERE id = ?').get(product_id);
@@ -5519,12 +6942,35 @@ app.post('/api/mermas', authenticate, (req, res) => {
                     // Stock neutral (no cambia)
                     break;
             }
-            
-            db.prepare('UPDATE products SET quantity = ? WHERE id = ?').run(newQuantity, product_id);
         }
 
+        // FIX QA: la merma debe reflejar en el stock de la sede (product_inventory),
+        // no solo en products.quantity global. Sin esto el inventario de la sede no baja.
+        const invId = inventory || 'mis_ch_1';
+        const invQty = db.prepare('SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?')
+            .get(product_id, invId);
+        if (type === 'rotura_interna' || type === 'devolucion_nuevo') {
+            // FIX 2026-12-01: si el producto no tenía fila en esa sede, antes no se
+            // descontaba NADA (el if (invQty) lo dejaba pasar en silencio).
+            if (!invQty) {
+                db.prepare('INSERT OR IGNORE INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, 0)')
+                    .run(product_id, invId);
+            }
+            const base = db.prepare('SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?')
+                .get(product_id, invId)?.quantity ?? 0;
+            const invNew = type === 'rotura_interna'
+                ? Math.max(0, base - parseInt(quantity))
+                : base + parseInt(quantity);
+            db.prepare("UPDATE product_inventory SET quantity = ?, updated_at = datetime('now') WHERE product_id = ? AND inventory_id = ?")
+                .run(invNew, product_id, invId);
+        }
+
+        // FIX 2026-12-01: el recálculo del espejo va DESPUÉS de tocar product_inventory.
+        // Antes estaba antes, así que recalculaba con el stock viejo y no servía de nada.
+        recalcProductQty(product_id);
+
         // Sincronizar Nexus en tiempo real (stock tras merma/rotura)
-        refreshNexusInventoryMetrics(inventory || 'mch1');
+        refreshNexusInventoryMetrics(invId);
         
         res.json({ success: true, id: result.lastInsertRowid });
     } catch (e) {
@@ -5561,10 +7007,32 @@ app.delete('/api/mermas/:id', authenticate, requireAdmin, (req, res) => {
                     // Stock neutral (no cambia)
                     break;
             }
-            
-            db.prepare('UPDATE products SET quantity = ? WHERE id = ?').run(newQuantity, merma.product_id);
         }
-        
+
+        // Restaurar también el stock de la sede (product_inventory), igual que en el alta.
+        const invRow = db.prepare('SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?')
+            .get(merma.product_id, merma.inventory || 'mis_ch_1');
+        if (invRow) {
+            let invNew = invRow.quantity;
+            if (merma.type === 'rotura_interna') invNew = invRow.quantity + merma.quantity;
+            if (merma.type === 'devolucion_nuevo') invNew = Math.max(0, invRow.quantity - merma.quantity);
+            db.prepare('UPDATE product_inventory SET quantity = ?, updated_at = datetime(\'now\') WHERE product_id = ? AND inventory_id = ?')
+                .run(invNew, merma.product_id, merma.inventory || 'mis_ch_1');
+        }
+
+        // FIX 2026-12-01: recalcular el espejo DESPUÉS de restaurar el stock de la sede.
+        recalcProductQty(merma.product_id);
+
+        // FIX QA 2026-12-01 (tarea 12): borrar también el archivo de evidencia para
+        // no dejar huérfanos en uploads/returns.
+        if (merma.evidence) {
+            try {
+                const rel = String(merma.evidence).replace(/^\/uploads\//, '');
+                const abs = path.join(__dirname, 'uploads', rel);
+                if (abs.startsWith(path.join(__dirname, 'uploads')) && fs.existsSync(abs)) fs.unlinkSync(abs);
+            } catch (errFile) { console.error('No se pudo borrar evidencia:', errFile.message); }
+        }
+
         // Eliminar la merma
         db.prepare('DELETE FROM losses WHERE id = ?').run(id);
         
@@ -5666,6 +7134,30 @@ app.post('/api/transfers', authenticate, (req, res) => {
             return res.status(400).json({ error: 'Origen y destino no pueden ser iguales' });
         }
         
+        // FIX QA-11 (2026-12-01): la UI validaba stock pero la API no. Un POST
+        // directo con quantity 999 sobre stock 0 dejaba product_inventory en
+        // -999. Bloqueamos traslados online sin existencias; el sync offline
+        // (isOfflineSync) sigue permisivo porque opera sin stock fresco.
+        if (!isOfflineSync) {
+            const shortages = [];
+            for (const item of items) {
+                let pid = item.product_id || item.pid || item.id;
+                if (typeof pid === 'string' && /^\d+$/.test(pid)) pid = parseInt(pid, 10);
+                const qty = Number(item.quantity || item.qty || 1);
+                if (typeof pid !== 'number' || isNaN(pid) || !(qty > 0)) continue;
+                const row = db.prepare('SELECT quantity FROM product_inventory WHERE product_id = ? AND inventory_id = ?')
+                    .get(pid, source_inventory);
+                const stock = row ? row.quantity : 0;
+                if (qty > stock) shortages.push({ product_id: pid, requested: qty, available: stock });
+            }
+            if (shortages.length > 0) {
+                return res.status(400).json({
+                    error: 'Stock insuficiente en el inventario origen',
+                    shortages
+                });
+            }
+        }
+
         // Start transaction
         const transaction = db.transaction(() => {
             // Verificar si este traslado ya se había insertado antes (idempotencia por offlineId)
@@ -6381,6 +7873,18 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
         }
 
         // Si action === 'apply'
+        // QA Módulo 6 (2026-12-12): reaplicar el mismo QR volvía a SUMAR el stock al destino
+        // (20 → 22 → 25 sin descontar nunca del origen). Un lote ya recibido no se reaplica.
+        if (existingTransfer && String(existingTransfer.status) === 'received') {
+            return res.json({
+                success: true,
+                duplicate: true,
+                applied: false,
+                transferId: existingTransfer.id,
+                status: existingTransfer.status,
+                message: 'Este traslado ya fue recibido anteriormente; no se vuelve a aplicar.'
+            });
+        }
         const transaction = db.transaction(() => {
             let targetTransferId = existingTransfer ? existingTransfer.id : null;
 
@@ -6450,6 +7954,7 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
                 targetTransferId = resTrans.lastInsertRowid;
 
                 const insertItem = db.prepare('INSERT INTO transfer_items (transfer_id, product_id, quantity) VALUES (?, ?, ?)');
+                const appliedItems = [];
                 for (const item of qrData.items) {
                     let pid = item.pid || item.product_id || item.id;
                     const qty = Number(item.qty || item.quantity || 0);
@@ -6479,6 +7984,7 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
                     }
 
                     insertItem.run(targetTransferId, pid, qty);
+                    appliedItems.push({ pid, qty });
 
                     const exists = db.prepare('SELECT 1 FROM product_inventory WHERE product_id = ? AND inventory_id = ?').get(pid, qrData.tgt || 'mch1');
                     if (exists) {
@@ -6486,6 +7992,14 @@ app.post('/api/transfers/qr-import', authenticate, (req, res) => {
                     } else {
                         db.prepare('INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)').run(pid, qrData.tgt || 'mch1', qty);
                     }
+                }
+
+                // QA Módulo 6 (2026-12-12): el lote offline sumaba al destino y NO descontaba del
+                // origen, así que la mercancía se duplicaba en el sistema. Se descuenta el origen.
+                const srcInventory = qrData.src || 'alm';
+                const decStock = db.prepare('UPDATE product_inventory SET quantity = MAX(quantity - ?, 0) WHERE product_id = ? AND inventory_id = ?');
+                for (const { pid, qty } of appliedItems) {
+                    decStock.run(qty, pid, srcInventory);
                 }
             }
 
@@ -6596,9 +8110,24 @@ app.get('/api/auth/me', (req, res) => {
             return res.status(401).json({ authenticated: false, error: 'Sesión inválida o expirada' });
         }
 
+        // FIX F4-D2 (2026-09-26): cuenta archivada o desactivada no puede operar.
+        if (user.is_archived === 1 || user.authorized_to_work === 0) {
+            return res.status(403).json({ authenticated: false, error: 'Cuenta desactivada. Contacta al Dueño.' });
+        }
+
         // Respetar el rol real asignado en la base de datos
+        // VIEW-AS: exponer tambien el rol efectivo de la sesion.
+        // FIX VIEW-AS-CACHE (2026-09-27): no-store. El navegador cacheaba este
+        // endpoint (sin Cache-Control) y tras un switch-role servia el rol
+        // anterior desde la cache, rebotando la UI de vuelta a Dueno.
+        const _eff = viewAsRoleByToken.get(token);
+        const _realRole = normalizeRoleId(user.role);
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.set('Pragma', 'no-cache');
         res.json({
             authenticated: true,
+            realRole: _realRole,
+            effectiveRole: (_eff && VIEW_AS_ALLOWED.has(_eff)) ? _eff : _realRole,
             user: {
                 ...user,
                 role: user.role || (isOwner ? 'owner' : 'seller'),
@@ -6611,6 +8140,61 @@ app.get('/api/auth/me', (req, res) => {
     }
 });
 
+// VIEW-AS (2026-09-27): cambiar el rol efectivo de la sesion. SOLO el dueno real.
+// No modifica users.role ni nada en Nexus: el rol efectivo vive solo en memoria
+// (viewAsRoleByToken) y se pierde al reiniciar el backend (fail-closed).
+app.post('/api/auth/switch-role', (req, res) => {
+    try {
+        const authHeader = req.headers['authorization'];
+        const token = authHeader && authHeader.split(' ')[1];
+        if (!token) return res.status(401).json({ error: 'No autenticado. Inicia sesión.' });
+        const user = db.prepare('SELECT * FROM users WHERE session_token = ?').get(token);
+        if (!user) return res.status(401).json({ error: 'Sesión inválida o expirada. Volvé a iniciar sesión.' });
+        if (user.is_archived === 1 || user.authorized_to_work === 0) {
+            return res.status(403).json({ error: 'Cuenta desactivada. Contacta al Dueño.' });
+        }
+        // Solo el dueno REAL (rol de la DB, no el efectivo) puede usar el "ver como".
+        if (normalizeRoleId(user.role) !== 'owner') {
+            return res.status(403).json({ error: 'Solo el dueño puede cambiar de rol.' });
+        }
+        const target = String((req.body && req.body.role) || '').toLowerCase().trim();
+        if (!['owner', 'admin', 'seller'].includes(target)) {
+            return res.status(400).json({ error: 'Rol inválido. Usa: owner, admin o seller.' });
+        }
+        if (target === 'owner') viewAsRoleByToken.delete(token); // volver: restaura rol real
+        else viewAsRoleByToken.set(token, target);
+        // FIX VIEW-AS-CACHE (2026-09-27): no-store (ver /api/auth/me).
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.set('Pragma', 'no-cache');
+        res.json({ ok: true, realRole: 'owner', effectiveRole: target });
+    } catch (e) {
+        logError('POST /api/auth/switch-role', e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Rate-limit OTP (2026-09-26): maximo 3 solicitudes por hora por email (en memoria, sin dependencias).
+const OTP_RATE_LIMIT_MAX = 3;
+const OTP_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const otpRequestLog = new Map(); // email -> [timestamps]
+function otpRateLimited(email) {
+    const key = String(email || '').trim().toLowerCase();
+    const now = Date.now();
+    const fresh = (otpRequestLog.get(key) || []).filter(t => now - t < OTP_RATE_LIMIT_WINDOW_MS);
+    if (fresh.length >= OTP_RATE_LIMIT_MAX) { otpRequestLog.set(key, fresh); return true; }
+    fresh.push(now);
+    otpRequestLog.set(key, fresh);
+    return false;
+}
+// Limpieza periodica de entradas vencidas (cada 30 min).
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, arr] of otpRequestLog) {
+        const fresh = arr.filter(t => now - t < OTP_RATE_LIMIT_WINDOW_MS);
+        if (fresh.length) otpRequestLog.set(k, fresh); else otpRequestLog.delete(k);
+    }
+}, 30 * 60 * 1000);
+
 // 2. Solicitar Código OTP por Email
 app.post('/api/auth/send-otp', async (req, res) => {
     try {
@@ -6620,6 +8204,12 @@ app.post('/api/auth/send-otp', async (req, res) => {
         }
 
         const cleanEmail = String(email).trim().toLowerCase();
+
+        // Rate-limit OTP: maximo 3 solicitudes por hora por email (antes de enviar el correo).
+        if (otpRateLimited(cleanEmail)) {
+            return res.status(429).json({ error: 'Demasiadas solicitudes de código de verificación. Inténtalo de nuevo en una hora.' });
+        }
+
         let user = db.prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(username) = ?').get(cleanEmail, cleanEmail);
 
         // Lista blanca estricta: Si el usuario no existe previamente en la base de datos,
@@ -6633,15 +8223,22 @@ app.post('/api/auth/send-otp', async (req, res) => {
                 });
             }
 
+            // FIX F4-D7 (2026-09-26): el auto-registro del dueño ya no usa el PIN débil '1234'.
+            const ownerPin = genRandomPin();
             const ins = db.prepare(`
                 INSERT INTO users (username, email, pin, role, can_edit, is_verified, authorized_to_work, two_factor_enabled)
-                VALUES (?, ?, '1234', 'owner', 1, 1, 1, 0)
-            `).run(cleanEmail.split('@')[0], cleanEmail);
+                VALUES (?, ?, ?, 'owner', 1, 1, 1, 0)
+            `).run(cleanEmail.split('@')[0], cleanEmail, ownerPin);
             user = db.prepare('SELECT * FROM users WHERE id = ?').get(ins.lastInsertRowid);
         }
 
         if (user.is_banned === 1) {
             return res.status(403).json({ error: 'Esta cuenta ha sido suspendida por el administrador.' });
+        }
+
+        // FIX F4-D2 (2026-09-26): un usuario archivado o desactivado no puede pedir OTP.
+        if (user.is_archived === 1 || user.authorized_to_work === 0) {
+            return res.status(403).json({ error: 'Esta cuenta ha sido desactivada. Contacta al Dueño.' });
         }
 
         // Generar código numérico de 6 dígitos
@@ -6685,6 +8282,11 @@ app.post('/api/auth/verify-otp', (req, res) => {
             return res.status(404).json({ error: 'Usuario no encontrado' });
         }
 
+        // FIX F4-D2 (2026-09-26): un usuario archivado o desactivado no puede completar el login.
+        if (user.is_archived === 1 || user.authorized_to_work === 0) {
+            return res.status(403).json({ error: 'Esta cuenta ha sido desactivada. Contacta al Dueño.' });
+        }
+
         if (!user.otp_code || user.otp_code !== cleanCode) {
             return res.status(400).json({ error: 'El código ingresado es incorrecto o no coincide' });
         }
@@ -6714,8 +8316,9 @@ app.post('/api/auth/verify-otp', (req, res) => {
         }
 
         // Limpiar OTP usado
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+        const clientIp = getClientIp(req);
         const isOwner = user.email && (user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase());
+        viewAsRoleByToken.delete(user.session_token); // VIEW-AS: el token viejo muere, su rol efectivo tambien
         const token = Math.random().toString(36).substring(2) + Date.now().toString(36) + Math.random().toString(36).substring(2);
 
         db.prepare(`
@@ -6849,7 +8452,12 @@ app.post('/api/login', async (req, res) => {
             return res.status(401).json({ success: false, message: 'Contraseña o PIN incorrecto' });
         }
 
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+        // FIX F4-D2 (2026-09-26): cuenta archivada o desactivada no puede loguearse.
+        if (user.is_archived === 1 || user.authorized_to_work === 0) {
+            return res.status(403).json({ success: false, error: 'Esta cuenta ha sido desactivada. Contacta al Dueño.' });
+        }
+
+        const clientIp = getClientIp(req);
 
         // Evaluar confianza de dispositivo e IP
         let trustedList = [];
@@ -6913,6 +8521,7 @@ app.post('/api/login', async (req, res) => {
             return res.status(403).json({ error: 'Tu cuenta ha sido suspendida.' });
         }
 
+        viewAsRoleByToken.delete(user.session_token); // VIEW-AS: el token viejo muere, su rol efectivo tambien
         const token = Math.random().toString(36).substring(2) + Date.now().toString(36) + Math.random().toString(36).substring(2);
         db.prepare(`
           UPDATE users 
@@ -6977,7 +8586,7 @@ app.post('/api/register', async (req, res) => {
             return res.status(400).json({ error: 'Ya existe una cuenta con ese nombre de usuario o correo electrónico.' });
         }
 
-        const clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '127.0.0.1';
+        const clientIp = getClientIp(req);
         const role = isOwner ? 'owner' : 'seller';
         const canEdit = isOwner ? 1 : 0;
 
@@ -7031,22 +8640,22 @@ app.get('/api/dashboard/stats', authenticate, (req, res) => {
 
         if (period && period !== 'custom' && period !== 'all') {
             if (period === 'today') {
-                const todayStr = now.toISOString().slice(0, 10);
+                const todayStr = fmtLocal(now.getTime()).slice(0, 10); // día local
                 start = todayStr;
                 end = todayStr;
             } else if (period === '7d') {
                 const d = new Date(now.getTime() - 7 * 86400000);
-                start = d.toISOString().slice(0, 10);
-                end = now.toISOString().slice(0, 10);
+                start = fmtLocal(d.getTime()).slice(0, 10); // día local
+                end = fmtLocal(now.getTime()).slice(0, 10); // día local
             } else if (period === '30d') {
                 const d = new Date(now.getTime() - 30 * 86400000);
-                start = d.toISOString().slice(0, 10);
-                end = now.toISOString().slice(0, 10);
+                start = fmtLocal(d.getTime()).slice(0, 10); // día local
+                end = fmtLocal(now.getTime()).slice(0, 10); // día local
             } else if (period === 'month') {
                 const y = now.getFullYear();
                 const m = String(now.getMonth() + 1).padStart(2, '0');
                 start = `${y}-${m}-01`;
-                end = now.toISOString().slice(0, 10);
+                end = fmtLocal(now.getTime()).slice(0, 10); // día local
             }
         }
 
@@ -7139,12 +8748,88 @@ app.get('/api/dashboard/stats', authenticate, (req, res) => {
         }
         const stockHealth = db.prepare(invStockQuery).get(...invStockParams);
 
+        // Modo almacén: el almacén no vende, traslada. Si el inventario seleccionado
+        // es de tipo 'warehouse', devolvemos estadísticas de traslados en vez de ventas.
+        let inventoryType = 'kiosk';
+        let warehouseStats = null;
+        let topTransferred = [];
+        let transfersTrend = [];
+        if (inventory && inventory !== 'all') {
+            const invRow = db.prepare('SELECT type FROM inventories WHERE id = ?').get(inventory);
+            inventoryType = invRow?.type || 'kiosk';
+        }
+        if (inventoryType === 'warehouse') {
+            const twParams = [];
+            let twWhereDate = '';
+            if (start && end) {
+                twWhereDate = 'AND t.created_at >= ? AND t.created_at <= ?';
+                twParams.push(`${start} 00:00:00`, `${end} 23:59:59`);
+            }
+            const tTotals = db.prepare(`
+                SELECT
+                    COUNT(*) as transfers_count,
+                    COALESCE(SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END), 0) as pending_count,
+                    COALESCE(SUM(CASE WHEN t.status = 'received' THEN 1 ELSE 0 END), 0) as received_count,
+                    COALESCE(SUM(CASE WHEN ti.quantity IS NOT NULL THEN ti.quantity ELSE 0 END), 0) as units_moved
+                FROM transfers t
+                LEFT JOIN transfer_items ti ON ti.transfer_id = t.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+            `).get(inventory, inventory, ...twParams);
+
+            const tValue = db.prepare(`
+                SELECT COALESCE(SUM(ti.quantity * COALESCE(p.cost_mx, 0)), 0) as transferred_cost
+                FROM transfer_items ti
+                JOIN transfers t ON ti.transfer_id = t.id
+                JOIN products p ON ti.product_id = p.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+            `).get(inventory, inventory, ...twParams);
+
+            topTransferred = db.prepare(`
+                SELECT p.id, p.name,
+                       SUM(ti.quantity) as qty_moved
+                FROM transfer_items ti
+                JOIN transfers t ON ti.transfer_id = t.id
+                JOIN products p ON ti.product_id = p.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+                GROUP BY p.id
+                ORDER BY qty_moved DESC
+                LIMIT 5
+            `).all(inventory, inventory, ...twParams);
+
+            transfersTrend = db.prepare(`
+                SELECT substr(t.created_at, 1, 10) as day,
+                       COUNT(DISTINCT t.id) as transfers,
+                       COALESCE(SUM(ti.quantity), 0) as units
+                FROM transfers t
+                LEFT JOIN transfer_items ti ON ti.transfer_id = t.id
+                WHERE (t.source_inventory = ? OR t.target_inventory = ?)
+                ${twWhereDate}
+                GROUP BY substr(t.created_at, 1, 10)
+                ORDER BY day ASC
+            `).all(inventory, inventory, ...twParams);
+
+            warehouseStats = {
+                transfersCount: tTotals?.transfers_count || 0,
+                pendingCount: tTotals?.pending_count || 0,
+                receivedCount: tTotals?.received_count || 0,
+                unitsMoved: tTotals?.units_moved || 0,
+                transferredCost: tValue?.transferred_cost || 0
+            };
+        }
+
         res.json({
             success: true,
             inventory: inventory || 'all',
             period: period || 'all',
             startDate: start || null,
             endDate: end || null,
+            inventoryType,
+            warehouseStats,
+            topTransferred,
+            transfersTrend,
             stats: {
                 totalSales: salesTotals.total_sales || 0,
                 salesCount: salesTotals.sales_count || 0,
@@ -7159,9 +8844,12 @@ app.get('/api/dashboard/stats', authenticate, (req, res) => {
                 inventoryValuation: stockHealth?.inventory_valuation || 0,
                 totalUnits: stockHealth?.total_units || 0,
                 totalCatalog: stockHealth?.total_catalog || 0,
-                outOfStock: stockHealth?.outOfStock || 0,
-                lowStock: stockHealth?.lowStock || 0,
-                optimalStock: stockHealth?.optimalStock || 0
+                // QA-18 (2026-12-01): los alias SQL son out_of_stock/low_stock/optimal_stock;
+                // leer stockHealth.outOfStock devolvia siempre 0 y el dashboard mostraba
+                // 0 agotados / 0 stock bajo con 934 productos agotados en la base.
+                outOfStock: stockHealth?.out_of_stock || 0,
+                lowStock: stockHealth?.low_stock || 0,
+                optimalStock: stockHealth?.optimal_stock || 0
             },
             topProducts,
             salesTrend
@@ -7200,11 +8888,100 @@ const nexusResponse = row => {
   };
 };
 const auditNexus = (nodeId, action, req, payload = {}) => db.prepare('INSERT INTO nexus_audit_log (node_id, action, actor_user_id, payload) VALUES (?, ?, ?, ?)').run(nodeId, action, req.user?.id || null, JSON.stringify(payload));
+// CICLO DE VIDA 2026-09-27 (ZAFAR): quita TODAS las conexiones nodales de un nodo,
+// en ambas direcciones: sus padres, sus hijos y las referencias en parent_ids/children JSON.
+const detachNexusNode = (nodeId) => {
+  db.prepare("UPDATE nexus_nodes SET parent_id = NULL, parent_ids = '[]', updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(nodeId);
+  db.prepare('UPDATE nexus_nodes SET parent_id = NULL, updated_at = CURRENT_TIMESTAMP WHERE parent_id = ?').run(nodeId);
+  for (const r of db.prepare('SELECT id, parent_ids FROM nexus_nodes WHERE parent_ids LIKE ?').all('%' + nodeId + '%')) {
+    try {
+      const arr = JSON.parse(r.parent_ids || '[]').filter(p => p !== nodeId);
+      db.prepare('UPDATE nexus_nodes SET parent_ids = ?, parent_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+        .run(JSON.stringify(arr), arr[0] || null, r.id);
+    } catch (_) {}
+  }
+  for (const r of db.prepare('SELECT id, children FROM nexus_nodes WHERE children LIKE ?').all('%' + nodeId + '%')) {
+    try {
+      const arr = JSON.parse(r.children || '[]').filter(c => c !== nodeId);
+      db.prepare('UPDATE nexus_nodes SET children = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(JSON.stringify(arr), r.id);
+    } catch (_) {}
+  }
+};
+// Un nodo de usuario desconectado de todo padre queda desautorizado (misma regla del PATCH).
+const deauthIfUserNodeOrphan = (nodeId) => {
+  const nd = db.prepare('SELECT id, type, metrics, parent_id, parent_ids FROM nexus_nodes WHERE id = ?').get(nodeId);
+  if (!nd || !['vendedor', 'administrador', 'dueño'].includes(nd.type)) return;
+  let parents = [];
+  try { parents = JSON.parse(nd.parent_ids || '[]'); } catch (_) {}
+  if (nd.parent_id) parents.push(nd.parent_id);
+  if (parents.length > 0) return;
+  let uId = null;
+  try { uId = JSON.parse(nd.metrics || '{}').userId; } catch (_) {}
+  if (!uId && nd.id.startsWith('nexus_user_')) uId = Number(nd.id.replace('nexus_user_', ''));
+  if (uId && uId !== 1) db.prepare('UPDATE users SET authorized_to_work = 0 WHERE id = ?').run(uId);
+};
 const syncNexusFromCRM = () => {
   const companyId = 'nexus_company_miss_chulerias';
-  const upsert = db.prepare(`INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y, archived_at)
-    VALUES (?, 1, ?, ?, 'online', ?, ?, ?, '[]', ?, ?, NULL)
-    ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, status=excluded.status, description=excluded.description, metrics=excluded.metrics, updated_at=CURRENT_TIMESTAMP`);
+  // CICLO DE VIDA 2026-09-27: el sync respeta los nodos eliminados (tombstones): no los resucita.
+  const nxDeletedIds = new Set(db.prepare('SELECT node_id FROM nexus_deleted_nodes').all().map(r => r.node_id));
+  // FIX NEXUS-DUP: consolidar nodos empresa por company_id antes de cada sync.
+  // Se archivan los alias; nunca se borran físicamente y esta operación es idempotente.
+  const companiesForNexus = db.prepare('SELECT id, name FROM companies WHERE archived_at IS NULL ORDER BY id').all();
+  const findCompanyNodes = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, is_manual DESC, id");
+  const archiveCompanyAlias = db.prepare("UPDATE nexus_nodes SET archived_at = datetime('now','localtime'), archived_by = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND archived_at IS NULL");
+  for (const company of companiesForNexus) {
+    const canonicalId = Number(company.id) === 1
+      ? companyId
+      : `nexus_company_${String(company.name || company.id).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || company.id}`;
+    const companyNodes = findCompanyNodes.all(company.id, canonicalId);
+    const keeper = companyNodes.find(node => node.id === canonicalId) || companyNodes[0];
+    let retainedId = canonicalId;
+    if (keeper && keeper.id !== canonicalId) {
+      const canonicalRow = db.prepare('SELECT archived_at FROM nexus_nodes WHERE id = ?').get(canonicalId);
+      if (!canonicalRow) {
+        db.prepare('UPDATE nexus_nodes SET id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(canonicalId, keeper.id);
+      } else {
+        retainedId = keeper.id;
+      }
+    }
+    for (const node of companyNodes) {
+      if (node.id !== retainedId && node.id !== canonicalId) archiveCompanyAlias.run(node.id);
+    }
+    const leftovers = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL AND id <> ?").all(company.id, retainedId);
+    for (const node of leftovers) {
+      archiveCompanyAlias.run(node.id);
+      auditNexus(node.id, 'archive_duplicate_fix', { user: null }, { companyId: company.id, retainedId });
+    }
+    const companyStats = db.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM inventories i WHERE i.company_id = ?) AS sedes,
+        (SELECT COUNT(DISTINCT u.id)
+           FROM users u
+           JOIN inventories i ON i.id = u.inventory_id
+          WHERE i.company_id = ? AND COALESCE(u.is_archived, 0) = 0) AS empleados,
+        (SELECT COALESCE(SUM(s.total), 0)
+           FROM sales s
+           JOIN inventories i ON i.id = s.inventory_id
+          WHERE i.company_id = ?) AS ingresos
+    `).get(company.id, company.id, company.id);
+    db.prepare("UPDATE nexus_nodes SET name = ?, metrics = ?, updated_at = CURRENT_TIMESTAMP WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL")
+      .run(company.name, JSON.stringify({
+        sedes: Number(companyStats?.sedes || 0),
+        empleados: Number(companyStats?.empleados || 0),
+        ingresos: Math.round(Number(companyStats?.ingresos || 0) * 100) / 100
+      }), company.id);
+  }
+  const upsert = db.prepare(`INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, parent_ids, children, position_x, position_y, archived_at, is_manual)
+      VALUES (?, ?, ?, ?, 'online', ?, ?, ?, ?, '[]', ?, ?, NULL, 0)
+      ON CONFLICT(id) DO UPDATE SET company_id=excluded.company_id, type=excluded.type, name=excluded.name, status=excluded.status, description=excluded.description, metrics=excluded.metrics, parent_id=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.parent_id ELSE excluded.parent_id END, parent_ids=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.parent_ids ELSE excluded.parent_ids END, position_x=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.position_x ELSE excluded.position_x END, position_y=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.position_y ELSE excluded.position_y END, updated_at=CURRENT_TIMESTAMP`);
+    // FIX NEXUS-HIERARCHY 2026-10-15: wrapper que mantiene parent_ids = [parentId] coherente.
+    // El front dibuja una línea por cada elemento de parent_ids; antes quedaban restos de la
+    // empresa en parent_ids de POS no manuales y dibujaba línea empresa->POS (violaba la regla).
+    const runUpsert = (id, company_id, type, name, description, metrics, parent_id, position_x, position_y) => {
+      const parentIds = parent_id ? [parent_id] : [];
+      return upsert.run(id, company_id, type, name, description || '', JSON.stringify(metrics || {}), parent_id, JSON.stringify(parentIds), position_x, position_y);
+    };
+  // FIX NEXUS-DUP 2026-09-27: un nodo creado a mano (is_manual=1) conserva el parent y la posicion que eligio el usuario; el sync lo actualiza en el lugar sin duplicarlo ni re-atarlo.
   const ids = [];
   
   // 1. Dueño (Cúspide, nivel 0) - Vinculado al usuario con rol 'owner' en la DB
@@ -7212,28 +8989,66 @@ const syncNexusFromCRM = () => {
   const ownerId = ownerUser ? `nexus_user_${ownerUser.id}` : 'nexus_owner_miss_chulerias';
   const ownerHasLoggedIn = ownerUser ? Boolean(ownerUser.first_login_at || ownerUser.last_login_at) : true;
   
-  upsert.run(
-    ownerId, 
-    'dueño', 
-    ownerUser ? (ownerUser.username || 'Dueño') : 'Dueño · Miss Chulerías', 
-    'Autoridad principal y dueño del negocio.', 
-    JSON.stringify({ 
-      userId: ownerUser ? ownerUser.id : null,
-      username: ownerUser ? ownerUser.username : 'Dueño',
-      role: 'Dueño',
-      empresas: 1,
-      hasLoggedIn: ownerHasLoggedIn,
-      authorized_to_work: ownerUser ? ownerUser.authorized_to_work : 1
-    }), 
-    null, 
-    380, 
-    30
-  ); 
+  runUpsert(
+      ownerId,
+      1,
+      'dueño',
+      ownerUser ? (ownerUser.username || 'Dueño') : 'Dueño · Miss Chulerías', 
+      'Autoridad principal y dueño del negocio.', 
+      { 
+        userId: ownerUser ? ownerUser.id : null,
+        username: ownerUser ? ownerUser.username : 'Dueño',
+        role: 'Dueño',
+        empresas: 1,
+        hasLoggedIn: ownerHasLoggedIn,
+        authorized_to_work: ownerUser ? ownerUser.authorized_to_work : 1
+      }, 
+      null, 
+      380, 
+      30
+    );
   ids.push(ownerId);
 
-  // 2. Empresa (Hija directa del Dueño)
-  upsert.run(companyId, 'empresa', 'Miss Chulerías', 'Empresa principal del CRM.', JSON.stringify({ sedes: 3 }), ownerId, 380, 230); 
-  ids.push(companyId);
+  // 2. Empresas: cada fila canónica de companies tiene su propio nodo Nexus.
+  // La empresa principal conserva su ID histórico; las demás usan el ID canónico
+  // ya resuelto por company_id para no crear alias ni cruces entre empresas.
+  const companyNodeIds = new Map();
+  const upsertCompanyNode = db.prepare(`INSERT INTO nexus_nodes
+    (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y, archived_at, is_manual)
+    VALUES (?, ?, 'empresa', ?, 'online', ?, ?, ?, '[]', ?, ?, NULL, 0)
+    ON CONFLICT(id) DO UPDATE SET company_id=excluded.company_id, type='empresa', name=excluded.name,
+      status='online', description=excluded.description, metrics=excluded.metrics,
+      parent_id=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.parent_id ELSE excluded.parent_id END,
+      position_x=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.position_x ELSE excluded.position_x END,
+      position_y=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.position_y ELSE excluded.position_y END,
+      archived_at=NULL, updated_at=CURRENT_TIMESTAMP`);
+  let companyIndex = 0;
+  for (const company of companiesForNexus) {
+    const canonicalId = Number(company.id) === 1
+      ? companyId
+      : `nexus_company_${String(company.name || company.id).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || company.id}`;
+    const activeCompanyNode = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, is_manual DESC, id LIMIT 1").get(company.id, canonicalId);
+    const nodeId = activeCompanyNode?.id || canonicalId;
+    const stats = db.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM inventories i WHERE i.company_id = ?) AS sedes,
+        (SELECT COUNT(DISTINCT u.id) FROM users u JOIN inventories i ON i.id = u.inventory_id WHERE i.company_id = ? AND COALESCE(u.is_archived, 0) = 0) AS empleados,
+        (SELECT COALESCE(SUM(s.total), 0) FROM sales s JOIN inventories i ON i.id = s.inventory_id WHERE i.company_id = ?) AS ingresos
+    `).get(company.id, company.id, company.id);
+    upsertCompanyNode.run(
+      nodeId, company.id, company.name,
+      Number(company.id) === 1 ? 'Empresa principal del CRM.' : 'Empresa operativa del CRM.',
+      JSON.stringify({
+        sedes: Number(stats?.sedes || 0),
+        empleados: Number(stats?.empleados || 0),
+        ingresos: Math.round(Number(stats?.ingresos || 0) * 100) / 100
+      }),
+      ownerId, 380 + companyIndex * 360, 230
+    );
+    companyNodeIds.set(Number(company.id), nodeId);
+    ids.push(nodeId);
+    companyIndex++;
+  }
 
   // Helper para calcular métricas financieras de inventario
   const calcMetrics = (invId) => {
@@ -7267,101 +9082,147 @@ const syncNexusFromCRM = () => {
     }
   };
 
-  // 3. Almacén Central (Hijo directo de Empresa)
-  const inventories = db.prepare('SELECT id, name, code, type FROM inventories ORDER BY id').all();
-  const warehouse = inventories.find(i => i.type === 'warehouse') || inventories.find(i => i.id === 'alm') || inventories[0];
-  const warehouseNodeId = warehouse ? `nexus_inventory_${warehouse.id}` : null;
+  // 3. Almacenes (Hijos directos de su Empresa) — TODOS los inventarios type='warehouse'.
+    const inventories = db.prepare('SELECT id, name, code, type, business, company_id FROM inventories ORDER BY id').all();
+    const inventoryCompanyId = (inv) => Number(inv.company_id || 1);
+    const companyNodeForInventory = (inv) => companyNodeIds.get(inventoryCompanyId(inv)) || companyId;
+    const warehouses = inventories.filter(i => i.type === 'warehouse');
+    const firstWarehouse = warehouses[0] || inventories.find(i => i.id === 'alm') || null;
+    const warehouseNodeId = firstWarehouse ? `nexus_inventory_${firstWarehouse.id}` : null;
 
-  if (warehouse) {
-    const metrics = calcMetrics(warehouse.id);
-    upsert.run(
-      warehouseNodeId,
-      'almacén',
-      warehouse.name,
-      `Almacén central (${warehouse.code || warehouse.id}). Suministro y stock central.`,
-      JSON.stringify(metrics),
-      companyId,
-      120,
-      450
-    );
-    ids.push(warehouseNodeId);
-  }
+    for (const wh of warehouses) {
+      const whId = `nexus_inventory_${wh.id}`;
+      if (nxDeletedIds.has(whId)) continue; // CICLO DE VIDA: eliminado por el usuario, no resucitar
+      const metrics = calcMetrics(wh.id);
+      runUpsert(
+              whId,
+              inventoryCompanyId(wh),
+              'almacén',
+              wh.name,
+              `Almacén (${wh.code || wh.id}). Suministro y stock central.`,
+              metrics,
+              companyNodeForInventory(wh),
+              120,
+              450
+            );
+      ids.push(whId);
+    }
 
   // 4. Administradores (Hijos de Empresa, nivel 2 lateral derecho)
   for (const user of db.prepare('SELECT id, username, email, role, is_banned, is_archived, authorized_to_work, first_login_at, last_login_at FROM users WHERE is_archived = 0 AND role IN (\'admin\', \'administrator\', \'administrador\') ORDER BY id').all()) {
     const id = `nexus_user_${user.id}`;
+    if (nxDeletedIds.has(id)) continue; // CICLO DE VIDA: eliminado por el usuario, no resucitar
     const hasLoggedIn = Boolean(user.first_login_at || user.last_login_at);
-    upsert.run(
-      id,
-      'administrador',
-      user.username || user.email || `Admin ${user.id}`,
-      'Gestión y administración operativa de la empresa.',
-      JSON.stringify({ 
-        userId: user.id, 
-        username: user.username, 
-        role: 'Administrador', 
-        acceso: 'Total',
-        hasLoggedIn,
-        authorized_to_work: user.authorized_to_work
-      }),
-      companyId,
-      640,
-      450
-    );
+    runUpsert(
+          id,
+          1,
+          'administrador',
+          user.username || user.email || `Admin ${user.id}`,
+          'Gestión y administración operativa de la empresa.',
+          { 
+            userId: user.id, 
+            username: user.username, 
+            role: 'Administrador', 
+            acceso: 'Total',
+            hasLoggedIn,
+            authorized_to_work: user.authorized_to_work
+          },
+          companyId,
+          640,
+          450
+        );
     ids.push(id);
   }
 
-  // 5. Puntos de Venta (MCH1, MCH2, etc.) - Hijos del Almacén Central (Nivel 3, Y=780)
-  let posIndex = 0;
-  const posNodeIds = [];
-  for (const inv of inventories) {
-    if (warehouse && inv.id === warehouse.id) continue;
-    const id = `nexus_inventory_${inv.id}`;
-    posNodeIds.push(id);
-    const metrics = calcMetrics(inv.id);
-    const posX = 80 + posIndex * 320;
-    upsert.run(
-      id,
-      'punto_de_venta',
-      inv.name,
-      `Punto de venta operativo (${inv.code || inv.id}).`,
-      JSON.stringify(metrics),
-      warehouseNodeId || companyId,
-      posX,
-      780
-    );
-    // Actualizar coordenadas fijas si ya existía en la DB
-    db.prepare('UPDATE nexus_nodes SET position_x = ?, position_y = ? WHERE id = ?').run(posX, 780, id);
-    ids.push(id);
-    posIndex++;
-  }
+  // 5. Puntos de Venta: se enlazan SOLO a un almacén de su misma empresa con el
+  //    MISMO `business` (MCH->ALMACÉN, M&R->MR ALMACÉN). Si NO hay coincidencia
+  //    inequívoca, el POS cuelga de su empresa (visible, esperando conexión MANUAL
+  //    por parte del usuario). NUNCA se auto-conecta al primer almacén ni a un
+  //    almacén de otra empresa: el enlace de quién abastece a quién lo decide el
+  //    dueño desde Nexus.
+    const warehouseNodeFor = (inv) => {
+          const sameCompanyWarehouses = warehouses.filter(w => inventoryCompanyId(w) === inventoryCompanyId(inv));
+          // FIX NEXUS-HIERARCHY 2026-10-15: usar el business CANÓNICO (mapa de sedes
+          // M&R) y no el valor de la columna, que la importación vieja dejaba en 'MCH'
+          // para las sedes M&R. Sin esto, los POS M&R no encontraban almacén M&R y
+          // quedaban colgando de la empresa (violando la jerarquía de Yoe).
+          const biz = businessOfInventory(inv.id);
+          // Enlace automático SOLO si hay UN almacén inequívoco de la misma empresa
+          // con el MISMO business. Si hay 0 o >1 candidatos, no auto-conecta: el POS
+          // cuelga de su empresa y el dueño resuelve la conexión a mano en Nexus.
+          const same = biz ? sameCompanyWarehouses.filter(w => businessOfInventory(w.id) === biz) : [];
+          return same.length === 1 ? `nexus_inventory_${same[0].id}` : null;
+        };
+    let posIndex = 0;
+    const posNodeIds = [];
+    for (const inv of inventories.filter(i => i.type !== 'warehouse')) {
+      const id = `nexus_inventory_${inv.id}`;
+      if (nxDeletedIds.has(id)) continue; // CICLO DE VIDA: eliminado por el usuario, no resucitar
+      posNodeIds.push(id);
+      const metrics = calcMetrics(inv.id);
+      const posX = 80 + posIndex * 320;
+      runUpsert(
+              id,
+              inventoryCompanyId(inv),
+              'punto_de_venta',
+              inv.name,
+              `Punto de venta operativo (${inv.code || inv.id}).`,
+              metrics,
+              warehouseNodeFor(inv),
+              posX,
+              780
+            );
+      // Actualizar coordenadas fijas si ya existía en la DB
+          db.prepare('UPDATE nexus_nodes SET position_x = ?, position_y = ? WHERE id = ? AND COALESCE(is_manual,0) <> 1').run(posX, 780, id); // FIX NEXUS-DUP 2026-09-27: no pisa posicion de nodo manual (COALESCE en el WHERE)
+          ids.push(id);
+          posIndex++;
+        }
+
+        // 5b. REPARACIÓN: nodos de almacenes mal tipados como punto_de_venta (bug histórico)
+        //     y/o con parent incorrecto — todo almacén cuelga DIRECTO de la empresa.
+        for (const wh of inventories.filter(i => i.type === 'warehouse')) {
+          const whId = `nexus_inventory_${wh.id}`;
+          if (nxDeletedIds.has(whId)) continue; // CICLO DE VIDA: eliminado por el usuario, no reparar
+          const node = db.prepare('SELECT id, type, parent_id, is_manual FROM nexus_nodes WHERE id = ?').get(whId);
+          // FIX NEXUS-DUP 2026-09-27: no re-atar ni re-tipificar un nodo creado a mano (Yoe lo conecta). Solo repara espejos del sistema.
+          if (node && node.is_manual !== 1) {
+            const expectedParentId = companyNodeForInventory(wh);
+            if (node.type !== 'almacén' || node.parent_id !== expectedParentId) {
+              db.prepare("UPDATE nexus_nodes SET company_id = ?, type = 'almacén', description = ?, parent_id = ? WHERE id = ?")
+                .run(inventoryCompanyId(wh), `Almacén (${wh.code || wh.id}). Suministro y stock central.`, expectedParentId, whId);
+              auditNexus(whId, 'retype_almacen_fix', { user: null }, { from: node.type, to: 'almacén', parent_to: expectedParentId });
+            }
+          }
+        }
 
   // 6. Vendedores (Nivel 4, Y=1100 para ubicarse debajo de los puntos de venta)
   const defaultSellerParent = posNodeIds[0] || warehouseNodeId || companyId;
   let sellerIndex = 0;
   for (const user of db.prepare('SELECT id, username, email, role, is_banned, is_archived, authorized_to_work, first_login_at, last_login_at FROM users WHERE is_archived = 0 AND role IN (\'seller\', \'vendedor\') ORDER BY id').all()) {
     const id = `nexus_user_${user.id}`;
+    if (nxDeletedIds.has(id)) continue; // CICLO DE VIDA: eliminado por el usuario, no resucitar
     const posX = 80 + sellerIndex * 300;
     const hasLoggedIn = Boolean(user.first_login_at || user.last_login_at);
-    upsert.run(
-      id,
-      'vendedor',
-      user.username || user.email || `Vendedor ${user.id}`,
-      'Vendedor en punto de venta.',
-      JSON.stringify({ 
-        userId: user.id, 
-        username: user.username, 
-        role: 'Vendedor', 
-        ventasHoy: 0,
-        hasLoggedIn,
-        authorized_to_work: user.authorized_to_work
-      }),
-      defaultSellerParent,
-      posX,
-      1100
-    );
+    runUpsert(
+          id,
+          1,
+          'vendedor',
+          user.username || user.email || `Vendedor ${user.id}`,
+          'Vendedor en punto de venta.',
+          { 
+            userId: user.id, 
+            username: user.username, 
+            role: 'Vendedor', 
+            ventasHoy: 0,
+            hasLoggedIn,
+            authorized_to_work: user.authorized_to_work
+          },
+          defaultSellerParent,
+          posX,
+          1100
+        );
     // Actualizar coordenadas fijas si ya existía en la DB
-    db.prepare('UPDATE nexus_nodes SET position_x = ?, position_y = ? WHERE id = ?').run(posX, 1100, id);
+    db.prepare('UPDATE nexus_nodes SET position_x = ?, position_y = ? WHERE id = ? AND COALESCE(is_manual,0) <> 1').run(posX, 1100, id); // FIX NEXUS-DUP 2026-09-27: no pisa posicion de nodo manual (COALESCE en el WHERE)
     ids.push(id);
     sellerIndex++;
   }
@@ -7389,8 +9250,30 @@ const syncNexusFromCRM = () => {
   const refreshNexusInventoryMetrics = (inventoryId) => {
     try {
       if (!inventoryId) return;
-      const inv = db.prepare('SELECT id, name, code, type FROM inventories WHERE id = ?').get(inventoryId);
+      const nxNodeId = `nexus_inventory_${inventoryId}`;
+      // CICLO DE VIDA 2026-09-27: un nodo eliminado no se resucita por un refresh de métricas.
+      if (db.prepare('SELECT 1 FROM nexus_deleted_nodes WHERE node_id = ?').get(nxNodeId)) return;
+      const inv = db.prepare('SELECT id, name, code, type, company_id FROM inventories WHERE id = ?').get(inventoryId);
       if (!inv) return;
+      const inventoryCompanyId = Number(inv.company_id || 1);
+      const companyNode = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL ORDER BY is_manual DESC, id LIMIT 1").get(inventoryCompanyId);
+      // Jerarquía canónica Nexus: el POS cuelga SOLO del almacén de su misma
+      // empresa con el MISMO business (MCH->ALMACÉN, M&R->MR ALMACÉN). Si no hay
+      // coincidencia, cuelga de su empresa (parent_id=companyNode) y el enlace
+      // con su almacén lo resuelve el dueño a mano. Nunca auto-conecta al primer
+      // almacén ni a un almacén de otra empresa.
+      // La empresa nunca es padre directo de un punto de venta. Si no existe un
+      // almacén inequívoco, el POS queda sin padre hasta que el dueño lo conecte.
+      let automaticParentId = inv.type === 'warehouse' ? (companyNode?.id || null) : null;
+      if (inv.type !== 'warehouse') {
+        const biz = (inv.business || '').trim();
+        // Misma regla inequívoca que syncNexusFromCRM: enlaza al almacén solo si
+        // existe UN único candidato de la misma empresa con el mismo business.
+        const sameWh = biz
+          ? db.prepare("SELECT id, business FROM inventories WHERE type = 'warehouse' AND company_id = ? AND TRIM(COALESCE(business, '')) = ? ORDER BY id").all(inventoryCompanyId, biz)
+          : [];
+        if (sameWh.length === 1) automaticParentId = `nexus_inventory_${sameWh[0].id}`;
+      }
       const row = db.prepare(`
         SELECT
           COALESCE(SUM(pi.quantity), 0) as stock_total,
@@ -7414,34 +9297,56 @@ const syncNexusFromCRM = () => {
         ventasHoy: Math.round((salesToday?.sales_today || 0) * 100) / 100
       };
       const nodeType = inv.type === 'warehouse' ? 'almacén' : 'punto_de_venta';
-      db.prepare('UPDATE nexus_nodes SET metrics = ?, status = ? WHERE id = ?').run(
-        JSON.stringify(metrics), 'online', `nexus_inventory_${inventoryId}`
-      );
-      // Si no existe el nodo (mapa aún sin sync), créalo sin posiciones para que aparezca
-      db.prepare(`INSERT OR REPLACE INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, position_x, position_y)
-        VALUES (?, 1, ?, ?, 'online', ?, ?, 'nexus_company_miss_chulerias', 200, 450)`).run(
-          `nexus_inventory_${inventoryId}`, nodeType, inv.name,
-          `Sede operativa (${inv.code || inv.id}).`, JSON.stringify(metrics)
-        );
+      const nxExisting = db.prepare('SELECT id, is_manual FROM nexus_nodes WHERE id = ?').get(nxNodeId);
+      if (nxExisting) {
+        // Actualiza el espejo con la empresa real del inventario. Si el usuario no
+        // personalizó su conexión, mantiene también el padre automático correcto.
+        if (nxExisting.is_manual) {
+          db.prepare('UPDATE nexus_nodes SET company_id = ?, name = ?, type = ?, metrics = ?, status = ? WHERE id = ?').run(
+            inventoryCompanyId, inv.name, nodeType, JSON.stringify(metrics), 'online', nxNodeId
+          );
+        } else {
+          db.prepare('UPDATE nexus_nodes SET company_id = ?, name = ?, type = ?, metrics = ?, status = ?, parent_id = ?, parent_ids = ? WHERE id = ?').run(
+            inventoryCompanyId, inv.name, nodeType, JSON.stringify(metrics), 'online', automaticParentId,
+            JSON.stringify(automaticParentId ? [automaticParentId] : []), nxNodeId
+          );
+        }
+      } else {
+        // El nodo nace como espejo de la misma fila de inventario y empresa.
+        db.prepare(`INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, parent_ids, position_x, position_y)
+          VALUES (?, ?, ?, ?, 'online', ?, ?, ?, ?, 200, 450)`).run(
+            nxNodeId, inventoryCompanyId, nodeType, inv.name,
+            `Sede operativa (${inv.code || inv.id}).`, JSON.stringify(metrics), automaticParentId,
+            JSON.stringify(automaticParentId ? [automaticParentId] : [])
+          );
+      }
     } catch (e) {
       console.warn('Advertencia al refrescar métricas Nexus:', e.message);
     }
   };
 app.get('/api/nexus/nodes', (req, res) => {
   try {
-    if (req.query.archived !== 'true') {
+    // FIX QA16 (2026-12-01): ?archived=1 devolvia en silencio la lista ACTIVA
+    // (se comparaba contra el literal 'true'). Se normaliza el flag.
+    const archived = ['true', '1', 'yes'].includes(String(req.query.archived || '').toLowerCase());
+    if (!archived) {
       // Sincronizar siempre para reflejar cambios reales de usuarios, logins y estados
       syncNexusFromCRM();
     }
-    const archived = req.query.archived === 'true';
-    const rows = db.prepare(`SELECT * FROM nexus_nodes WHERE company_id = ? AND ${archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL'} ORDER BY position_y, position_x, name`).all(Number(req.query.company_id || 1)); 
+    // Nexus es un mapa global de la organización: empresas e inventarios comparten
+    // las mismas filas canónicas que usa el selector lateral. company_id solo limita
+    // la vista cuando el cliente lo solicita explícitamente.
+    const companyFilter = req.query.company_id !== undefined && req.query.company_id !== '';
+    const rows = companyFilter
+      ? db.prepare(`SELECT * FROM nexus_nodes WHERE company_id = ? AND ${archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL'} ORDER BY position_y, position_x, name`).all(Number(req.query.company_id))
+      : db.prepare(`SELECT * FROM nexus_nodes WHERE ${archived ? 'archived_at IS NOT NULL' : 'archived_at IS NULL'} ORDER BY position_y, position_x, name`).all(); 
     res.json(rows.map(nexusResponse)); 
   } catch (e) { 
     logError('GET /api/nexus/nodes', e); 
     res.status(500).json({ error: e.message }); 
   }
 });
-app.post('/api/nexus/nodes', checkAdmin, (req, res) => {
+app.post('/api/nexus/nodes', checkNexusAdmin, (req, res) => {
   try {
     const b = req.body || {};
     if (!NEXUS_TYPES.has(b.type) || !String(b.name || '').trim()) {
@@ -7449,7 +9354,8 @@ app.post('/api/nexus/nodes', checkAdmin, (req, res) => {
     }
     const cleanName = String(b.name).trim();
     const cleanType = String(b.type).toLowerCase();
-    const id = b.id || `node_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let nodeId = b.id || `node_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    let bridgedInvId = null; // FIX NEXUS-DUP 2026-09-27: id del inventario creado por el puente
     
     // Si el nodo que se crea es de tipo humano (dueño, administrador, vendedor), crearlo/vincularlo en `users`
     let linkedUserId = null;
@@ -7466,26 +9372,85 @@ app.post('/api/nexus/nodes', checkAdmin, (req, res) => {
         const permsObj = getDefaultPermissionsForRole(userRole);
         const userInsert = db.prepare(`
           INSERT INTO users (username, email, pin, role, can_edit, is_verified, is_banned, authorized_to_work, permissions, created_at)
-          VALUES (?, ?, '1234', ?, ?, 1, 0, 1, ?, datetime('now'))
+          VALUES (?, ?, ?, ?, ?, 1, 0, 1, ?, datetime('now'))
         `).run(
           cleanName,
           cleanEmail,
+          genRandomPin(), // FIX F4-D7 (2026-09-26): nunca el PIN debil '1234'
           userRole,
           userRole === 'seller' ? 0 : 1,
           JSON.stringify(permsObj)
         );
         linkedUserId = userInsert.lastInsertRowid;
+        // FIX NEXUS-DUP 2026-09-27: el nodo adopta el id del espejo del sync (nexus_user_<id>)
+        // para no duplicarse cuando syncNexusFromCRM lo vea.
+        nodeId = `nexus_user_${linkedUserId}`;
       }
     }
 
     const metricsData = b.metrics || (linkedUserId ? { userId: linkedUserId, username: cleanName, role: cleanType } : {});
     
+    // PUENTE DETERMINISTA: resolver empresa real y reutilizar su nodo Nexus activo.
+    let effectiveCompanyId = Number(b.companyId || b.company_id || 1);
+    let existingCompanyNode = null;
+    if (cleanType === 'empresa') {
+        try {
+            const realCompany = ensureCompanyForNode({ type: 'empresa', name: cleanName });
+            if (realCompany) effectiveCompanyId = realCompany.id;
+            const canonicalId = effectiveCompanyId === 1
+              ? 'nexus_company_miss_chulerias'
+              : `nexus_company_${String(realCompany?.name || cleanName).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || effectiveCompanyId}`;
+            existingCompanyNode = db.prepare("SELECT * FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, is_manual DESC, id LIMIT 1").get(effectiveCompanyId, canonicalId) || null;
+            nodeId = existingCompanyNode?.id || canonicalId;
+        } catch (eBridge) { logError('POST /api/nexus/nodes company-bridge', eBridge); }
+    }
+    // Regla Yoe (14-sep) — BIDIRECCIONAL: nodo almacén/POS en Nexus → inventario real
+    // en la empresa dueña del nodo (para que aparezca en el selector lateral).
+    if (['almacén', 'punto_de_venta'].includes(cleanType) && !String(nodeId).startsWith('nexus_inventory_')) {
+        try {
+            const bridgeCompany = effectiveCompanyId || 1;
+            const rawSlug = cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                .replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'sede';
+            let bridgeInvId = rawSlug.substring(0, 24);
+            let bn = 2;
+            while (db.prepare('SELECT id FROM inventories WHERE id = ?').get(bridgeInvId)) {
+                bridgeInvId = `${rawSlug.substring(0, 20)}_${bn}`; bn++;
+            }
+            const bridgeCode = rawSlug.substring(0, 8).toUpperCase() || 'INV';
+            const bridgeType = cleanType === 'almacén' ? 'warehouse' : 'kiosk';
+            const compRow = db.prepare('SELECT is_default, name FROM companies WHERE id = ?').get(bridgeCompany);
+            const bridgeBusiness = (compRow && !compRow.is_default) ? normalizeBusinessCode(compRow.name) : 'MCH';
+            db.prepare(`INSERT INTO inventories (id, name, code, icon, color, type, company_id, business)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+                .run(bridgeInvId, cleanName, bridgeCode,
+                     bridgeType === 'warehouse' ? 'ph-warehouse' : 'ph-storefront',
+                     bridgeType === 'warehouse' ? '#58a6ff' : '#3fb950',
+                     bridgeType, bridgeCompany, bridgeBusiness);
+            bridgedInvId = bridgeInvId;
+        } catch (eInvBridge) { logError('POST /api/nexus/nodes inventory-bridge', eInvBridge); }
+    }
+    // FIX NEXUS-DUP 2026-09-27: si el puente creo inventario, el nodo adopta el id
+    // determinista nexus_inventory_<invId>. Asi syncNexusFromCRM hace upsert sobre
+    // esta misma fila en vez de crear un segundo nodo atado a la empresa.
+    // El nodo nace con el parent que eligio el usuario (null = suelto).
+    // El nodo de inventario debe pertenecer exactamente a la misma empresa que
+    // la fila canónica creada en inventories, no al valor predeterminado del lienzo.
+    if (bridgedInvId) {
+      nodeId = `nexus_inventory_${bridgedInvId}`;
+      const bridgedInventory = db.prepare('SELECT company_id FROM inventories WHERE id = ?').get(bridgedInvId);
+      if (bridgedInventory?.company_id) effectiveCompanyId = Number(bridgedInventory.company_id);
+    }
+    
+    if (cleanType === 'empresa' && existingCompanyNode) {
+      auditNexus(nodeId, 'reuse_company_node', req, { requestedName: cleanName, companyId: effectiveCompanyId });
+      return res.status(200).json(nexusResponse(existingCompanyNode));
+    }
     db.prepare(`
-      INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y, is_manual)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
     `).run(
-      id,
-      Number(b.companyId || b.company_id || 1),
+      nodeId,
+      effectiveCompanyId,
       cleanType,
       cleanName,
       b.status || 'online',
@@ -7496,15 +9461,20 @@ app.post('/api/nexus/nodes', checkAdmin, (req, res) => {
       Number(b.position?.x ?? b.position_x ?? 100),
       Number(b.position?.y ?? b.position_y ?? 100)
     );
-    auditNexus(id, 'create', req, b);
-    res.status(201).json(nexusResponse(db.prepare('SELECT * FROM nexus_nodes WHERE id = ?').get(id)));
+    auditNexus(nodeId, 'create', req, b);
+    res.status(201).json(nexusResponse(db.prepare('SELECT * FROM nexus_nodes WHERE id = ?').get(nodeId)));
   } catch (e) {
     logError('POST /api/nexus/nodes', e);
     res.status(500).json({ error: e.message });
   }
 });
-app.patch('/api/nexus/nodes/:id', checkAdmin, (req, res) => { 
+app.patch('/api/nexus/nodes/:id', checkNexusAdmin, (req, res) => {
   try { 
+    // FIX QA16 (2026-12-01): PATCH a un id inexistente reventaba con 500
+    // ("Cannot read properties of undefined (reading 'parent_id')"). Ahora 404.
+    if (!db.prepare('SELECT 1 FROM nexus_nodes WHERE id = ?').get(req.params.id)) {
+      return res.status(404).json({ error: 'Nodo no encontrado.' });
+    }
     const b = req.body || {}; 
     const fields = []; 
     const vals = []; 
@@ -7521,6 +9491,12 @@ app.patch('/api/nexus/nodes/:id', checkAdmin, (req, res) => {
         fields.push('parent_id = ?');
         vals.push(b.parentIds.length > 0 ? b.parentIds[0] : null);
       }
+    }
+    // Una conexión modificada explícitamente desde Nexus pasa a ser manual.
+    // Así syncNexusFromCRM actualiza métricas/nombres, pero no vuelve a imponer
+    // el padre automático y deshace una desconexión confirmada por el usuario.
+    if (b.parentId !== undefined || b.parentIds !== undefined) {
+      fields.push('is_manual = 1');
     }
 
     // Si es un nodo de usuario (vendedor/admin) y se desconecta de todo padre -> desautorizar
@@ -7563,14 +9539,33 @@ app.patch('/api/nexus/nodes/:id', checkAdmin, (req, res) => {
     res.status(500).json({ error: e.message }); 
   } 
 });
-app.post('/api/nexus/nodes/:id/archive', checkAdmin, (req, res) => {
+app.post('/api/nexus/nodes/:id/archive', checkNexusAdmin, (req, res) => {
   try {
     const nodeId = req.params.id;
+    // FIX QA16 (2026-12-01): archivar un id inexistente respondia 200 y escribia un
+    // asiento en nexus_audit_log para un nodo que no existe.
+    const nodePre = db.prepare('SELECT id, type, company_id FROM nexus_nodes WHERE id = ?').get(nodeId);
+    if (!nodePre) {
+      return res.status(404).json({ error: 'Nodo no encontrado.' });
+    }
+    // FIX QA16 (2026-12-01): companies.is_default vale 0 en la DB real, asi que el guard
+    // "AND is_default = 0" no protegia la empresa principal. Se blinda por id/company_id.
+    if (['empresa', 'company'].includes(nodePre.type) && (Number(nodePre.company_id) === 1 || nodeId === 'nexus_company_miss_chulerias')) {
+      return res.status(400).json({ error: 'La empresa principal no se puede archivar.' });
+    }
     db.prepare('UPDATE nexus_nodes SET archived_at = CURRENT_TIMESTAMP, archived_by = ? WHERE id = ?').run(req.user.id, nodeId);
     auditNexus(nodeId, 'archive', req);
-    
+
+    const node = db.prepare('SELECT id, type, name, metrics, company_id FROM nexus_nodes WHERE id = ?').get(nodeId);
+
+    // Regla Yoe (14-sep): archivar nodo EMPRESA → la empresa desaparece del selector lateral
+    // (soft-delete en companies) y todo lo de abajo queda inaccesible fuera del Nexus.
+    if (node && ['empresa', 'company'].includes(node.type)) {
+      const cId = node.company_id || (node.id.startsWith('nexus_company_') ? 1 : null);
+      if (cId) db.prepare("UPDATE companies SET archived_at = CURRENT_TIMESTAMP WHERE id = ? AND is_default = 0").run(cId);
+    }
+
     // Si es un nodo de usuario, desactivar autorización para trabajar en la tabla users
-    const node = db.prepare('SELECT id, type, name, metrics FROM nexus_nodes WHERE id = ?').get(nodeId);
     if (node && ['dueño', 'administrador', 'vendedor'].includes(node.type)) {
       let uId = null;
       try {
@@ -7593,14 +9588,25 @@ app.post('/api/nexus/nodes/:id/archive', checkAdmin, (req, res) => {
   }
 });
 
-app.post('/api/nexus/nodes/:id/restore', checkAdmin, (req, res) => {
+app.post('/api/nexus/nodes/:id/restore', checkNexusAdmin, (req, res) => {
   try {
     const nodeId = req.params.id;
+    // FIX QA16 (2026-12-01): restaurar un id inexistente respondia 200 y auditaba en falso.
+    if (!db.prepare('SELECT 1 FROM nexus_nodes WHERE id = ?').get(nodeId)) {
+      return res.status(404).json({ error: 'Nodo no encontrado.' });
+    }
     db.prepare('UPDATE nexus_nodes SET archived_at = NULL, archived_by = NULL WHERE id = ?').run(nodeId);
     auditNexus(nodeId, 'restore', req);
-    
+
+    const node = db.prepare('SELECT id, type, name, metrics, company_id FROM nexus_nodes WHERE id = ?').get(nodeId);
+
+    // Regla Yoe (14-sep): restaurar nodo EMPRESA → la empresa vuelve al selector lateral.
+    if (node && ['empresa', 'company'].includes(node.type)) {
+      const cId = node.company_id || (node.id.startsWith('nexus_company_') ? 1 : null);
+      if (cId) db.prepare("UPDATE companies SET archived_at = NULL WHERE id = ?").run(cId);
+    }
+
     // Si es un nodo de usuario, reactivar autorización en users
-    const node = db.prepare('SELECT id, type, name, metrics FROM nexus_nodes WHERE id = ?').get(nodeId);
     if (node && ['dueño', 'administrador', 'vendedor'].includes(node.type)) {
       let uId = null;
       try {
@@ -7623,15 +9629,52 @@ app.post('/api/nexus/nodes/:id/restore', checkAdmin, (req, res) => {
   }
 });
 
-app.delete('/api/nexus/nodes/:id', checkAdmin, (req, res) => {
+// FASE 4 (2026-09-26): el borrado permanente de nodos Nexus queda reservado al dueño.
+// Desviación documentada del modelo: el modelo de roles reserva el borrado al
+// superadmin, pero ese rol NO existe en el código (verificado fases 3b/3c);
+// checkAdmin lo permitía a admin/owner. Restricción mínima segura: solo owner.
+function checkNexusAdmin(req, res, next) { // VIEW-AS: function declaration (hoisted) - las rutas /api/nexus se registran antes en el archivo
+    const rr = req.user.real_role || normalizeRoleId(req.user.role);
+    if (rr !== 'admin' && rr !== 'owner' && req.user.email !== ADMIN_EMAIL) {
+        return res.status(403).json({ error: 'Requiere permisos de administrador.' });
+    }
+    next();
+}
+const checkNexusDelete = (req, res, next) => {
+    // VIEW-AS: usa el rol REAL, no el efectivo.
+    const rr = req.user.real_role || normalizeRoleId(req.user.role);
+    if (rr !== 'owner' && req.user.email !== ADMIN_EMAIL) {
+        return res.status(403).json({ error: 'Solo el dueño puede eliminar nodos del Nexus.' });
+    }
+    next();
+};
+app.delete('/api/nexus/nodes/:id', checkNexusDelete, (req, res) => {
   try {
     const nodeId = req.params.id;
-    const node = db.prepare('SELECT id, type, name, metrics FROM nexus_nodes WHERE id = ?').get(nodeId);
-    
+    const node = db.prepare('SELECT * FROM nexus_nodes WHERE id = ?').get(nodeId);
+    if (!node) return res.status(404).json({ error: 'Nodo no encontrado.' });
+    // CICLO DE VIDA 2026-09-27: la eliminación definitiva solo procede desde el archivador.
+    if (!node.archived_at) {
+      return res.status(409).json({ error: 'El nodo debe archivarse antes de eliminarse definitivamente.' });
+    }
+    // Snapshot completo a la lista interna (registro histórico recuperable).
+    db.prepare(`INSERT OR REPLACE INTO nexus_deleted_nodes (node_id, node_type, label, snapshot_json, deleted_by, previous_state)
+      VALUES (?, ?, ?, ?, ?, 'archived')`).run(
+        nodeId, node.type, node.name, JSON.stringify(node), req.user?.id || null
+      );
+    detachNexusNode(nodeId);
     db.prepare('DELETE FROM nexus_nodes WHERE id = ?').run(nodeId);
-    db.prepare('UPDATE nexus_nodes SET parent_id = NULL WHERE parent_id = ?').run(nodeId);
-    auditNexus(nodeId, 'delete_permanent', req);
-    
+    auditNexus(nodeId, 'delete_permanent', req, { tombstone: true });
+
+    // Regla Yoe (14-sep): eliminar nodo EMPRESA definitivamente → borrar la empresa
+    // (nunca la default Miss Chulerías). Sus inventarios quedan sueltos, no accesibles.
+    if (node && ['empresa', 'company'].includes(node.type)) {
+      const cId = node.company_id || (node.id.startsWith('nexus_company_') ? 1 : null);
+      // FIX QA16 (2026-12-01): soft-delete (archived_at) en vez de DELETE duro, para que la
+      // papelera del Nexus pueda devolver la empresa junto con su nodo.
+      if (cId) db.prepare("UPDATE companies SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP) WHERE id = ? AND id <> 1 AND COALESCE(is_default, 0) = 0").run(cId);
+    }
+
     // Si era un nodo de usuario (no admin principal id 1), eliminarlo de users
     if (node && ['dueño', 'administrador', 'vendedor'].includes(node.type)) {
       let uId = null;
@@ -7642,15 +9685,90 @@ app.delete('/api/nexus/nodes/:id', checkAdmin, (req, res) => {
       if (!uId && nodeId.startsWith('nexus_user_')) {
         uId = Number(nodeId.replace('nexus_user_', ''));
       }
+      // FIX QA16 (2026-12-01): antes se hacia DELETE duro del usuario y la papelera no podia
+      // devolverlo. Ahora se archiva la cuenta (login ya rechaza is_archived=1 + sesion anulada)
+      // y restaurar desde la papelera la reactiva.
       if (uId && uId !== 1) {
-        db.prepare('DELETE FROM users WHERE id = ?').run(uId);
+        db.prepare('UPDATE users SET is_archived = 1, authorized_to_work = 0, session_token = NULL WHERE id = ?').run(uId);
       } else if (node.name && node.name.toLowerCase() !== 'admin') {
-        db.prepare('DELETE FROM users WHERE LOWER(username) = ? AND id != 1').run(node.name.toLowerCase());
+        db.prepare('UPDATE users SET is_archived = 1, authorized_to_work = 0, session_token = NULL WHERE LOWER(username) = ? AND id != 1').run(node.name.toLowerCase());
       }
     }
 
     res.json({ success: true });
   } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// CICLO DE VIDA NEXUS 2026-09-27: ZAFAR — quita todas las conexiones nodales del nodo.
+app.post('/api/nexus/nodes/:id/detach', checkNexusAdmin, (req, res) => {
+  try {
+    const nodeId = req.params.id;
+    const node = db.prepare('SELECT id FROM nexus_nodes WHERE id = ?').get(nodeId);
+    if (!node) return res.status(404).json({ error: 'Nodo no encontrado.' });
+    detachNexusNode(nodeId);
+    deauthIfUserNodeOrphan(nodeId);
+    auditNexus(nodeId, 'detach', req);
+    res.json(nexusResponse(db.prepare('SELECT * FROM nexus_nodes WHERE id = ?').get(nodeId)));
+  } catch (e) {
+    logError('POST /api/nexus/nodes/:id/detach', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// CICLO DE VIDA NEXUS 2026-09-27: lista interna de nodos eliminados (solo dueño).
+// No se muestra en la UI normal; es el registro histórico recuperable.
+app.get('/api/nexus/deleted-nodes', checkNexusDelete, (req, res) => {
+  try {
+    const rows = db.prepare('SELECT node_id, node_type, label, deleted_at, deleted_by, previous_state, snapshot_json FROM nexus_deleted_nodes ORDER BY deleted_at DESC').all();
+    res.json(rows);
+  } catch (e) {
+    logError('GET /api/nexus/deleted-nodes', e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// CICLO DE VIDA NEXUS 2026-09-27: restaurar un eliminado (lo saca de la lista;
+// si es de tipo sincronizado, el próximo sync lo regenerará).
+app.post('/api/nexus/deleted-nodes/:id/restore', checkNexusDelete, (req, res) => {
+  try {
+    const nodeId = req.params.id;
+    const row = db.prepare('SELECT * FROM nexus_deleted_nodes WHERE node_id = ?').get(nodeId);
+    if (!row) return res.status(404).json({ error: 'No está en la lista de eliminados.' });
+    // FIX QA16 (2026-12-01): restaurar solo borraba el tombstone y respondia success:true sin
+    // devolver nada (el nodo y el usuario ya estaban borrados en duro). Ahora se reinserta el
+    // nodo desde snapshot_json y se reactiva la cuenta/empresa asociada.
+    let snapshot = null;
+    try { snapshot = row.snapshot_json ? JSON.parse(row.snapshot_json) : null; } catch (_) {}
+    let restored = false;
+    if (snapshot && snapshot.id && !db.prepare('SELECT 1 FROM nexus_nodes WHERE id = ?').get(nodeId)) {
+      db.prepare(`INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, parent_ids, children, position_x, position_y, archived_at, archived_by, is_manual)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`).run(
+          snapshot.id, snapshot.company_id ?? 1, snapshot.type, snapshot.name, snapshot.status || 'online',
+          snapshot.description || '', snapshot.metrics || '{}', snapshot.parent_id ?? null,
+          snapshot.parent_ids || '[]', snapshot.children || '[]',
+          snapshot.position_x ?? 100, snapshot.position_y ?? 100, snapshot.is_manual ?? 1
+        );
+      restored = true;
+    }
+    if (snapshot && ['empresa', 'company'].includes(snapshot.type)) {
+      const cId = snapshot.company_id || null;
+      if (cId) db.prepare('UPDATE companies SET archived_at = NULL WHERE id = ? AND id <> 1').run(cId);
+    }
+    if (snapshot && ['dueño', 'administrador', 'vendedor'].includes(snapshot.type)) {
+      let uId = null;
+      try { uId = JSON.parse(snapshot.metrics || '{}').userId; } catch (_) {}
+      if (!uId && String(nodeId).startsWith('nexus_user_')) uId = Number(String(nodeId).replace('nexus_user_', ''));
+      if (uId && uId !== 1) {
+        db.prepare('UPDATE users SET is_archived = 0, authorized_to_work = 1, is_banned = 0 WHERE id = ?').run(uId);
+      }
+    }
+    db.prepare('DELETE FROM nexus_deleted_nodes WHERE node_id = ?').run(nodeId);
+    auditNexus(nodeId, 'undelete', req, { via: 'deleted_nodes_restore', restored });
+    res.json({ success: true, restored });
+  } catch (e) {
+    logError('POST /api/nexus/deleted-nodes/:id/restore', e);
     res.status(500).json({ error: e.message });
   }
 });
@@ -7720,15 +9838,32 @@ const getDefaultPermissionsForRole = (role) => {
 
 // --- USERS MANAGEMENT ENDPOINTS ---
 
+// FIX F4-D7 (2026-09-26): PINs debiles prohibidos al crear o cambiar PIN de usuario.
+function isWeakPin(p) {
+  const s = String(p == null ? '' : p).trim();
+  if (s.length < 4) return true;
+  if (s === '1234') return true;
+  if (/^(\d)\1+$/.test(s)) return true; // 0000, 1111, ...
+  return false;
+}
+
+// FIX F4-D7 (2026-09-26): genera un PIN aleatorio de 4 digitos (nunca debil).
+function genRandomPin() {
+  let p = String(Math.floor(1000 + Math.random() * 9000));
+  if (isWeakPin(p)) p = '4321';
+  return p;
+}
+
 // GET /api/users - List all users with their permissions and status
-app.get('/api/users', authenticate, (req, res) => {
+app.get('/api/users', authenticate, requireAdmin, (req, res) => { // FIX E2: antes solo authenticate
   try {
     const isOwner = req.user.role === 'owner';
     const showArchived = req.query.archived === 'true' || req.query.archived === '1';
+    // FIX E2 (2026-09-20): SELECT sin pin ni last_ip
     let query = `
-      SELECT id, username, email, pin, role, can_edit, is_banned, is_verified, 
+      SELECT id, username, email, role, can_edit, is_banned, is_verified,
              authorized_to_work, is_archived, first_login_at, last_login_at,
-             two_factor_enabled, permissions, created_at, last_ip,
+              two_factor_enabled, permissions, created_at,
              avatar_url, dni_number, dni_front, dni_back, phone, address
       FROM users
     `;
@@ -7761,7 +9896,6 @@ app.get('/api/users', authenticate, (req, res) => {
       const isLoggedBefore = Boolean(u.first_login_at || u.last_login_at);
       return {
         ...u,
-        pin: u.pin ? '••••' : '',
         authorized_to_work: u.authorized_to_work !== 0,
         is_archived: u.is_archived === 1,
         is_logged_before: isLoggedBefore,
@@ -7778,10 +9912,11 @@ app.get('/api/users', authenticate, (req, res) => {
 });
 
 // GET /api/users/:id - Get single user details
-app.get('/api/users/:id', authenticate, (req, res) => {
+app.get('/api/users/:id', authenticate, requireAdmin, (req, res) => { // FIX E2
   try {
+    // FIX F4-D5 (2026-09-26): el PIN nunca se expone en respuestas JSON.
     const user = db.prepare(`
-      SELECT id, username, email, pin, role, can_edit, is_banned, is_verified, 
+      SELECT id, username, email, role, can_edit, is_banned, is_verified, 
              authorized_to_work, two_factor_enabled, permissions, created_at, last_ip,
              avatar_url, dni_number, dni_front, dni_back, phone, address
       FROM users 
@@ -7797,7 +9932,6 @@ app.get('/api/users/:id', authenticate, (req, res) => {
 
     res.json({
       ...user,
-      pin: user.pin ? '••••' : '',
       authorized_to_work: user.authorized_to_work !== 0,
       is_banned: user.is_banned === 1,
       permissions: { ...getDefaultPermissionsForRole(user.role), ...parsedPerms }
@@ -7811,7 +9945,7 @@ app.get('/api/users/:id', authenticate, (req, res) => {
 // POST /api/users - Create a new user and sync with Nexus node if seller/admin
 app.post('/api/users', checkAdmin, (req, res) => {
   try {
-    const { username, email, pin, role, authorized_to_work, two_factor_enabled, permissions, dni_number, phone, address, dni_front, dni_back, avatar_url } = req.body || {};
+    const { username, email, pin, role, authorized_to_work, two_factor_enabled, permissions, dni_number, phone, address, dni_front, dni_back, avatar_url, inventory_id } = req.body || {};
     if (!username || !String(username).trim()) {
       return res.status(400).json({ error: 'El nombre de usuario es requerido.' });
     }
@@ -7823,6 +9957,22 @@ app.post('/api/users', checkAdmin, (req, res) => {
       : ['admin', 'administrador'].includes(String(role).toLowerCase()) 
         ? 'admin' 
         : 'seller';
+
+    // FIX F4-D1 (2026-09-26): un admin solo puede crear vendedores; solo el dueño
+    // (o ADMIN_EMAIL) puede crear administradores o dueños.
+    const creatorIsOwner = req.user && (req.user.role === 'owner' || req.user.email === ADMIN_EMAIL);
+    if (!creatorIsOwner && (cleanRole === 'admin' || cleanRole === 'owner')) {
+      return res.status(403).json({ error: 'No tienes permiso para crear usuarios con ese rol. Solo el Dueño puede crear administradores.' });
+    }
+
+    // Regla del negocio: toda persona se registra con su carnet de identidad y su foto.
+    const hasCarnetPhoto = (v) => typeof v === 'string' && v.trim().length > 0 && !/^null$/i.test(v.trim());
+    if (!hasCarnetPhoto(dni_front)) {
+      return res.status(400).json({ error: 'La foto del carnet de identidad es obligatoria para registrar a la persona.' });
+    }
+    if (!dni_number || !String(dni_number).trim()) {
+      return res.status(400).json({ error: 'El número de carnet de identidad es obligatorio.' });
+    }
 
     // Verificar si ya existe un usuario con ese nombre o email (incluyendo archivados)
     const existing = db.prepare('SELECT id, is_archived, username, email FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?').get(cleanUsername.toLowerCase(), cleanEmail.toLowerCase());
@@ -7837,17 +9987,38 @@ app.post('/api/users', checkAdmin, (req, res) => {
       return res.status(400).json({ error: 'Ya existe un usuario con ese nombre o email.' });
     }
 
+    // FIX F4-D7 (2026-09-26): el PIN inicial es obligatorio y nunca el débil '1234'.
+    const cleanPin = (pin === undefined || pin === null) ? '' : String(pin).trim();
+    if (!cleanPin) {
+      return res.status(400).json({ error: 'Debes asignar un PIN inicial al usuario.' });
+    }
+    if (isWeakPin(cleanPin)) {
+      return res.status(400).json({ error: 'El PIN es demasiado débil. Elegí uno distinto de 1234.' });
+    }
+
     const permsObj = permissions || getDefaultPermissionsForRole(cleanRole);
     const authToWork = authorized_to_work === false ? 0 : 1;
     const twoFactorVal = two_factor_enabled ? 1 : 0;
 
+    // FIX 2026-11-30: asignar un inventory_id REAL al crear el usuario.
+    // Antes se omitía y la tabla aplicaba el DEFAULT 'alm' (ID inexistente:
+    // el almacén real es 'almacen'), dejando al usuario huérfano y sus gastos
+    // fuera de los informes por negocio.
+    let newUserInventory = inventory_id || '';
+    if (!newUserInventory) {
+      try {
+        const wh = db.prepare("SELECT id FROM inventories WHERE type = 'warehouse' ORDER BY CASE business WHEN 'MCH' THEN 0 ELSE 1 END, id LIMIT 1").get();
+        newUserInventory = wh ? wh.id : '';
+      } catch (_) { newUserInventory = ''; }
+    }
+
     const info = db.prepare(`
-      INSERT INTO users (username, email, pin, role, can_edit, is_verified, is_banned, is_archived, authorized_to_work, two_factor_enabled, permissions, dni_number, phone, address, dni_front, dni_back, avatar_url, first_login_at, last_login_at, created_at) 
-      VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
+      INSERT INTO users (username, email, pin, role, can_edit, is_verified, is_banned, is_archived, authorized_to_work, two_factor_enabled, permissions, dni_number, phone, address, dni_front, dni_back, avatar_url, inventory_id, first_login_at, last_login_at, created_at) 
+      VALUES (?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, datetime('now'))
     `).run(
       cleanUsername, 
       cleanEmail, 
-      pin ? String(pin).trim() : '1234', 
+      cleanPin, 
       cleanRole, 
       cleanRole === 'admin' || cleanRole === 'owner' ? 1 : 0, 
       authToWork,
@@ -7858,7 +10029,8 @@ app.post('/api/users', checkAdmin, (req, res) => {
       address || null,
       dni_front || null,
       dni_back || null,
-      avatar_url || null
+      avatar_url || null,
+      newUserInventory || null
     );
 
     const newUserId = info.lastInsertRowid;
@@ -7919,6 +10091,12 @@ app.patch('/api/users/:id', checkAdmin, (req, res) => {
     const fields = [];
     const vals = [];
 
+    // Regla del negocio: el carnet con foto no se puede borrar ni quedar vacío.
+    const hasCarnetPhotoPatch = (v) => typeof v === 'string' && v.trim().length > 0 && !/^null$/i.test(v.trim());
+    if (b.dni_front !== undefined && !hasCarnetPhotoPatch(b.dni_front) && hasCarnetPhotoPatch(existing.dni_front)) {
+      return res.status(400).json({ error: 'No se puede borrar la foto del carnet de identidad.' });
+    }
+
     if (b.username !== undefined && String(b.username).trim()) {
       fields.push('username = ?');
       vals.push(String(b.username).trim());
@@ -7928,6 +10106,10 @@ app.patch('/api/users/:id', checkAdmin, (req, res) => {
       vals.push(String(b.email).trim());
     }
     if (b.pin !== undefined && String(b.pin).trim()) {
+      // FIX F4-D7 (2026-09-26): no permitir resetear a un PIN débil.
+      if (isWeakPin(b.pin)) {
+        return res.status(400).json({ error: 'El PIN es demasiado débil. Elegí uno distinto de 1234.' });
+      }
       fields.push('pin = ?');
       vals.push(String(b.pin).trim());
     }
@@ -7937,6 +10119,11 @@ app.patch('/api/users/:id', checkAdmin, (req, res) => {
         : ['admin', 'administrador'].includes(String(b.role).toLowerCase()) 
           ? 'admin' 
           : 'seller';
+      // FIX F4-D1 (2026-09-26): un admin no puede promover a nadie a admin/owner.
+      const editorIsOwner = req.user && (req.user.role === 'owner' || req.user.email === ADMIN_EMAIL);
+      if (!editorIsOwner && (cleanRole === 'admin' || cleanRole === 'owner')) {
+        return res.status(403).json({ error: 'No tienes permiso para asignar ese rol. Solo el Dueño puede crear administradores.' });
+      }
       fields.push('role = ?');
       vals.push(cleanRole);
       fields.push('can_edit = ?');
@@ -8023,7 +10210,7 @@ app.patch('/api/users/:id', checkAdmin, (req, res) => {
       db.prepare(`
         INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, position_x, position_y)
         VALUES (?, 1, ?, ?, ?, ?, ?, ?, 120, 920)
-        ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, status=excluded.status, description=excluded.description, metrics=excluded.metrics, parent_id=excluded.parent_id, updated_at=CURRENT_TIMESTAMP
+        ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, status=excluded.status, description=excluded.description, metrics=excluded.metrics, parent_id=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.parent_id ELSE excluded.parent_id END, position_x=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.position_x ELSE excluded.position_x END, position_y=CASE WHEN nexus_nodes.is_manual=1 THEN nexus_nodes.position_y ELSE excluded.position_y END, updated_at=CURRENT_TIMESTAMP
       `).run(
         nexusId, nodeType, newName, nodeStatus,
         finalRole === 'owner' ? 'Autoridad principal y dueño del negocio.' : (finalRole === 'admin' ? 'Administrador de sistema.' : 'Vendedor de punto de venta.'),
@@ -8043,9 +10230,11 @@ app.patch('/api/users/:id', checkAdmin, (req, res) => {
       parsedPerms = JSON.parse(updated.permissions || '{}');
     } catch (_) {}
 
+    const { pin: _pin, otp_code: _otp, otp_expires: _otpe, session_token: _st, trusted_devices: _td, last_ip: _lip, ...safeUser } = updated;
+    // FIX BUG-03 2026-09-26: no exponer session_token/otp/trusted_devices/last_ip en la respuesta
     res.json({
-      ...updated,
-      pin: updated.pin ? '••••' : '',
+      ...safeUser,
+      pin: _pin ? '****' : '',
       authorized_to_work: updated.authorized_to_work !== 0,
       is_banned: updated.is_banned === 1,
       permissions: { ...getDefaultPermissionsForRole(updated.role), ...parsedPerms }
@@ -8165,6 +10354,16 @@ app.patch('/api/users/profile/me', authenticate, (req, res) => {
             vals.push(avatar_url);
         }
         if (pin !== undefined && String(pin).trim()) {
+            // FIX F4-D8 (2026-09-26): cambiar el PIN propio exige verificar el PIN actual.
+            const currentPin = String((req.body || {}).current_pin || '').trim();
+            const stored = db.prepare('SELECT pin FROM users WHERE id = ?').get(userId);
+            if (!currentPin || !stored || currentPin !== String(stored.pin || '').trim()) {
+                return res.status(401).json({ error: 'Para cambiar tu PIN debes ingresar tu PIN actual.' });
+            }
+            // FIX F4-D7 (2026-09-26): el nuevo PIN no puede ser débil.
+            if (isWeakPin(pin)) {
+                return res.status(400).json({ error: 'El PIN es demasiado débil. Elegí uno distinto de 1234.' });
+            }
             fields.push('pin = ?');
             vals.push(String(pin).trim());
         }
@@ -8273,6 +10472,15 @@ app.get('/api/inventories', authenticate, (req, res) => {
 });
 
 // ============================================
+// Migración: companies.archived_at (soft-delete desde Nexus — regla Yoe 14-sep)
+try {
+    const cCols = db.prepare("PRAGMA table_info(companies)").all().map(c => c.name);
+    if (!cCols.includes('archived_at')) {
+        db.exec("ALTER TABLE companies ADD COLUMN archived_at TEXT DEFAULT NULL");
+        console.log("Migración Fase Empresas: columna companies.archived_at agregada");
+    }
+} catch (e) { console.warn("Migración companies.archived_at:", e.message); }
+
 // ENDPOINTS EMPRESAS (Fase Empresas Selector)
 // Regla Yoe (espec §3): NO EXISTE DELETE /api/companies/:id — prohibido en el selector.
 // La eliminación futura será "Reset selectivo" en Configuración.
@@ -8285,7 +10493,8 @@ app.get('/api/companies', authenticate, (req, res) => {
             SELECT c.id, c.name, c.logo, c.is_default, c.created_at,
                    COUNT(i.id) AS inventories_count
             FROM companies c
-            LEFT JOIN inventories i ON i.company_id = c.id
+            LEFT JOIN inventories i ON i.company_id = c.id AND i.company_id IS NOT NULL
+            WHERE c.archived_at IS NULL
             GROUP BY c.id
             ORDER BY c.is_default DESC, c.id ASC
         `).all();
@@ -8304,6 +10513,30 @@ app.post('/api/companies', authenticate, requireEditor, (req, res) => {
         const info = db.prepare(`INSERT INTO companies (name, logo, is_default, created_at)
                                  VALUES (?, NULL, 0, datetime('now'))`).run(name);
         const created = db.prepare('SELECT * FROM companies WHERE id = ?').get(info.lastInsertRowid);
+
+        // BIDIRECCIONAL: crear empresa en el selector crea su nodo espejo en Nexus,
+        // pero SIN relaciones. La propiedad existe en ambas interfaces; la relación
+        // con Dueño u otro nodo solo nace cuando el usuario dibuja la conexión.
+        try {
+            const canonicalId = Number(created.id) === 1
+                ? 'nexus_company_miss_chulerias'
+                : `nexus_company_${String(created.name || created.id).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || created.id}`;
+            const existingNode = db.prepare("SELECT * FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, is_manual DESC, id LIMIT 1").get(created.id, canonicalId);
+            if (!existingNode) {
+                db.prepare(`INSERT INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, parent_ids, children, position_x, position_y, is_manual)
+                            VALUES (?, ?, 'empresa', ?, 'online', ?, ?, NULL, '[]', '[]', ?, ?, 1)`)
+                    .run(canonicalId, created.id, created.name,
+                         'Entidad principal del sistema. Gestión corporativa y dirección estratégica.',
+                         JSON.stringify({ sedes: 0, empleados: 0, ingresos: 0 }),
+                         1650 + Math.floor(Math.random() * 200), 250 + Math.floor(Math.random() * 200));
+                auditNexus(canonicalId, 'create_from_selector', req, { companyId: created.id, detached: true });
+            } else {
+                auditNexus(existingNode.id, 'reuse_company_node', req, { companyId: created.id });
+            }
+        } catch (nexusErr) {
+            logError("POST /api/companies (sincro Nexus)", nexusErr);
+        }
+
         res.status(201).json(created);
     } catch (e) {
         logError("POST /api/companies", e);
@@ -8379,15 +10612,49 @@ app.post('/api/inventories', authenticate, requireEditor, (req, res) => {
         const code = raw.substring(0, 8).toUpperCase() || 'INV';
         const invType = (type === 'warehouse' || type === 'kiosk') ? type : 'kiosk';
 
-        db.prepare(`INSERT INTO inventories (id, name, code, icon, color, type, company_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        // PUENTE DETERMINISTA: business se deriva de la empresa dueña (default → MCH,
+        // empresas nuevas → código propio ej: Leo → LEO). Así sus ventas/salarios/cierres
+        // quedan separados por empresa sin pasos manuales.
+        let invBusiness = 'MCH';
+        if (companyId) {
+            const comp = db.prepare('SELECT is_default, name FROM companies WHERE id = ?').get(companyId);
+            if (comp && !comp.is_default) invBusiness = normalizeBusinessCode(comp.name);
+        }
+
+        db.prepare(`INSERT INTO inventories (id, name, code, icon, color, type, company_id, business)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
             .run(invId, cleanName, code,
                 invType === 'warehouse' ? 'ph-warehouse' : 'ph-storefront',
                 invType === 'warehouse' ? '#58a6ff' : '#3fb950',
-                invType, companyId);
+                invType, companyId, invBusiness);
 
-        // TODO multi-empresa-nexus: nodo de sede creado aquí queda colgando de la empresa
-        // default en Nexus (syncNexusFromCRM no filtra por company_id de inventories todavía).
+        // Regla Yoe (14-sep) — BIDIRECCIONAL: inventario creado desde el selector → nodo
+        // Nexus colgando de la empresa dueña (empresa→almacén central→POS según el árbol).
+        try {
+            const nodeType = invType === 'warehouse' ? 'almacén' : 'punto_de_venta';
+            const nodeId = `nexus_inventory_${invId}`;
+            // Padre: si es almacén → nodo empresa; si es POS → primer almacén de la empresa.
+            let parentId = null;
+            if (companyId) {
+                const compNode = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'empresa' AND archived_at IS NULL LIMIT 1").get(companyId);
+                if (invType === 'warehouse') {
+                    parentId = compNode ? compNode.id : 'nexus_company_miss_chulerias';
+                } else {
+                    const wh = db.prepare("SELECT id FROM nexus_nodes WHERE company_id = ? AND type = 'almacén' AND archived_at IS NULL LIMIT 1").get(companyId);
+                    parentId = wh ? wh.id : (compNode ? compNode.id : 'nexus_company_miss_chulerias');
+                }
+            } else {
+                parentId = 'nexus_company_miss_chulerias';
+            }
+            db.prepare(`INSERT OR REPLACE INTO nexus_nodes (id, company_id, type, name, status, description, metrics, parent_id, children, position_x, position_y)
+                        VALUES (?, ?, ?, ?, 'online', ?, '{}', ?, '[]', ?, ?)`)
+                .run(nodeId, companyId, nodeType, cleanName.toUpperCase(),
+                     `Sede operativa (${code}).`, parentId,
+                     200 + Math.floor(Math.random() * 300), 450 + Math.floor(Math.random() * 200));
+        } catch (nexusErr) {
+            logError("POST /api/inventories (sincro Nexus)", nexusErr);
+        }
+
         const created = db.prepare('SELECT * FROM inventories WHERE id = ?').get(invId);
         res.status(201).json(created);
     } catch (e) {
@@ -8508,35 +10775,53 @@ function autoCloseMidnightSessions() {
         console.log(`[KANB-G] Auto-cierre de medianoche: ${openSessions.length} sesión(es) abierta(s)`);
 
         for (const session of openSessions) {
+            // FIX 2026-12-01: si la sesión no tuvo NINGUNA actividad (ni ventas, ni
+            // gastos, ni divisas, ni devoluciones, ni inyecciones), NO se cierra ni
+            // se registra en el historial: se elimina. Antes el auto-cierre de
+            // medianoche creaba una "venta en cero" que nunca existió.
+            const activityTables = ['cash_deliveries', 'cash_entries', 'cash_injections',
+                'currency_purchases', 'expenses', 'fx_requests', 'returns', 'sales', 'wage_payments'];
+            let activityCount = 0;
+            for (const t of activityTables) {
+                try {
+                    activityCount += db.prepare(`SELECT COUNT(*) AS c FROM ${t} WHERE session_id = ?`).get(session.id).c;
+                } catch (e) { /* tabla sin session_id: se ignora */ }
+            }
+            if (activityCount === 0) {
+                // Solo se elimina si la sesión es de un día anterior. Un turno abierto
+                // HOY, todavía sin movimientos, se respeta (el vendedor puede estar
+                // a punto de vender o de declarar el fondo).
+                const startDay = new Date(session.start_time);
+                const today = new Date();
+                const isFromPreviousDay = startDay.getFullYear() !== today.getFullYear()
+                    || startDay.getMonth() !== today.getMonth()
+                    || startDay.getDate() !== today.getDate();
+                if (isFromPreviousDay) {
+                    db.prepare('DELETE FROM sales_sessions WHERE id = ?').run(session.id);
+                    console.log(`[KANB-G] Sesión #${session.id} sin actividad y de día anterior: eliminada (no se registra una venta en cero)`);
+                    continue;
+                }
+                // Sesión de hoy sin movimientos: se deja abierta, no se toca.
+                console.log(`[KANB-G] Sesión #${session.id} de hoy sin actividad: se deja abierta`);
+                continue;
+            }
+
             const salesData = db.prepare(`
-                SELECT COALESCE(SUM(s.total), 0) as total_sales,
-                       COALESCE(SUM(si.quantity * si.cost), 0) as total_cost
-                FROM sales s JOIN sale_items si ON s.id = si.sale_id
-                WHERE s.session_id = ?
-            `).get(session.id);
+                SELECT COALESCE((SELECT SUM(total) FROM sales WHERE session_id = ?), 0) as total_sales,
+                       COALESCE((SELECT SUM(si.quantity * si.cost) FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE s.session_id = ?), 0) as total_cost
+            `).get(session.id, session.id);
 
-            const paymentTotals = db.prepare(`
-                SELECT COALESCE(SUM(cash_amount), 0) AS cash_total,
-                       COALESCE(SUM(transfer_amount), 0) AS transfer_total
-                FROM sales WHERE session_id = ?
-            `).get(session.id);
-            const cashSales = paymentTotals.cash_total || 0;
-            const transferSales = paymentTotals.transfer_total || 0;
+            const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+            const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
 
-            const expensesByMethod = db.prepare(`
-                SELECT payment_method, COALESCE(SUM(amount), 0) as total
-                FROM expenses WHERE session_id = ? GROUP BY payment_method
-            `).all(session.id);
-            const cashExpenses = expensesByMethod.find(e => e.payment_method === 'cash')?.total || 0;
-            const transferExpenses = expensesByMethod.find(e => e.payment_method === 'transfer')?.total || 0;
+            // QA-CAJA-11 (auditoría ChatGPT): el auto-cierre también usa el arqueo canónico.
+            // Antes era el único camino que no llamaba a computeSessionCash(); ahora el efectivo
+            // calculado queda registrado en el arqueo y en la notificación al admin.
+            const sessionCash = computeSessionCash(session);
 
-            const cashReturns = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(session.id)?.t || 0;
-
-            const totalProfit = salesData.total_sales - salesData.total_cost;
-            const wage = totalProfit > 0 ? (totalProfit * 0.05) : 0;
-
+            const seller = db.prepare("SELECT username FROM users WHERE id = ?").get(session.user_id);
             const closeTx = db.transaction(() => {
-                const seller = db.prepare("SELECT username FROM users WHERE id = ?").get(session.user_id);
+                // seller se resuelve antes de la transaccion (fix ReferenceError)
                 db.prepare(`
                     UPDATE sales_sessions
                     SET end_time = ?, declared_cash = ?, total_sales = ?, total_cost = ?,
@@ -8544,7 +10829,7 @@ function autoCloseMidnightSessions() {
                         notes = ?
                     WHERE id = ?
                 `).run(
-                    new Date().toISOString(),
+                    fmtLocal(Date.now()),
                     null, // declared_cash: no hubo declaración humana
                     salesData.total_sales,
                     salesData.total_cost,
@@ -8562,6 +10847,9 @@ function autoCloseMidnightSessions() {
                     seller_name: seller?.username || 'Vendedor',
                     total_sales: salesData.total_sales,
                     wage: wage,
+                    calculated_cash: r2(sessionCash.available),
+                    cash_sales: r2(sessionCash.cash_sales),
+                    transfer_sales: r2(sessionCash.transfer_sales),
                     auto_closed: true
                 });
                 const insertNotification = db.prepare(`
@@ -8624,6 +10912,10 @@ try {
     console.warn("Migration updated_at on products:", e.message);
 }
 
+// FIX 2026-12-01: al arrancar, realinear el espejo products.quantity con el stock
+// real por sede. Corrige cualquier deriva acumulada por rutas antiguas.
+try { recalcAllProductQty(); } catch (e) { console.warn('recalcAllProductQty boot:', e.message); }
+
 try {
     const piCols = db.prepare("PRAGMA table_info(product_inventory)").all();
     if (!piCols.some(c => c.name === 'updated_at')) {
@@ -8658,24 +10950,37 @@ try {
 // 2. Get Products (With Stock Aggregation)
 app.get('/api/products', authenticate, (req, res) => {
     try {
-        const { search, inventoryId } = req.query;
+        const { search, inventoryId, tagId } = req.query;
         const settingsRows = db.prepare("SELECT key, value FROM settings").all();
         const settingsMap = settingsRows.reduce((acc, row) => ({ ...acc, [row.key]: row.value }), {});
         let query = "SELECT * FROM products";
         const params = [];
 
+        // EXCEL-04: filtro por etiqueta. tagId = id numérico filtra por esa etiqueta;
+        // tagId = 'none' filtra productos sin etiqueta asignada.
+        if (tagId !== undefined && tagId !== '') {
+            if (String(tagId) === 'none') {
+                query += " WHERE id NOT IN (SELECT product_id FROM product_tag_map)";
+            } else {
+                query += " WHERE id IN (SELECT product_id FROM product_tag_map WHERE tag_id = ?)";
+                params.push(Number(tagId));
+            }
+        }
+
         if (search) {
             const cleanSearch = search.trim();
+            const searchHasWhere = /WHERE/i.test(query);
+            const joiner = searchHasWhere ? ' AND' : ' WHERE';
             // Si la búsqueda son solo números, buscar por precio
             const isNumberSearch = /^\d+$/.test(cleanSearch);
             
             if (isNumberSearch) {
                 // Buscar productos con precio que contenga esos números
-                query += " WHERE CAST(sale_price_manual AS TEXT) LIKE ? OR CAST(cost_mx AS TEXT) LIKE ?";
+                query += `${joiner} (CAST(sale_price_manual AS TEXT) LIKE ? OR CAST(cost_mx AS TEXT) LIKE ?)`;
                 params.push(`%${cleanSearch}%`, `%${cleanSearch}%`);
             } else {
                 // Búsqueda normal por nombre o código
-                query += " WHERE lower(name) LIKE ? OR lower(code) LIKE ?";
+                query += `${joiner} (lower(name) LIKE ? OR lower(code) LIKE ?)`;
                 params.push(`%${cleanSearch.toLowerCase()}%`, `%${cleanSearch.toLowerCase()}%`);
             }
         }
@@ -8688,7 +10993,18 @@ app.get('/api/products', authenticate, (req, res) => {
 
         // Get images for all products
         const getImages = db.prepare("SELECT url, size_type FROM product_images WHERE product_id = ?");
-        
+
+        // EXCEL-04: etiqueta de cada producto (fallback "Misceláneas" si no tiene)
+        const getTagMap = db.prepare(`
+            SELECT t.id AS tag_id, t.name AS tag_name
+            FROM product_tag_map m JOIN product_tags t ON t.id = m.tag_id
+            WHERE m.product_id = ?
+        `);
+        const miscTagRow = db.prepare("SELECT id FROM product_tags WHERE name = 'Misceláneas'").get();
+        const allTagRows = db.prepare("SELECT product_id, tag_id FROM product_tag_map").all();
+        const tagByProduct = {};
+        allTagRows.forEach(r => { tagByProduct[r.product_id] = r.tag_id; });
+
         const productsWithStock = productsList.map(p => {
             const stocks = getStocks.all(p.id);
             const inventoryMap = {};
@@ -8737,6 +11053,9 @@ app.get('/api/products', authenticate, (req, res) => {
                 quantity: currentQty,
                 images: allImages,
                 image_versions: imageVersions,
+                // EXCEL-04: etiqueta asignada o fallback "Misceláneas"
+                tag_id: tagByProduct[p.id] || (miscTagRow ? miscTagRow.id : null),
+                tag_name: tagByProduct[p.id] ? (getTagMap.get(p.id)?.tag_name || 'Misceláneas') : 'Misceláneas',
                 cost_usd: parseFloat(cost_usd.toFixed(2)),
                 cost_mn: parseFloat(cost_mn.toFixed(2)),
                 sale_unit_mn_suggested: parseFloat(sale_unit_mn_suggested.toFixed(2)),
@@ -8766,15 +11085,39 @@ app.get('/api/products/sync', authenticate, (req, res) => {
         const params = [];
 
         if (since) {
-            query += " WHERE updated_at > ?";
-            params.push(since);
-        }
+                    // FIX QA-2b: normalizar el `since` ISO ('2026-09-19T06:48:51.203Z') al
+                    // formato 'YYYY-MM-DD HH:MM:SS' con el que SQLite guarda updated_at.
+                    // El string-compare directo falla ('T' > ' ') y saltea productos nuevos.
+                    const sinceSqlRaw = String(since).replace('T', ' ').replace(/\.\d+Z$/, '').replace(/Z$/, '');
+                    // FIX QA-15: el delta comparaba `updated_at > since` con precision de SEGUNDOS.
+                    // Si un cambio de precio (masivo o manual) caia en el mismo segundo que el
+                    // server_time de la ultima sincronizacion, el producto NUNCA llegaba al POS
+                    // (quedaba con el precio viejo en IndexedDB). Se retrocede 1 segundo para cubrir
+                    // ese borde; el reenvio es idempotente en el cliente (merge por id).
+                    const sinceMs = Date.parse(sinceSqlRaw.replace(' ', 'T') + 'Z');
+                    const sinceSql = isNaN(sinceMs)
+                        ? sinceSqlRaw
+                        : new Date(sinceMs - 1000).toISOString().slice(0, 19).replace('T', ' ');
+                    query += " WHERE updated_at > ?";
+                    params.push(sinceSql);
+                }
 
         query += " ORDER BY updated_at ASC";
         const productsList = db.prepare(query).all(...params);
 
         const getStocks = db.prepare("SELECT inventory_id, quantity FROM product_inventory WHERE product_id = ?");
         const getImages = db.prepare("SELECT url, size_type FROM product_images WHERE product_id = ?");
+
+        // FIX QA-4: mapa de etiquetas EXCEL-04 para el delta-sync
+        const getTagMap = db.prepare(`
+            SELECT t.id AS tag_id, t.name AS tag_name
+            FROM product_tag_map m JOIN product_tags t ON t.id = m.tag_id
+            WHERE m.product_id = ?
+        `);
+        const miscTagRow = db.prepare("SELECT id FROM product_tags WHERE name = 'Misceláneas'").get();
+        const allTagRows = db.prepare("SELECT product_id, tag_id FROM product_tag_map").all();
+        const tagByProduct = {};
+        allTagRows.forEach(r => { tagByProduct[r.product_id] = r.tag_id; });
 
         const productsWithStock = productsList.map(p => {
             const stocks = getStocks.all(p.id);
@@ -8820,6 +11163,11 @@ app.get('/api/products/sync', authenticate, (req, res) => {
                 quantity: currentQty,
                 images: allImages,
                 image_versions: imageVersions,
+                // FIX QA-4: EXCEL-04 faltaba en el delta-sync — sin tag_id/tag_name
+                // el filtro por etiqueta de Precios/Inventario pierde los productos
+                // que entran por sync incremental.
+                tag_id: tagByProduct[p.id] || (miscTagRow ? miscTagRow.id : null),
+                tag_name: tagByProduct[p.id] ? (getTagMap.get(p.id)?.tag_name || 'Misceláneas') : 'Misceláneas',
                 cost_usd: parseFloat(cost_usd.toFixed(2)),
                 cost_mn: parseFloat(cost_mn.toFixed(2)),
                 sale_unit_mn_suggested: parseFloat(sale_unit_mn_suggested.toFixed(2)),
@@ -8891,7 +11239,18 @@ app.post('/api/products/unify', authenticate, requireEditor, (req, res) => {
                 insertImage.run(newProductId, img.url, img.size_type || 'medium');
             });
             
-            // 3. Set aggregated inventory stock for each inventory
+            // 3. Preserve every distinct source tag before deleting products (the FK cascade removes old mappings).
+            const sourceTagRows = db.prepare(`
+                SELECT DISTINCT tag_id
+                FROM product_tag_map
+                WHERE product_id IN (${placeholders})
+            `).all(...ids);
+            const insertTagMap = db.prepare('INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)');
+            sourceTagRows.forEach(({ tag_id }) => {
+                insertTagMap.run(newProductId, tag_id);
+            });
+
+            // 4. Set aggregated inventory stock for each inventory
             const insertStock = db.prepare('INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)');
             stockRows.forEach(sr => {
                 insertStock.run(newProductId, sr.inventory_id, sr.total_qty || 0);
@@ -8912,11 +11271,28 @@ app.post('/api/products/unify', authenticate, requireEditor, (req, res) => {
 });
 
 // 3. Create Product
-app.post('/api/products', authenticate, requireEditor, productImageUpload.array('images', 5), async (req, res) => {
+app.post('/api/products', authenticate, requireEditor, enforceProductImageRequestSize, productImageUpload.array('images'), async (req, res) => {
     try {
         const { name, cost_mx, sale_price_manual, description, quantity, label_color, code } = req.body;
 
         if (!name) return res.status(400).json({ error: 'Nombre es requerido' });
+
+        // FIX QA-14: validar el inventario destino ANTES de insertar. Antes, un inventory_id
+        // inexistente devolvia 200 y dejaba el producto SIN fila en product_inventory
+        // (invisible en todas las sedes, imposible de recuperar desde la UI).
+        let targetInventory = null;
+        if (req.body.inventory_id !== undefined && req.body.inventory_id !== null && req.body.inventory_id !== '') {
+            const invRow = db.prepare('SELECT id FROM inventories WHERE id = ?').get(String(req.body.inventory_id));
+            if (!invRow) {
+                return res.status(400).json({ error: `Inventario inexistente: ${req.body.inventory_id}` });
+            }
+            targetInventory = invRow.id;
+        } else {
+            // Sin inventory_id: asignar al inventario por defecto (mis_ch_1 si existe) para que
+            // el producto no quede huerfano/invisible en el listado por sede.
+            const fallback = db.prepare("SELECT id FROM inventories ORDER BY CASE WHEN id = 'mis_ch_1' THEN 0 ELSE 1 END, id LIMIT 1").get();
+            targetInventory = fallback ? fallback.id : null;
+        }
 
         // Insert product
         const info = db.prepare(`
@@ -8933,6 +11309,26 @@ app.post('/api/products', authenticate, requireEditor, productImageUpload.array(
         );
         
         const productId = info.lastInsertRowid;
+
+                // FIX QA-2: setear updated_at (formato SQLite 'YYYY-MM-DD HH:MM:SS',
+                        // el mismo del resto de la tabla) para que el delta-sync lo tome.
+                        db.prepare("UPDATE products SET updated_at = datetime('now') WHERE id = ?")
+                            .run(productId);
+
+                // FIX QA: crear fila en product_inventory para el inventario activo.
+        // Sin esta fila, el GET /api/products devuelve p.inventory={} y el
+        // InventoryPage filtra el producto (p.inventory[currentInventory] === undefined)
+        // dejándolo INVISIBLE en todas las sedes aunque products.quantity se guarde.
+        if (targetInventory) {
+            db.prepare('INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)')
+                .run(productId, targetInventory, Number(quantity) || 0);
+        }
+
+        // EXCEL-04: etiqueta opcional al crear el producto
+        if (req.body.tag_id !== undefined && req.body.tag_id !== null && req.body.tag_id !== '') {
+            const tag = db.prepare("SELECT id FROM product_tags WHERE id = ?").get(req.body.tag_id);
+            if (tag) db.prepare("INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)").run(productId, tag.id);
+        }
 
         // Process and save images if any
         if (req.files && req.files.length > 0) {
@@ -8961,10 +11357,21 @@ app.post('/api/products', authenticate, requireEditor, productImageUpload.array(
 });
 
 // 3.5 Update Product
-app.put('/api/products/:id', authenticate, requireEditor, productImageUpload.array('images', 5), async (req, res) => {
+app.put('/api/products/:id', authenticate, requireEditor, enforceProductImageRequestSize, productImageUpload.array('images'), async (req, res) => {
     try {
+        // FIX E4 (2026-09-20): quantity NO es un campo de products (el stock vive en product_inventory por sede).
+        // Rechazarlo de forma explicita en vez de ignorarlo en silencio.
+        if (req.body && req.body.quantity !== undefined) {
+            return res.status(400).json({ error: 'quantity no se puede modificar aqui. Usa POST /api/inventory/adjustment con { product_id, inventory_id, quantity, type: set|add|subtract }.' });
+        }
         const { id } = req.params;
         const { name, cost_mx, sale_price_manual, description, label_color, code, deletedImages } = req.body;
+
+        // FIX QA-14: no aceptar un nombre vacio (antes se guardaba en silencio el nombre anterior
+        // y el 200 hacia creer al usuario que el cambio se aplico).
+        if (name !== undefined && !String(name).trim()) {
+            return res.status(400).json({ error: 'Nombre es requerido' });
+        }
 
         // Check if product exists
         const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(id);
@@ -8991,6 +11398,15 @@ app.put('/api/products/:id', authenticate, requireEditor, productImageUpload.arr
             label_color || existing.label_color,
             id
         );
+
+        // EXCEL-04: actualizar etiqueta del producto si viene en el body
+        if (req.body.tag_id !== undefined) {
+            db.prepare("DELETE FROM product_tag_map WHERE product_id = ?").run(id);
+            if (req.body.tag_id !== null && req.body.tag_id !== '') {
+                const tag = db.prepare("SELECT id FROM product_tags WHERE id = ?").get(req.body.tag_id);
+                if (tag) db.prepare("INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)").run(id, tag.id);
+            }
+        }
 
         // Handle deleted images
         if (deletedImages) {
@@ -9045,6 +11461,101 @@ app.put('/api/products/:id', authenticate, requireEditor, productImageUpload.arr
         res.json({ success: true, message: 'Producto actualizado correctamente' });
     } catch (e) {
         logError("PUT /api/products/:id", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// ============================================================
+// EXCEL-04: ETIQUETAS DE PRODUCTOS (tags)
+// ============================================================
+
+// Listar etiquetas (todos los usuarios autenticados: vendedor ve y filtra)
+app.get('/api/product-tags', authenticate, (req, res) => {
+    try {
+        const tags = db.prepare("SELECT * FROM product_tags ORDER BY name ASC").all();
+        const counts = db.prepare("SELECT tag_id, COUNT(*) AS n FROM product_tag_map GROUP BY tag_id").all();
+        const countMap = counts.reduce((a, c) => ({ ...a, [c.tag_id]: c.n }), {});
+        res.json(tags.map(t => ({ ...t, product_count: countMap[t.id] || 0 })));
+    } catch (e) {
+        logError("GET /api/product-tags", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Crear etiqueta — SOLO Dueño/Admin
+app.post('/api/product-tags', authenticate, requireAdmin, (req, res) => {
+    try {
+        const { name, business } = req.body;
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return res.status(400).json({ error: 'El nombre de la etiqueta es requerido' });
+        if (cleanName.length > 50) return res.status(400).json({ error: 'El nombre es demasiado largo (máx. 50)' });
+        const existing = db.prepare("SELECT id FROM product_tags WHERE LOWER(name) = LOWER(?)").get(cleanName);
+        if (existing) return res.status(409).json({ error: 'Ya existe una etiqueta con ese nombre', id: existing.id });
+        const info = db.prepare("INSERT INTO product_tags (name, business) VALUES (?, ?)")
+            .run(cleanName, isValidBusiness(business) ? business : null);
+        res.json({ success: true, id: info.lastInsertRowid, name: cleanName });
+    } catch (e) {
+        logError("POST /api/product-tags", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Renombrar / editar etiqueta — SOLO Dueño/Admin
+app.put('/api/product-tags/:id', authenticate, requireAdmin, (req, res) => {
+    try {
+        const { id } = req.params;
+        const { name, business } = req.body;
+        const existing = db.prepare("SELECT * FROM product_tags WHERE id = ?").get(id);
+        if (!existing) return res.status(404).json({ error: 'Etiqueta no encontrada' });
+        const cleanName = String(name || '').trim();
+        if (!cleanName) return res.status(400).json({ error: 'El nombre de la etiqueta es requerido' });
+        const dup = db.prepare("SELECT id FROM product_tags WHERE LOWER(name) = LOWER(?) AND id != ?").get(cleanName, id);
+        if (dup) return res.status(409).json({ error: 'Ya existe una etiqueta con ese nombre' });
+        db.prepare("UPDATE product_tags SET name = ?, business = ? WHERE id = ?")
+            .run(cleanName, business !== undefined ? (isValidBusiness(business) ? business : null) : existing.business, id);
+        res.json({ success: true });
+    } catch (e) {
+        logError("PUT /api/product-tags/:id", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Eliminar etiqueta — SOLO Dueño/Admin. Los productos quedan sin etiqueta → fallback "Misceláneas".
+app.delete('/api/product-tags/:id', authenticate, requireAdmin, (req, res) => {
+    try {
+        const { id } = req.params;
+        const existing = db.prepare("SELECT * FROM product_tags WHERE id = ?").get(id);
+        if (!existing) return res.status(404).json({ error: 'Etiqueta no encontrada' });
+        if (existing.name === 'Misceláneas') return res.status(400).json({ error: 'No se puede eliminar la etiqueta por defecto "Misceláneas"' });
+        db.prepare("DELETE FROM product_tag_map WHERE tag_id = ?").run(id);
+        db.prepare("DELETE FROM product_tags WHERE id = ?").run(id);
+        res.json({ success: true });
+    } catch (e) {
+        logError("DELETE /api/product-tags/:id", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// Asignar/actualizar etiqueta de un producto (PUT, idempotente).
+// tag_id null/'' → quitar etiqueta (queda en fallback "Misceláneas").
+// Solo Dueño/Admin editan productos; quien pueda editar producto puede asignar etiqueta.
+app.put('/api/products/:id/tag', authenticate, requireEditor, (req, res) => {
+    try {
+        const { id } = req.params;
+        const { tag_id } = req.body;
+        const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+        if (!existing) return res.status(404).json({ error: 'Producto no encontrado' });
+
+        db.prepare("DELETE FROM product_tag_map WHERE product_id = ?").run(id);
+        if (tag_id !== null && tag_id !== undefined && tag_id !== '') {
+            const tag = db.prepare("SELECT id FROM product_tags WHERE id = ?").get(tag_id);
+            if (!tag) return res.status(404).json({ error: 'Etiqueta no encontrada' });
+            db.prepare("INSERT OR IGNORE INTO product_tag_map (product_id, tag_id) VALUES (?, ?)").run(id, tag.id);
+            try { db.prepare("UPDATE products SET updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(id); } catch (e) {}
+        }
+        res.json({ success: true });
+    } catch (e) {
+        logError("PUT /api/products/:id/tag", e);
         res.status(500).json({ error: e.message });
     }
 });
@@ -9155,11 +11666,430 @@ app.get('/api/inventory-value', authenticate, (req, res) => {
     }
 });
 
+// ============================================================================
+// ANÁLISIS / RESUMEN (P&L por período) — replica "Resumen y Análisis" del Excel
+// GET /api/analysis?from=YYYY-MM-DD&to=YYYY-MM-DD&business=MCH
+// Todo se calcula on-the-fly desde el histórico: SIN saldos arrastrados.
+// El usuario elige el período (semana/mes/año/personalizado) y la app analiza.
+// ============================================================================
+app.get('/api/analysis', authenticate, (req, res) => {
+    try {
+        const { from, to, business } = req.query;
+        if (!from || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !to || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+            return res.status(400).json({ error: "from y to son obligatorios (YYYY-MM-DD)." });
+        }
+        const biz = business && isValidBusiness(business) ? business : null;
+        // Fase Empresas: scope por EMPRESA activa (company_id). Si no viene, consolidado.
+        const companyIdQ = req.query.company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
+        const start = `${from} 00:00:00`;
+        const end = `${to} 23:59:59`;
+
+        // Sedes del scope: empresa activa (si viene) > negocio > todas
+        const invs = companyId !== null
+            ? db.prepare('SELECT id FROM inventories WHERE company_id = ? ORDER BY id').all(companyId)
+            : biz
+            ? db.prepare('SELECT id FROM inventories WHERE business = ? ORDER BY id').all(biz)
+            : db.prepare('SELECT id FROM inventories ORDER BY id').all();
+        const invIds = invs.map(i => String(i.id));
+        // Scope con 0 sedes (empresa sin inventarios, ej. Leo recién creada) → TODO en cero.
+        // IMPORTANTE: no eliminar el filtro IN () en ese caso o contaríamos TODAS las sedes.
+        const emptyScope = companyId !== null && invIds.length === 0;
+        const invPh = invs.map(() => '?').join(',');
+        const invFilter = invIds.length ? `AND inventory_id IN (${invPh})` : (emptyScope ? 'AND 1 = 0' : '');
+        const invFilter2 = invIds.length ? `AND s.inventory_id IN (${invPh})` : (emptyScope ? 'AND 1 = 0' : '');
+        const scopeIds = invIds; // emptyScope: filtros '1=0' no llevan params
+
+        // --- VENTAS ---
+        const salesRows = db.prepare(`SELECT COALESCE(SUM(total),0) AS gross,
+            COALESCE(SUM(cash_amount),0) AS cash, COALESCE(SUM(transfer_amount),0) AS transfer
+            FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(start, end, ...scopeIds);
+        const salesGross = salesRows.gross || 0;
+
+        // --- DEVOLUCIONES aprobadas (restan) ---
+        // QA-18: sede por venta -> sesion -> usuario (mismo criterio que el ledger de caja)
+        const retInvCond = invIds.length
+            ? `AND COALESCE(s.inventory_id, ss.inventory_id, u.inventory_id, '') IN (${invPh})`
+            : (emptyScope ? 'AND 1 = 0' : '');
+        let returnsTotal = 0;
+        try {
+            // QA-18 (2026-12-01): JOIN sales descartaba las devoluciones sin venta asociada
+            // (sale_id NULL = devolucion de cliente sin ticket), que si egresan efectivo.
+            // La sede se atribuye por la venta o, si no hay venta, por la sesion de caja.
+            const rr = db.prepare(`SELECT COALESCE(SUM(r.amount_returned),0) AS t FROM returns r
+                LEFT JOIN sales s ON s.id = r.sale_id
+                LEFT JOIN sales_sessions ss ON ss.id = r.session_id
+                LEFT JOIN users u ON u.id = r.user_id
+                WHERE r.status = 'approved' AND r.date >= ? AND r.date <= ?
+                ${retInvCond}`).get(start, end, ...scopeIds);
+            returnsTotal = rr?.t || 0;
+        } catch (e) {}
+        const salesNet = Math.max(0, salesGross - returnsTotal);
+
+        // --- INVERSIÓN (entradas/compras recibidas a costo) ---
+        const inversion = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases
+            WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(start, end, ...scopeIds)?.t || 0;
+
+        // --- GASTOS (efectivo + transferencia) ---
+        // expenses no tienen inventory_id: derivar sede por sesión (session -> inventory) o por usuario
+        const expRows = db.prepare(`SELECT COALESCE(e.amount_cash, e.amount) AS cash, COALESCE(e.amount_transfer,0) AS transfer
+            FROM expenses e
+            LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}`).all(start, end, ...scopeIds);
+        const gastosCash = expRows.reduce((s, r) => s + (Number(r.cash) || 0), 0);
+        const gastosTransfer = expRows.reduce((s, r) => s + (Number(r.transfer) || 0), 0);
+        const gastos = gastosCash + gastosTransfer;
+
+        // --- SALARIOS pagados (formulados + manuales) ---
+        const salarios = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments
+            WHERE status IN ('paid','approved') AND COALESCE(paid_at, requested_at) >= ? AND COALESCE(paid_at, requested_at) <= ?`).get(start, end)?.t || 0;
+        // EXCEL-01: salarios pagados por negocio (pago sin business → negocio de la sede del usuario)
+        const salariosPorNegocioRows = db.prepare(`
+            SELECT COALESCE(wp.business, (SELECT inv.business FROM inventories inv WHERE inv.id = u.inventory_id)) AS business,
+                   COALESCE(SUM(wp.amount), 0) AS t
+            FROM wage_payments wp
+            JOIN users u ON wp.user_id = u.id
+            WHERE wp.status IN ('paid','approved')
+              AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) <= ?
+            GROUP BY business`).all(start, end);
+        const salariosPorNegocio = Object.fromEntries(allowedBusinesses().map(x => [x, 0]));
+        for (const r of salariosPorNegocioRows) {
+            if (salariosPorNegocio[String(r.business)] !== undefined) salariosPorNegocio[String(r.business)] = r.t;
+        }
+
+        // --- MERMAS (valor a precio de venta, como el Excel) ---
+        const mermas = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
+            FROM losses l JOIN products p ON p.id = l.product_id
+            WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : (emptyScope ? 'AND 1 = 0' : '')}`).get(start, end, ...scopeIds)?.t || 0;
+
+        // --- COMPRAS DE DIVISAS (salida de MN a cambio de divisas; referencia) ---
+        const cp = db.prepare(`SELECT COALESCE(SUM(amount_mn),0) AS mn, COALESCE(SUM(amount_divisas),0) AS div
+            FROM currency_purchases WHERE date >= ? AND date <= ?`).get(start, end);
+        // EXCEL-02: desglose por moneda comprada (USD/EUR/MXN) en el período
+        const cpByCurrency = {};
+        db.prepare(`SELECT currency, COALESCE(SUM(amount_mn),0) AS mn, COALESCE(SUM(amount_divisas),0) AS divisas
+            FROM currency_purchases WHERE date >= ? AND date <= ? GROUP BY currency`).all(start, end)
+            .forEach(r => {
+                const c = String(r.currency || 'USD').toUpperCase();
+                cpByCurrency[c] = {
+                    mn: Math.round((Number(r.mn) || 0) * 100) / 100,
+                    divisas: Math.round((Number(r.divisas) || 0) * 100) / 100
+                };
+            });
+
+        // --- ENTREGAS DE EFECTIVO e INGRESOS EXTERNOS (información) ---
+        let entregas = { mn: 0, usd: 0, eur: 0 };
+        let ingresosExternos = 0;
+        try {
+            const bizParams = biz ? [biz, start, end] : [start, end];
+            const bizWhere = biz ? 'AND business = ?' : '';
+            db.prepare(`SELECT currency, COALESCE(SUM(amount),0) AS t FROM cash_deliveries
+                WHERE date >= ? AND date <= ? ${bizWhere} GROUP BY currency`).all(...bizParams)
+                .forEach(r => { const c = String(r.currency).toLowerCase(); if (entregas[c] !== undefined) entregas[c] = r.t; });
+            ingresosExternos = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM external_income
+                WHERE date >= ? AND date <= ? ${bizWhere}`).get(...bizParams)?.t || 0;
+        } catch (e) {}
+
+        // --- REBAJAS/AUMENTOS del período ---
+        let rebajas = 0, aumentos = 0;
+        try {
+            const pcParams = biz ? [biz, start, end] : [start, end];
+            const pcBiz = biz ? 'AND business = ?' : '';
+            db.prepare(`SELECT change_type, COALESCE(SUM(ABS(diff)),0) AS t FROM price_changes
+                WHERE date >= ? AND date <= ? ${pcBiz} GROUP BY change_type`).all(...pcParams)
+                .forEach(r => {
+                    const t = String(r.change_type || '').toLowerCase();
+                    if (t === 'rebaja') rebajas = r.t;
+                    if (t === 'aumento') aumentos = r.t;
+                });
+        } catch (e) {}
+
+        // --- COGS real (costo de la mercancía vendida) para ganancia ---
+        const cogsRow = db.prepare(`SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost, p.cost_mx, 0)),0) AS cogs,
+            COALESCE(SUM(si.quantity * si.price),0) AS sv
+            FROM sale_items si
+            JOIN sales s ON s.id = si.sale_id
+            JOIN products p ON p.id = si.product_id
+            WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(start, end, ...scopeIds);
+        const cogs = cogsRow?.cogs || 0;
+        const soldValue = cogsRow?.sv || 0;
+        const gananciasParciales = soldValue > 0 ? soldValue - cogs : 0;
+        const gananciasNetas = gananciasParciales - gastos - salarios;
+        const rentabilidad = salesNet > 0 ? (gananciasNetas / salesNet) * 100 : 0;
+
+        // --- Serie diaria ---
+        const daily = [];
+        // --- Gastos por tipo (distribución) ---
+        const gastosPorTipo = db.prepare(`SELECT e.type AS tipo,
+                COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+            FROM expenses e
+            LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+            WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}
+            GROUP BY e.type ORDER BY t DESC`).all(start, end, ...scopeIds);
+        // --- Histórico mensual (últimos 12 meses, mismas fórmulas que el período) ---
+        const monthly = [];
+        {
+            // 12 meses hacia atrás desde el mes de 'from'
+            const [y0, m0] = String(from).slice(0,7).split('-').map(Number);
+            const months = [];
+            for (let k = 11; k >= 0; k--) {
+                const d = new Date(Date.UTC(y0, m0 - 1 - k, 1));
+                months.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+            }
+            for (const m of months) {
+                const ms = `${m}-01 00:00:00`;
+                const me = `${m}-31 23:59:59`;
+                const mv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM sales WHERE date >= ? AND date <= ? ${invFilter}`).get(ms, me, ...scopeIds)?.t || 0;
+                const mc = db.prepare(`SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost, p.cost_mx, 0)),0) AS cogs,
+                        COALESCE(SUM(si.quantity * si.price),0) AS sv
+                    FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN products p ON p.id = si.product_id
+                    WHERE s.date >= ? AND s.date <= ? ${invFilter2}`).get(ms, me, ...scopeIds);
+                const minv = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM purchases WHERE date >= ? AND date <= ? AND status = 'received' ${invFilter}`).get(ms, me, ...scopeIds)?.t || 0;
+                const mg = db.prepare(`SELECT COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+                    FROM expenses e LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+                    WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}`).get(ms, me, ...scopeIds)?.t || 0;
+                const mw = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments WHERE status IN ('paid','approved') AND COALESCE(paid_at, requested_at) >= ? AND COALESCE(paid_at, requested_at) <= ?`).get(ms, me)?.t || 0;
+                const ml = db.prepare(`SELECT COALESCE(SUM(l.quantity * COALESCE(p.sale_price_manual,0)),0) AS t
+                    FROM losses l JOIN products p ON p.id = l.product_id
+                    WHERE l.date >= ? AND l.date <= ? ${invIds.length ? 'AND l.inventory IN (' + invPh + ')' : (emptyScope ? 'AND 1 = 0' : '')}`).get(ms, me, ...scopeIds)?.t || 0;
+                const gp = (mc?.sv || 0) - (mc?.cogs || 0);
+                monthly.push({
+                    month: m,
+                    ventas: mv,
+                    entradas: minv,
+                    costo_vendido: mc?.cogs || 0,
+                    ganancia_parcial: gp,
+                    gastos: mg,
+                    salarios: mw,
+                    ganancia_neta: gp - mg - mw,
+                    mermas: ml,
+                    margen_pct: mv > 0 ? Math.round(((gp - mg - mw) / mv) * 1000) / 10 : null
+                });
+            }
+        }
+        try {
+            const dSales = db.prepare(`SELECT substr(date,1,10) AS day, SUM(total) AS t FROM sales
+                WHERE date >= ? AND date <= ? ${invFilter} GROUP BY day ORDER BY day`).all(start, end, ...scopeIds);
+            const dExp = db.prepare(`SELECT substr(e.date,1,10) AS day,
+                COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+                FROM expenses e
+                LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+                WHERE e.date >= ? AND e.date <= ? ${invIds.length ? 'AND (ss.inventory_id IN (' + invPh + ') OR ss.inventory_id IS NULL)' : (emptyScope ? 'AND 1 = 0' : '')}
+                GROUP BY day ORDER BY day`).all(start, end, ...scopeIds);
+            const map = {};
+            dSales.forEach(r => { (map[r.day] = map[r.day] || {}).ventas = r.t; });
+            dExp.forEach(r => { (map[r.day] = map[r.day] || {}).gastos = r.t; });
+            Object.keys(map).sort().forEach(day => daily.push({ day, ...(map[day]) }));
+        } catch (e) {}
+
+        // --- Top productos del período (por ingresos, mismo criterio que el dashboard) ---
+        const topProducts = db.prepare(`SELECT p.id, p.name,
+                SUM(si.quantity) AS qty_sold,
+                SUM(si.price * si.quantity) AS revenue,
+                SUM((si.price - COALESCE(si.cost,0)) * si.quantity) AS profit
+            FROM sale_items si
+            JOIN sales s ON si.sale_id = s.id
+            JOIN products p ON si.product_id = p.id
+            WHERE s.date >= ? AND s.date <= ? ${invFilter2}
+            GROUP BY p.id ORDER BY revenue DESC LIMIT 5`).all(start, end, ...scopeIds);
+
+        // --- Salud del stock del negocio (global, igual criterio que dashboard) ---
+        const stockHealth = db.prepare(`SELECT
+                COUNT(p.id) AS total_catalog,
+                COALESCE(SUM(CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END),0) AS total_units,
+                COALESCE(SUM((CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) * COALESCE(p.sale_price_manual,0)),0) AS inventory_valuation,
+                SUM(CASE WHEN (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) <= 0 THEN 1 ELSE 0 END) AS out_of_stock,
+                SUM(CASE WHEN (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) > 0 AND (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) <= 3 THEN 1 ELSE 0 END) AS low_stock,
+                SUM(CASE WHEN (CASE WHEN pi.quantity IS NOT NULL THEN pi.quantity ELSE p.quantity END) > 3 THEN 1 ELSE 0 END) AS optimal_stock
+            FROM products p
+            LEFT JOIN (SELECT product_id, SUM(quantity) AS quantity FROM product_inventory GROUP BY product_id) pi ON p.id = pi.product_id`).get();
+
+        res.json({
+            period: { from, to },
+            business: biz,
+            ventas: { gross: salesGross, returns: returnsTotal, net: salesNet,
+                      cash: salesRows.cash || 0, transfer: salesRows.transfer || 0 },
+            inversion,
+            gastos: { total: gastos, cash: gastosCash, transfer: gastosTransfer },
+            salarios,
+                        salarios_por_negocio: salariosPorNegocio,
+                        mermas,
+                        rebajas, aumentos,
+            currency_purchases: { mn_out: cp?.mn || 0, divisas_in: cp?.divisas || 0, by_currency: cpByCurrency, business: 'Global' },
+            entregas,
+            ingresos_externos: ingresosExternos,
+            pl: {
+                ventas: salesNet,
+                costo_mercancia: cogs,
+                ganancias_parciales: gananciasParciales,
+                gastos,
+                salarios,
+                ganancias_netas: gananciasNetas,
+                rentabilidad_pct: Math.round((salesNet > 0 ? (gananciasNetas / salesNet) * 100 : 0) * 10) / 10
+            },
+            daily,
+            gastos_por_tipo: gastosPorTipo,
+            monthly,
+            top_products: topProducts,
+            stock_health: stockHealth || null
+        });
+    } catch (e) {
+        logError("GET /api/analysis", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+//__SERIES_BEGIN__
+// ============================================================================
+// GET /api/analysis/series?granularity=dia|semana|mes|anio&business=MCH&company_id=1[&end=YYYY-MM-DD][&n=30]
+// Serie de la gráfica "Evolución": ventas y ganancia neta por cubeta temporal.
+// Ventanas fijas pedidas por el negocio (comportamiento por defecto):
+//   dia    -> últimos 30 días (una barra por día)
+//   semana -> últimas 12 semanas (lunes a domingo)
+//   mes    -> últimos 12 meses (incluye el mes en curso)
+//   anio   -> todos los años con ventas registradas
+// Parámetros opcionales de navegación (FASE pan/zoom, 2026-09-27):
+//   end=YYYY-MM-DD : borde delantero de la ventana (último día incluido).
+//                    Por defecto hoy; si viene futuro se recorta a hoy.
+//   n             : tamaño de la ventana en cubetas (dia/semana/mes).
+//                    En anio, n = cantidad de años hacia atrás (0/omitido = todos).
+// Scope idéntico a /api/analysis: empresa (company_id) > negocio (business) > consolidado.
+// NOTA fechas (bug 2026-09-27): sales.date tiene formatos mixtos en producción:
+// 'YYYY-MM-DD HH:MM:SS' (histórico, hora local) e ISO-8601 '...T...Z' (nowIso(),
+// UTC, p. ej. 2026-09-22T06:50:12.649Z). Con comparación lexicográfica,
+// '2026-09-22T06:50:12.649Z' > '2026-09-22 23:59:59' ('T' > ' ') y la venta
+// quedaba FUERA de su propia cubeta diaria (KPIs de /api/analysis sí la veían
+// porque sus fronteras caen en días distintos). Por eso TODAS las comparaciones
+// de este endpoint se hacen sobre la parte de día calendario: substr(col,1,10).
+// ============================================================================
+app.get('/api/analysis/series', authenticate, (req, res) => {
+    try {
+        const g = String(req.query.granularity || 'mes');
+        const GRANS = ['dia', 'semana', 'mes', 'anio'];
+        if (!GRANS.includes(g)) {
+            return res.status(400).json({ error: "granularity inválida: use dia, semana, mes o anio." });
+        }
+        const biz = req.query.business && isValidBusiness(req.query.business) ? req.query.business : null;
+        // Fase Empresas: scope por EMPRESA activa (company_id). Si no viene, consolidado.
+        const companyIdQ = req.query.company_id;
+        const companyId = companyIdQ !== undefined && String(companyIdQ) !== '' && !Number.isNaN(Number(companyIdQ))
+            ? Number(companyIdQ) : null;
+
+        // Sedes del scope: empresa activa (si viene) > negocio > todas
+        const invs = companyId !== null
+            ? db.prepare('SELECT id FROM inventories WHERE company_id = ? ORDER BY id').all(companyId)
+            : biz
+            ? db.prepare('SELECT id FROM inventories WHERE business = ? ORDER BY id').all(biz)
+            : db.prepare('SELECT id FROM inventories ORDER BY id').all();
+        const invIds = invs.map(i => String(i.id));
+        // Scope con 0 sedes (empresa sin inventarios) -> TODO en cero, nunca consolidado accidental.
+        const emptyScope = companyId !== null && invIds.length === 0;
+        const invPh = invs.map(() => '?').join(',');
+        const invFilter = invIds.length ? `AND inventory_id IN (${invPh})` : (emptyScope ? 'AND 1 = 0' : '');
+        const invFilter2 = invIds.length ? `AND s.inventory_id IN (${invPh})` : (emptyScope ? 'AND 1 = 0' : '');
+        const expFilter = invIds.length ? `AND (ss.inventory_id IN (${invPh}) OR ss.inventory_id IS NULL)` : (emptyScope ? 'AND 1 = 0' : '');
+        const scopeIds = invIds; // emptyScope: filtros '1=0' no llevan params
+
+        const p2 = (n2) => String(n2).padStart(2, '0');
+        const ds = (d) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+
+        // --- Ventana navegable ---
+        const todayS = ds(new Date());
+        if (req.query.end !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(req.query.end))) {
+            return res.status(400).json({ error: "end inválido: use YYYY-MM-DD." });
+        }
+        let endS = req.query.end !== undefined ? String(req.query.end) : todayS;
+        const endD = new Date(endS + 'T00:00:00');
+        if (Number.isNaN(endD.getTime())) {
+            return res.status(400).json({ error: "end inválido: fecha inexistente." });
+        }
+        if (endS > todayS) { endS = todayS; } // borde delantero: nunca al futuro
+        const DEF_N = { dia: 30, semana: 12, mes: 12, anio: 0 };
+        const MAX_N = { dia: 366, semana: 106, mes: 60, anio: 100 };
+        const nGiven = req.query.n !== undefined;
+        let n = parseInt(req.query.n, 10);
+        if (!Number.isFinite(n) || n < 1) n = DEF_N[g];
+        n = Math.min(n, MAX_N[g]);
+
+        // Día calendario de cualquier formato almacenado (robusto ante mezcla
+        // 'YYYY-MM-DD HH:MM:SS' / ISO-8601). Ver NOTA fechas arriba.
+        const dayOf = (col) => `substr(${col},1,10)`;
+
+        // P&L de una cubeta [bs, be] como días calendario 'YYYY-MM-DD'
+        // (mismas fórmulas que /api/analysis: ventas brutas, COGS real por
+        // sale_items, gastos por sesión/sede, salarios globales pagados/aprobados)
+        const bucketPL = (bs, be) => {
+            const v = db.prepare(`SELECT COALESCE(SUM(total),0) AS t FROM sales WHERE ${dayOf('date')} >= ? AND ${dayOf('date')} <= ? ${invFilter}`).get(bs, be, ...scopeIds)?.t || 0;
+            const mc = db.prepare(`SELECT COALESCE(SUM(si.quantity * COALESCE(si.cost, p.cost_mx, 0)),0) AS cogs,
+                    COALESCE(SUM(si.quantity * si.price),0) AS sv
+                FROM sale_items si JOIN sales s ON s.id = si.sale_id JOIN products p ON p.id = si.product_id
+                WHERE ${dayOf('s.date')} >= ? AND ${dayOf('s.date')} <= ? ${invFilter2}`).get(bs, be, ...scopeIds);
+            const gg = db.prepare(`SELECT COALESCE(SUM(COALESCE(e.amount_cash, e.amount) + COALESCE(e.amount_transfer,0)),0) AS t
+                FROM expenses e LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+                WHERE ${dayOf('e.date')} >= ? AND ${dayOf('e.date')} <= ? ${expFilter}`).get(bs, be, ...scopeIds)?.t || 0;
+            const w = db.prepare(`SELECT COALESCE(SUM(amount),0) AS t FROM wage_payments
+                WHERE status IN ('paid','approved') AND ${dayOf('COALESCE(paid_at, requested_at)')} >= ? AND ${dayOf('COALESCE(paid_at, requested_at)')} <= ?${emptyScope ? ' AND 1 = 0' : ''}`).get(bs, be)?.t || 0;
+            const gp = (mc?.sv || 0) - (mc?.cogs || 0);
+            const r2 = (x) => Math.round((Number(x) || 0) * 100) / 100;
+            return { ventas: r2(v), ganancia_neta: r2(gp - gg - w) };
+        };
+
+        const MONTHS_SHORT = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+        const monthLbl = (y, mo) => MONTHS_SHORT[mo - 1] + (y !== new Date().getFullYear() ? ` ${String(y).slice(2)}` : '');
+
+        const buckets = [];
+        const refD = new Date(endS + 'T00:00:00'); // = endD ya validado
+        if (g === 'dia') {
+            // n días terminando en `end` (incluye el día end)
+            for (let i = n - 1; i >= 0; i--) {
+                const d = new Date(refD.getFullYear(), refD.getMonth(), refD.getDate() - i);
+                const key = ds(d);
+                buckets.push({ key, label: `${d.getDate()}/${d.getMonth() + 1}`, ...bucketPL(key, key) });
+            }
+        } else if (g === 'semana') {
+            // n semanas (lunes a domingo), la última contiene a `end`
+            const dow = (refD.getDay() + 6) % 7; // 0 = lunes
+            const thisMon = new Date(refD.getFullYear(), refD.getMonth(), refD.getDate() - dow);
+            for (let i = n - 1; i >= 0; i--) {
+                const mon = new Date(thisMon.getFullYear(), thisMon.getMonth(), thisMon.getDate() - i * 7);
+                const sun0 = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 6);
+                // La ultima cubeta (i === 0) nunca va mas alla de `end`: recorte fisico anti-futuro.
+                const sun = (i === 0 && sun0 > refD) ? new Date(refD.getFullYear(), refD.getMonth(), refD.getDate()) : sun0;
+                buckets.push({ key: ds(mon), label: `${mon.getDate()}/${mon.getMonth() + 1}`, ...bucketPL(ds(mon), ds(sun)) });
+            }
+        } else if (g === 'mes') {
+            // n meses terminando en el mes de `end` (incluye el mes en curso si end=hoy)
+            for (let i = n - 1; i >= 0; i--) {
+                const d = new Date(refD.getFullYear(), refD.getMonth() - i, 1);
+                const y = d.getFullYear(), mo = d.getMonth();
+                const lastDay = new Date(y, mo + 1, 0).getDate();
+                const key = `${y}-${p2(mo + 1)}`;
+                buckets.push({ key, label: monthLbl(y, mo + 1), ...bucketPL(`${key}-01`, `${key}-${p2(lastDay)}`) });
+            }
+        } else {
+            // Años con ventas registradas hasta el año de `end`; n>0 recorta a los últimos n
+            const endYear = refD.getFullYear();
+            let years = db.prepare(`SELECT DISTINCT substr(date,1,4) AS y FROM sales WHERE substr(date,1,4) <= ? ORDER BY y`)
+                .all(String(endYear)).map(r => String(r.y)).filter(y => /^\d{4}$/.test(y));
+            if (n > 0) years = years.slice(-n);
+            for (const y of years) {
+                buckets.push({ key: y, label: y, ...bucketPL(`${y}-01-01`, `${y}-12-31`) });
+            }
+        }
+
+        res.json({ granularity: g, business: biz, company_id: companyId, end: endS, n: (g === 'anio' && !nGiven) ? 0 : n, buckets });
+    } catch (e) {
+        logError("GET /api/analysis/series", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+//__SERIES_END__
+
 app.post('/api/inventory-counts', authenticate, (req, res) => {
     try {
         const { business, location_id, counted_value, note, date } = req.body || {};
         if (!business || !isValidBusiness(business)) {
-            return res.status(400).json({ error: "Campo 'business' requerido ('MCH' o 'M&R')." });
+            return res.status(400).json({ error: `Campo 'business' requerido (${allowedBusinesses().join(', ')}).` });
         }
         if (!location_id) {
             return res.status(400).json({ error: "Campo 'location_id' requerido." });
@@ -9323,10 +12253,63 @@ app.get('/api/settings', authenticate, (req, res) => {
 app.put('/api/settings', authenticate, requireAdmin, (req, res) => {
     try {
         const updates = req.body;
+        // FIX QA-17 (2026-12-01): el body debe ser un objeto plano. Antes, un array
+        // (ej. [1,2]) se recorría con Object.entries y escribía claves basura '0','1'
+        // en la tabla settings, y un body vacío/inesperado no se validaba.
+        if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+            return res.status(400).json({ error: 'El cuerpo debe ser un objeto { clave: valor }.' });
+        }
         const updateStmt = db.prepare('UPDATE settings SET value = ? WHERE key = ?');
         const insertStmt = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
-        
+
+        // FIX 2026-11-30: validar tipo antes de guardar. Antes, PUT con
+        // RATE_MXN_USD = "abc" respondía 200 y dejaba la tasa como texto,
+        // contaminando todos los cálculos de precio con NaN.
+        const numericPrefixes = ['RATE_', 'MARGIN_', 'BANKER_', 'SELLER_BONUS', 'ADMIN_BONUS', 'ADMIN_SALARY'];
+        // Las tasas y el margen se usan como divisor/multiplicador: un 0 produce
+        // Infinity/NaN en los precios, así que exigen valor estrictamente > 0.
+        const strictlyPositive = ['RATE_', 'MARGIN_'];
+        const KEY_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+        const rejected = [];
+        const clean = {};
         for (const [key, value] of Object.entries(updates)) {
+            if (!KEY_RE.test(String(key))) {
+                rejected.push({ key, value, reason: 'clave inválida' });
+                continue;
+            }
+            const isNumericKey = numericPrefixes.some(p => String(key).startsWith(p));
+            if (isNumericKey) {
+                // FIX QA-17: Number('') === 0, así que un campo vaciado en la UI
+                // guardaba la tasa en 0 silenciosamente. Se exige valor no vacío.
+                const raw = value === null || value === undefined ? '' : String(value).trim();
+                const num = raw === '' ? NaN : Number(raw);
+                const mustBePositive = strictlyPositive.some(p => String(key).startsWith(p));
+                const invalid = !Number.isFinite(num) || (mustBePositive ? num <= 0 : num < 0);
+                if (invalid) {
+                    rejected.push({ key, value, reason: mustBePositive ? 'debe ser un número mayor que cero' : 'debe ser un número mayor o igual a cero' });
+                    continue;
+                }
+                clean[key] = String(num);
+            } else {
+                if (value !== null && typeof value === 'object') {
+                    rejected.push({ key, value, reason: 'valor no escalar' });
+                    continue;
+                }
+                if (String(value).length > 500) {
+                    rejected.push({ key, value: String(value).slice(0, 40) + '…', reason: 'valor demasiado largo' });
+                    continue;
+                }
+                clean[key] = value;
+            }
+        }
+        if (rejected.length) {
+            return res.status(400).json({
+                error: `Valor inválido para: ${rejected.map(r => r.key).join(', ')}. ${rejected[0].reason}.`,
+                rejected
+            });
+        }
+
+        for (const [key, value] of Object.entries(clean)) {
             const result = updateStmt.run(value, key);
             if (result.changes === 0) {
                 insertStmt.run(key, value);
@@ -9345,7 +12328,8 @@ const defaultSettings = [
     { key: 'RATE_USD_MN', value: 550 },
     { key: 'RATE_EUR_MN', value: 590 },
     { key: 'RATE_MXN_MN', value: 17.30 },
-    { key: 'MARGIN_MULTIPLIER', value: 3.5 }
+    { key: 'MARGIN_MULTIPLIER', value: 3.5 },
+    { key: 'BANKER_THRESHOLD', value: 1000 } // FIX error-2 (2026-09-20): seed del umbral del banquero
 ];
 
 const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
@@ -9367,6 +12351,10 @@ defaultSettings.forEach(s => insertSetting.run(s.key, s.value));
 // --- HISTORY ENDPOINTS ---
 app.get('/api/history/sales', authenticate, (req, res) => {
     try {
+        // Sin caché: el navegador revalidaba con 304 y podía seguir mostrando
+        // una venta ya eliminada. El historial siempre debe ser fresco.
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.set('Pragma', 'no-cache');
         const { inventory } = req.query;
         const params = [];
         let where = '';
@@ -9391,6 +12379,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
         const orphanSales = db.prepare(`
             SELECT s.id, s.total, s.date, s.user_id, s.inventory_id, s.payment_method, s.session_id,
                    s.cash_amount, s.transfer_amount,
+                   CASE WHEN s.idempotency_key IS NOT NULL THEN 1 ELSE 0 END as is_offline,
                    COALESCE(u.username, 'Vendedor') as seller_name
             FROM sales s
             LEFT JOIN users u ON s.user_id = u.id
@@ -9405,6 +12394,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
             const placeholders = sessIds.map(() => '?').join(',');
             const ticketRows = db.prepare(`
                 SELECT s.id, s.session_id, s.total, s.date, s.payment_method, s.cash_amount, s.transfer_amount,
+                       CASE WHEN s.idempotency_key IS NOT NULL THEN 1 ELSE 0 END as is_offline,
                        json_group_array(
                            json_object(
                                'product_id', si.product_id,
@@ -9434,6 +12424,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
                     payment_method: t.payment_method || 'cash',
                     cash_amount: t.cash_amount,
                     transfer_amount: t.transfer_amount,
+                    is_offline: !!t.is_offline,
                     items: items.length > 0 ? items : [{ name: 'Venta General', quantity: 1, price: t.total }]
                 });
             }
@@ -9507,7 +12498,7 @@ app.get('/api/history/sales', authenticate, (req, res) => {
                 cash_amount: s.payment_method === 'cash' ? s.total : (s.cash_amount || 0),
                 transfer_amount: s.payment_method === 'transfer' ? s.total : (s.transfer_amount || 0),
                 tickets_count: 1,
-                tickets: [{ id: s.id, date: s.date, total: s.total, payment_method: s.payment_method || 'cash', cash_amount: s.cash_amount, transfer_amount: s.transfer_amount, items }],
+                tickets: [{ id: s.id, date: s.date, total: s.total, payment_method: s.payment_method || 'cash', cash_amount: s.cash_amount, transfer_amount: s.transfer_amount, is_offline: !!s.is_offline, items }],
                 items
             });
         }
@@ -9587,30 +12578,31 @@ app.get('/api/history/sales/:id/detail', authenticate, (req, res) => {
 
 // --- KANB-H: ELIMINAR VENTA CON RESTAURACIÓN COMPLETA ---
 // Devuelve productos al inventario, revierte gastos y deja la venta como si no hubiera existido.
+// BUGFIX 2026-11-30: se elimina el bloqueo por sesión cerrada. Dueño/admin deben poder
+// borrar cualquier venta del historial. restore_stock=0 borra el registro sin tocar stock.
 app.delete('/api/history/sales/:id', authenticate, requireAdmin, (req, res) => {
     try {
         const saleId = req.params.id;
+        const restoreStock = String(req.query.restore_stock ?? '1') !== '0';
         const sale = db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId);
-        if (!sale) return res.status(404).json({ error: "Venta no encontrada." });
-
-        const session = sale.session_id ? db.prepare("SELECT * FROM sales_sessions WHERE id = ?").get(sale.session_id) : null;
-        if (session && session.status === 'closed') {
-            return res.status(400).json({ error: "No se puede eliminar una venta de una sesión ya aprobada/cerrada. Edita o elimina desde la sesión correspondiente." });
-        }
+        // Idempotente: si ya no existe, el cliente que la seguía viendo se queda tranquilo.
+        if (!sale) return res.json({ success: true, already_deleted: true, message: `La venta #${saleId} ya no existía en el servidor.` });
 
         const items = db.prepare("SELECT * FROM sale_items WHERE sale_id = ?").all(saleId);
 
         const tx = db.transaction(() => {
             // 1) Devolver productos al inventario de la sede de la venta
-            for (const it of items) {
-                if (!it.product_id) continue;
-                const inv = db.prepare("SELECT * FROM product_inventory WHERE product_id = ? AND inventory_id = ?").get(it.product_id, sale.inventory_id);
-                if (inv) {
-                    db.prepare("UPDATE product_inventory SET stock = stock + ? WHERE product_id = ? AND inventory_id = ?")
-                        .run(it.quantity, it.product_id, sale.inventory_id);
-                } else {
-                    db.prepare("INSERT INTO product_inventory (product_id, inventory_id, stock) VALUES (?, ?, ?)")
-                        .run(it.product_id, sale.inventory_id, it.quantity);
+            if (restoreStock) {
+                for (const it of items) {
+                    if (!it.product_id) continue;
+                    const inv = db.prepare("SELECT * FROM product_inventory WHERE product_id = ? AND inventory_id = ?").get(it.product_id, sale.inventory_id);
+                    if (inv) {
+                        db.prepare("UPDATE product_inventory SET quantity = quantity + ? WHERE product_id = ? AND inventory_id = ?")
+                            .run(it.quantity, it.product_id, sale.inventory_id);
+                    } else {
+                        db.prepare("INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)")
+                            .run(it.product_id, sale.inventory_id, it.quantity);
+                    }
                 }
             }
 
@@ -9619,13 +12611,17 @@ app.delete('/api/history/sales/:id', authenticate, requireAdmin, (req, res) => {
             db.prepare("DELETE FROM sales WHERE id = ?").run(saleId);
 
             // 3) Recalcular totales de la sesión si existe
+            //    OJO: el LEFT JOIN con sale_items multiplicaba total_sales por el número
+            //    de líneas de cada venta. Se usan subconsultas independientes.
             if (sale.session_id) {
                 const agg = db.prepare(`
-                    SELECT COALESCE(SUM(s.total), 0) as total_sales,
-                           COALESCE(SUM(si.quantity * si.cost), 0) as total_cost
-                    FROM sales s LEFT JOIN sale_items si ON s.id = si.sale_id
-                    WHERE s.session_id = ?
-                `).get(sale.session_id);
+                    SELECT
+                        COALESCE((SELECT SUM(s.total) FROM sales s WHERE s.session_id = ?), 0) AS total_sales,
+                        COALESCE((SELECT SUM(si.quantity * si.cost)
+                                  FROM sale_items si
+                                  JOIN sales s2 ON s2.id = si.sale_id
+                                  WHERE s2.session_id = ?), 0) AS total_cost
+                `).get(sale.session_id, sale.session_id);
                 const profit = agg.total_sales - agg.total_cost;
                 const wage = profit > 0 ? profit * 0.05 : 0;
                 db.prepare("UPDATE sales_sessions SET total_sales = ?, total_cost = ?, total_profit = ?, wage_amount = ? WHERE id = ?")
@@ -9634,9 +12630,152 @@ app.delete('/api/history/sales/:id', authenticate, requireAdmin, (req, res) => {
         });
         tx();
 
-        res.json({ success: true, message: `Venta #${saleId} eliminada. Los productos volvieron al inventario de ${sale.inventory_id}.` });
+        console.log(`[AUDIT] Venta #${saleId} eliminada por ${req.user?.username || 'admin'} (restore_stock=${restoreStock ? 'si' : 'no'}, sesion=${sale.session_id || 'ninguna'}, total=${sale.total})`);
+        res.json({
+            success: true,
+            restore_stock: restoreStock,
+            message: restoreStock
+                ? `Venta #${saleId} eliminada. Los productos volvieron al inventario de ${sale.inventory_id}.`
+                : `Venta #${saleId} eliminada. El inventario no se modificó.`
+        });
     } catch (e) {
         logError("Delete Sale", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// --- ELIMINAR SESIÓN COMPLETA (fila del historial) ---
+// Borra la sesión y todas sus ventas. Sirve también para limpiar filas huérfanas en
+// $0.00 que antes no se podían eliminar desde la interfaz. restore_stock=1 por defecto.
+app.delete('/api/history/sessions/:id', authenticate, requireAdmin, (req, res) => {
+    try {
+        const sessionId = req.params.id;
+        const restoreStock = String(req.query.restore_stock ?? '1') !== '0';
+        const session = db.prepare("SELECT * FROM sales_sessions WHERE id = ?").get(sessionId);
+        if (!session) return res.json({ success: true, already_deleted: true, message: `La sesión #${sessionId} ya no existía.` });
+
+        const sales = db.prepare("SELECT * FROM sales WHERE session_id = ?").all(sessionId);
+        const saleIds = sales.map(s => s.id);
+
+        const tx = db.transaction(() => {
+            if (restoreStock) {
+                for (const s of sales) {
+                    const items = db.prepare("SELECT * FROM sale_items WHERE sale_id = ?").all(s.id);
+                    const invId = s.inventory_id || session.inventory_id;
+                    for (const it of items) {
+                        if (!it.product_id) continue;
+                        const inv = db.prepare("SELECT * FROM product_inventory WHERE product_id = ? AND inventory_id = ?").get(it.product_id, invId);
+                        if (inv) {
+                            db.prepare("UPDATE product_inventory SET quantity = quantity + ? WHERE product_id = ? AND inventory_id = ?")
+                                .run(it.quantity, it.product_id, invId);
+                        } else {
+                            db.prepare("INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)")
+                                .run(it.product_id, invId, it.quantity);
+                        }
+                    }
+                }
+            }
+
+            for (const id of saleIds) {
+                db.prepare("DELETE FROM sale_items WHERE sale_id = ?").run(id);
+            }
+            db.prepare("DELETE FROM sales WHERE session_id = ?").run(sessionId);
+            const cashTables = ['expenses', 'cash_injections', 'currency_purchases', 'wage_payments', 'returns', 'cash_deliveries', 'cash_entries', 'fx_requests'];
+            for (const t of cashTables) {
+                try { db.prepare(`DELETE FROM ${t} WHERE session_id = ?`).run(sessionId); } catch (_) { /* tabla sin session_id */ }
+            }
+
+            db.prepare("DELETE FROM sales_sessions WHERE id = ?").run(sessionId);
+        });
+        tx();
+
+        console.log(`[AUDIT] Sesion #${sessionId} eliminada por ${req.user?.username || 'admin'} (ventas=${saleIds.length}, restore_stock=${restoreStock ? 'si' : 'no'})`);
+        res.json({
+            success: true,
+            sales_deleted: saleIds.length,
+            restore_stock: restoreStock,
+            message: `Sesión #${sessionId} eliminada con ${saleIds.length} venta(s).`
+        });
+    } catch (e) {
+        logError("Delete Session", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// --- EDITAR VENTA EN EL HISTORIAL (sin pasar por el POS) ---
+// Reemplaza las líneas de una venta existente ajustando el stock por diferencia.
+app.put('/api/history/sales/:id', authenticate, requireAdmin, (req, res) => {
+    try {
+        const saleId = req.params.id;
+        const { items, payment_method, notes } = req.body || {};
+        const sale = db.prepare("SELECT * FROM sales WHERE id = ?").get(saleId);
+        if (!sale) return res.status(404).json({ error: "Venta no encontrada." });
+        if (!Array.isArray(items) || items.length === 0) {
+            return res.status(400).json({ error: "La venta debe tener al menos un producto." });
+        }
+
+        const clean = items
+            .map(it => ({
+                product_id: it.product_id ?? null,
+                quantity: Number(it.quantity),
+                price: Number(it.price),
+                cost: Number(it.cost ?? 0)
+            }))
+            .filter(it => it.quantity > 0 && Number.isFinite(it.price));
+
+        if (clean.length === 0) return res.status(400).json({ error: "Cantidades inválidas." });
+
+        const oldItems = db.prepare("SELECT * FROM sale_items WHERE sale_id = ?").all(saleId);
+        const total = clean.reduce((a, it) => a + it.quantity * it.price, 0);
+        const pm = payment_method || sale.payment_method || 'cash';
+
+        const tx = db.transaction(() => {
+            const invId = sale.inventory_id;
+            for (const it of oldItems) {
+                if (!it.product_id) continue;
+                db.prepare("UPDATE product_inventory SET quantity = quantity + ? WHERE product_id = ? AND inventory_id = ?")
+                    .run(it.quantity, it.product_id, invId);
+            }
+            for (const it of clean) {
+                if (!it.product_id) continue;
+                const inv = db.prepare("SELECT * FROM product_inventory WHERE product_id = ? AND inventory_id = ?").get(it.product_id, invId);
+                if (inv) {
+                    db.prepare("UPDATE product_inventory SET quantity = quantity - ? WHERE product_id = ? AND inventory_id = ?")
+                        .run(it.quantity, it.product_id, invId);
+                } else {
+                    db.prepare("INSERT INTO product_inventory (product_id, inventory_id, quantity) VALUES (?, ?, ?)")
+                        .run(it.product_id, invId, -it.quantity);
+                }
+            }
+
+            db.prepare("DELETE FROM sale_items WHERE sale_id = ?").run(saleId);
+            const ins = db.prepare("INSERT INTO sale_items (sale_id, product_id, quantity, price, cost) VALUES (?, ?, ?, ?, ?)");
+            for (const it of clean) ins.run(saleId, it.product_id, it.quantity, it.price, it.cost);
+
+            db.prepare("UPDATE sales SET total = ?, items_count = ?, payment_method = ?, cash_amount = ?, transfer_amount = ?, notes = COALESCE(?, notes) WHERE id = ?")
+                .run(total, clean.length, pm, pm === 'cash' ? total : 0, pm === 'transfer' ? total : 0, notes ?? null, saleId);
+
+            if (sale.session_id) {
+                const agg = db.prepare(`
+                    SELECT
+                        COALESCE((SELECT SUM(s.total) FROM sales s WHERE s.session_id = ?), 0) AS total_sales,
+                        COALESCE((SELECT SUM(si.quantity * si.cost)
+                                  FROM sale_items si
+                                  JOIN sales s2 ON s2.id = si.sale_id
+                                  WHERE s2.session_id = ?), 0) AS total_cost
+                `).get(sale.session_id, sale.session_id);
+                const profit = agg.total_sales - agg.total_cost;
+                const wage = profit > 0 ? profit * 0.05 : 0;
+                db.prepare("UPDATE sales_sessions SET total_sales = ?, total_cost = ?, total_profit = ?, wage_amount = ? WHERE id = ?")
+                    .run(agg.total_sales, agg.total_cost, profit, wage, sale.session_id);
+            }
+        });
+        tx();
+
+        console.log(`[AUDIT] Venta #${saleId} editada por ${req.user?.username || 'admin'} (total ${sale.total} -> ${total})`);
+        res.json({ success: true, total, message: `Venta #${saleId} actualizada. Nuevo total: $${total.toFixed(2)}.` });
+    } catch (e) {
+        logError("Update Sale", e);
         res.status(500).json({ error: e.message });
     }
 });
@@ -9793,11 +12932,18 @@ app.post('/api/purchases', authenticate, requireEditor, (req, res) => {
             return res.status(400).json({ error: 'Se requieren items para la compra' });
         }
         
+        // FIX QA: fallback robusto (mch1 ya no existe en la DB real)
+        const fallbackInv = inventory_id || req.user.inventory_id
+            || (db.prepare('SELECT id FROM inventories ORDER BY id LIMIT 1').get()?.id);
+        if (!fallbackInv) {
+            return res.status(400).json({ error: 'No hay inventarios creados' });
+        }
+
         const result = db.transaction(() => {
             // Insert purchase
             const purchaseResult = db.prepare(`
-                INSERT INTO purchases (supplier, total, currency, exchange_rate, user_id, notes, payment_method)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO purchases (supplier, total, currency, exchange_rate, user_id, notes, payment_method, inventory_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
                 supplier || '',
                 total || 0,
@@ -9805,7 +12951,8 @@ app.post('/api/purchases', authenticate, requireEditor, (req, res) => {
                 exchange_rate || 1,
                 req.user.id,
                 notes || '',
-                payment_method || 'cash'
+                payment_method || 'cash',
+                fallbackInv // FIX E3 (2026-09-20): persistir el inventario real usado
             );
             
             const purchaseId = purchaseResult.lastInsertRowid;
@@ -9833,14 +12980,17 @@ app.post('/api/purchases', authenticate, requireEditor, (req, res) => {
                 );
                 
                 // Update inventory
-                updateInventory.run(item.product_id, inventory_id || 'mch1', item.quantity);
+                updateInventory.run(item.product_id, fallbackInv, item.quantity);
+                // FIX 2026-12-01: la compra sumaba stock en la sede pero dejaba
+                // products.quantity congelado (espejo desincronizado). Se recalcula aquí.
+                recalcProductQty(item.product_id);
             }
             
             return purchaseId;
                     })();
         
                     // Sincronizar Nexus en tiempo real (stock tras entrada de mercancía)
-                    refreshNexusInventoryMetrics(inventory_id || 'mch1');
+                    refreshNexusInventoryMetrics(fallbackInv);
 
                     res.json({ success: true, id: result });
     } catch (e) {
@@ -9853,11 +13003,18 @@ app.post('/api/purchases', authenticate, requireEditor, (req, res) => {
 app.delete('/api/purchases/:id', authenticate, requireAdmin, (req, res) => {
     try {
         const { id } = req.params;
-        const { inventory_id } = req.body;
+        const { inventory_id } = req.body || {}; // FIX E3: DELETE puede venir sin body
         
         const purchase = db.prepare('SELECT * FROM purchases WHERE id = ?').get(id);
         if (!purchase) {
             return res.status(404).json({ error: 'Compra no encontrada' });
+        }
+        // FIX E3 (2026-09-20): usar el inventario REAL persistido en la compra. El fallback
+        // 'mch1' no existe y hacia que el revert no tocara ninguna fila (stock inflado en silencio).
+        const revertInvId = purchase.inventory_id || (req.body || {}).inventory_id;
+        const revertInvOk = revertInvId && db.prepare('SELECT 1 FROM inventories WHERE id = ?').get(revertInvId);
+        if (!revertInvOk) {
+            return res.status(400).json({ error: 'Inventario de la compra no valido o no especificado. Indica inventory_id.' });
         }
         
         db.transaction(() => {
@@ -9871,7 +13028,9 @@ app.delete('/api/purchases/:id', authenticate, requireAdmin, (req, res) => {
             `);
             
             for (const item of items) {
-                revertInventory.run(item.quantity, item.product_id, inventory_id || 'mch1');
+                revertInventory.run(item.quantity, item.product_id, revertInvId); // FIX E3
+                // FIX 2026-12-01: recalcular el espejo tras revertir el stock.
+                recalcProductQty(item.product_id);
             }
             
             // Delete purchase (cascade will delete items)
@@ -10439,57 +13598,85 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
         // 2. Borrar TODO dentro de una transacción
         // (verificado contra la DB real: nombres de tablas existentes)
         const tablesToClear = [
-            'sale_items', 'sales', 'expenses', 'returns', 'purchases', 'purchase_items',
-            'losses', 'transfers', 'transfer_items', 'cash_injections',
-                        'currency_purchases', 'cash_deliveries', 'external_income', 'cash_physical_counts',
-                        'wage_payments', 'wage_requests', 'notifications', 'price_changes', 'inventory_counts',
-                        'nexus_nodes', 'nexus_audit_log',
-                        'product_images', 'product_inventory', 'products',
-                        'inventories',
-                        'sales_sessions'
-                    ];
+                    // Hijos de companies PRIMERO: con foreign_keys=ON, borrar companies
+                    // antes que sus hijas tira "FOREIGN KEY constraint failed" y, como el
+                    // error se capturaba por tabla, el reset se confirmaba a medias.
+                    // Fondo de kiosco y bitácora de divisas: hijos primero (FK a inventarios/usuarios).
+                    'seller_fund_recoveries', 'seller_fund_losses', 'seller_fund_events',
+                    'seller_fund_parts', 'seller_funds', 'divisas_audit_log',
+                    'cash_reconciliations', 'cash_entries', 'cash_operations', 'cash_accounts',
+                    'fx_requests', 'cash_rollout',
+                    'entry_doc_items', 'entry_docs', 'entry_stock_movements',
+                    'admin_periods', 'banker_deliveries', 'bonuses', 'blacklisted_emails',
+                    'price_changes', 'price_batches', 'product_tag_map', 'product_tags',
+                    'sale_items', 'sales', 'expenses', 'returns', 'purchases', 'purchase_items',
+                    'losses', 'transfers', 'transfer_items', 'cash_injections',
+                    'currency_purchases', 'cash_deliveries', 'external_income', 'cash_physical_counts',
+                    'wage_payments', 'wage_requests', 'notifications', 'inventory_counts',
+                    'nexus_nodes', 'nexus_audit_log', 'nexus_deleted_nodes',
+                    'product_images', 'product_inventory', 'products',
+                    'inventories',
+                    'sales_sessions',
+                    // Yoe (11-sep): el reset TOTAL también borra las empresas —
+                    // quedan 0 empresas + 0 inventarios (la '1 empresa' no sobrevive).
+                    'companies'
+                ];
 
         const deleted = {};
-        db.exec('BEGIN TRANSACTION');
-        try {
-            tablesToClear.forEach(table => {
+                const deleteErrors = [];
+                db.exec('BEGIN TRANSACTION');
+                // FIX Módulo 5 (2026-12-12): las tablas se referencian en círculo
+                // (sales_sessions.wage_payment_id ↔ wage_payments.session_id, y los fondos
+                // apuntan a sesiones e inventarios). Sin diferir las claves foráneas, el
+                // reset abortaba SIEMPRE con ROLLBACK y no borraba nada.
+                try { db.pragma('defer_foreign_keys = ON'); } catch (e) { /* versión vieja de SQLite */ }
                 try {
-                    const info = db.prepare(`DELETE FROM ${table}`).run();
-                    deleted[table] = info.changes;
-                } catch (e) {
-                    deleted[table] = 'error: ' + e.message;
-                }
-            });
-
-            // Usuarios: conservar SOLO al dueño (role='owner' o email=ADMIN_EMAIL)
-                        const ownerCount = db.prepare(`
-                            DELETE FROM users WHERE role != 'owner' AND LOWER(email) != LOWER(?)
-                        `).run(ADMIN_EMAIL).changes;
-                        deleted['users'] = ownerCount;
-
-                        // Yoe (10-sep): los settings de salario de apertura son DATO OPERATIVO con período,
-                        // no configuración — si sobreviven al reset, Control de Efectivo re-inyecta egresos
-                        // fantasma del negocio anterior (ej. -3500 MSH post-reset). Se eliminan con el resto.
+                    tablesToClear.forEach(table => {
                         try {
-                            const salaryCleared = db.prepare(`
-                                DELETE FROM settings WHERE key LIKE 'admin_salary_opening_%'
-                            `).run().changes;
-                            if (salaryCleared > 0) deleted['settings.admin_salary_opening'] = salaryCleared;
+                            const info = db.prepare(`DELETE FROM ${table}`).run();
+                            deleted[table] = info.changes;
                         } catch (e) {
-                            deleted['settings.admin_salary_opening'] = 'error: ' + e.message;
+                            // NO tragarse el error: si una tabla falla, el reset es parcial.
+                            // Se acumula y se aborta con ROLLBACK antes del COMMIT.
+                            deleted[table] = 'error: ' + e.message;
+                            deleteErrors.push(`${table}: ${e.message}`);
                         }
+                    });
 
-                        // Reiniciar AUTOINCREMENT
-            tablesToClear.forEach(table => {
-                try {
-                    db.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(table);
-                } catch (e) {}
-            });
-            db.exec('COMMIT');
-        } catch (txErr) {
-            try { db.exec('ROLLBACK'); } catch (_) {}
-            throw txErr;
-        }
+                    // Usuarios: conservar SOLO al dueño (role='owner' o email=ADMIN_EMAIL)
+                    const ownerCount = db.prepare(`
+                        DELETE FROM users WHERE role != 'owner' AND LOWER(email) != LOWER(?)
+                    `).run(ADMIN_EMAIL).changes;
+                    deleted['users'] = ownerCount;
+
+                    // Yoe (10-sep): los settings de salario de apertura son DATO OPERATIVO con período,
+                    // no configuración — si sobreviven al reset, Control de Efectivo re-inyecta egresos
+                    // fantasma del negocio anterior (ej. -3500 MSH post-reset). Se eliminan con el resto.
+                    try {
+                        const salaryCleared = db.prepare("DELETE FROM settings WHERE key LIKE 'admin_salary_opening_%' OR key LIKE 'bag_opening_override_%' OR key LIKE '{%'").run().changes;
+                                                if (salaryCleared > 0) deleted['settings.admin_salary_opening'] = salaryCleared;
+                    } catch (e) {
+                        deleted['settings.admin_salary_opening'] = 'error: ' + e.message;
+                        deleteErrors.push('settings.admin_salary_opening: ' + e.message);
+                    }
+
+                    // Reiniciar AUTOINCREMENT
+                    tablesToClear.forEach(table => {
+                        try {
+                            db.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(table);
+                        } catch (e) {}
+                    });
+
+                    // Un reset incompleto NO se confirma: rollback total y error visible.
+                    if (deleteErrors.length > 0) {
+                        throw new Error('Reset incompleto, se revirtió todo: ' + deleteErrors.join(' | '));
+                    }
+                    db.exec('COMMIT');
+                    try { db.pragma('defer_foreign_keys = OFF'); } catch (e) {}
+                } catch (txErr) {
+                    try { db.exec('ROLLBACK'); } catch (_) {}
+                    throw txErr;
+                }
 
         // 3. Cerrar sesiones activas: al dueño también se le revoca el token de sesión
         //    (debe volver a loguearse; queda autorizado porque su usuario sigue en la DB)
@@ -10522,13 +13709,23 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
 });
 
 // Health check endpoint
+// QA-CAJA-12 (auditoría ChatGPT): cuando corre en sandbox el health declara QUÉ base está
+// sirviendo. Sin esto, un servidor viejo en el mismo puerto pasaba el chequeo y las pruebas
+// corrían contra otra cosa. En producción la respuesta no cambia.
 app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
+    const payload = { status: 'ok', timestamp: new Date().toISOString() };
+    if (process.env.MCH_QA_SANDBOX === '1') {
+        payload.sandbox = true;
+        payload.db_path = dbPath;
+        payload.pid = process.pid;
+        payload.run_id = process.env.MCH_QA_RUN_ID || null;
+    }
+    res.json(payload);
 });
 
 // Serve static frontend in both Production and Local Network mode
 // Enables phones on the local LAN/WiFi to load the pre-built PWA bundle directly from Node server
-const clientDistPath = path.join(__dirname, '../client/dist');
+const clientDistPath = process.env.FRONTEND_DIR || path.join(__dirname, '../client/dist');
 
 if (fs.existsSync(clientDistPath)) {
     console.log('[Server] Serving static PWA frontend from:', clientDistPath);
@@ -10569,30 +13766,137 @@ if (fs.existsSync(clientDistPath)) {
 // --- ENDPOINTS DE LOGGING AUDITABLE ---
 app.post('/api/logs', (req, res) => {
     try {
-        const { level = 'info', context = 'CLIENT', message = '', details = null } = req.body;
-        writeAppLog(level, context, message, details);
+        const b = req.body || {};
+        const { level = 'info', context = 'CLIENT', message = '', details = null,
+                ts = null, cid = null, session = null, user = null, path: clientPath = null } = b;
+        const det = (details && typeof details === 'object') ? details
+            : (details != null ? { raw: String(details) } : {});
+        writeAppLog(level, context, message, Object.assign({}, det, {
+            cid: cid || req.cid || req.headers['x-correlation-id'] || null,
+            session: session, user: user, path: clientPath,
+            client_ts: ts || undefined
+        }));
         res.json({ success: true });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
 });
 
+// Lista archivos de log disponibles (app.log + rotados)
+app.get('/api/logs/files', authenticate, requireAdmin, (req, res) => {
+    try {
+        const files = fs.readdirSync(logsDir)
+            .filter(f => f.endsWith('.log'))
+            .map(f => { const st = fs.statSync(path.join(logsDir, f)); return { name: f, size: st.size, mtime: st.mtime }; })
+            .sort((a, b) => b.mtime - a.mtime);
+        res.json({ files });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.get('/api/logs', authenticate, requireAdmin, (req, res) => {
     try {
-        const logFile = path.join(logsDir, 'app.log');
-        if (!fs.existsSync(logFile)) {
-            return res.json({ logs: [] });
+        const { level = '', ctx = '', q = '', cid = '', from = '', to = '',
+                limit = '500', file = 'app.log', order = 'desc' } = req.query;
+        const safeFile = /^[a-zA-Z0-9._-]+\.log$/.test(file) ? file : 'app.log';
+        const logFile = path.join(logsDir, safeFile);
+        if (!fs.existsSync(logFile)) { return res.json({ logs: [], total: 0, file: safeFile }); }
+        const levels = String(level).split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+        const fromTs = from ? new Date(from).getTime() : 0;
+        const toTs = to ? new Date(to).getTime() : Infinity;
+        const ql = String(q).toLowerCase();
+        const ctxl = String(ctx).toLowerCase();
+        const out = [];
+        for (const line of fs.readFileSync(logFile, 'utf8').split('\n')) {
+            if (!line.trim()) continue;
+            let e;
+            try { e = JSON.parse(line); }
+            catch (_) {
+                const m = line.match(/^\[(.*?)\]\s*\[(.*?)\]\s*\[(.*?)\]\s*(.*)$/);
+                e = m ? { ts: m[1], level: m[2], ctx: m[3], msg: m[4], cid: null, session: null, user: null, path: null, details: {}, legacy: true }
+                      : { ts: null, level: 'INFO', ctx: 'RAW', msg: line, cid: null, session: null, user: null, path: null, details: {}, legacy: true };
+            }
+            if (levels.length && !levels.includes(String(e.level).toUpperCase())) continue;
+            if (ctxl && !String(e.ctx || '').toLowerCase().includes(ctxl)) continue;
+            if (cid && String(e.cid || '') !== String(cid)) continue;
+            if (e.ts) { const t = new Date(e.ts).getTime(); if (t < fromTs || t > toTs) continue; }
+            if (ql && !(String(e.msg) + ' ' + JSON.stringify(e.details || {})).toLowerCase().includes(ql)) continue;
+            out.push(e);
         }
-        const content = fs.readFileSync(logFile, 'utf8');
-        const lines = content.trim().split('\n').filter(Boolean);
-        const lastLines = lines.slice(-200); // Últimas 200 líneas
-        res.json({ logs: lastLines });
+        const lim = Math.min(Math.max(parseInt(limit, 10) || 500, 1), 5000);
+        const sliced = out.slice(-lim);
+        if (order === 'desc') sliced.reverse();
+        // FIX 2026-11-30: el event log guarda el ID numérico del usuario, así que
+        // la columna USUARIO mostraba "4" en vez de "yoelbritomachado". Se resuelve
+        // el username en una sola consulta y se expone también como userName.
+        try {
+            // FIX QA-20 (2026-12-01): el cliente manda `user` como USERNAME
+            // (eventLog.getLogUser), no como id, así que la columna USUARIO
+            // mostraba "#yoelbritomachado". Ahora se resuelve por id Y por username.
+            const ids = [...new Set(sliced.map(l => l.user).filter(u => u !== null && u !== undefined && u !== '').map(String))];
+            if (ids.length) {
+                const ph = ids.map(() => '?').join(',');
+                const rows = db.prepare(`SELECT id, username FROM users WHERE id IN (${ph}) OR lower(username) IN (${ph})`).all(...ids, ...ids.map(v => v.toLowerCase()));
+                const nameById = new Map(rows.map(r => [String(r.id), r.username]));
+                const nameByName = new Map(rows.map(r => [String(r.username).toLowerCase(), r.username]));
+                for (const l of sliced) {
+                    if (l.user === null || l.user === undefined || l.user === '') { l.userName = null; continue; }
+                    const key = String(l.user);
+                    l.userName = nameById.get(key) || nameByName.get(key.toLowerCase()) || `#${key}`;
+                }
+            }
+        } catch (_) { /* la resolución de nombre nunca debe romper el visor de logs */ }
+        res.json({ logs: sliced, total: out.length, file: safeFile });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
 });
 
+// ENTRADAS como documento histórico (routes)
+require('./entry_docs')({ db, app, logError, authenticate, requireEditor });
+
+// --- MIGRACIÓN EXCEL-03: price_batches (cabecera de lote para idempotencia) ---
+try {
+    const pcCols = db.prepare("PRAGMA table_info(price_changes)").all().map(c => c.name);
+    if (!pcCols.includes('batch_id')) {
+        db.exec("ALTER TABLE price_changes ADD COLUMN batch_id TEXT");
+        console.log("Migración EXCEL-03: columna batch_id agregada a price_changes");
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS price_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT UNIQUE,
+        date TEXT,
+        user TEXT,
+        percent REAL,
+        mode TEXT,
+        group_desc TEXT,
+        affected INTEGER,
+        note TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )`);
+    console.log("Migración EXCEL-03: tabla price_batches verificada/creada");
+} catch (e) { console.warn("Migración EXCEL-03 (price_batches):", e.message); }
+
+// EXCEL-03: Aumentos y rebajas de precios MASIVOS (routes)
+require('./routes_prices_bulk')({ db, app, logError, authenticate, requireAdmin });
+
+// EXCEL-07/08/09: Cierre de período y pago al administrador
+require('./routes_admin_period')({ db, app, logError, authenticate, requireAdmin });
+
+// EXCEL-11: Historial cronológico de Control de Efectivo (solo lectura)
+require('./routes_cash_ledger')({ db, app, logError, authenticate });
+
+// CASH-COMPANY: Ledger de efectivo por empresa (saldos, historial read-only, traspasos owner)
+require('./routes_cash_company_ledger')({ db, app, logError, authenticate });
+
+// EXCEL-12: Gamificación + Bonos por hitos (post-venta + status + settings)
+require('./routes_bonuses')({ db, app, logError, authenticate, checkAdmin });
+
+// EXCEL-10: Entrega de divisas a banquero (custodio)
+require('./routes_banker')({ db, app, logError, authenticate, requireAdmin });
+const fundRoutes = require('./routes_fund')({ db, app, logError, authenticate, requireAdmin });
+
 // Start Server
 app.listen(port, () => {
     console.log(`Server listening at http://localhost:${port}`);
 });
+

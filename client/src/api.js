@@ -1,5 +1,6 @@
 import axios from 'axios';
-import { saveProductsLocal, getProductsLocal, getMetaLocal, setMetaLocal } from './lib/localDB';
+import { saveProductsLocal, getProductsLocal, deleteProductsLocal, getMetaLocal, setMetaLocal } from './lib/localDB';
+import { consumeClickCorrelationId, logEvent, getLastClick } from './lib/eventLog';
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
 
@@ -14,12 +15,22 @@ const api = axios.create({
   },
 });
 
-// Interceptor para Token
+// Solo lectura: el backend resuelve autorización según el usuario autenticado.
+export const getCashCompanyBalances = (companyId, custody) => api.get('/cash-company/v1/balances', { params: { companyId, custody } });
+export const getCashCompanyOperations = (companyId, custody) => api.get('/cash-company/v1/operations', { params: { companyId, custody } });
+
+// Interceptor para Token + correlation-id (EVENT LOG v2)
 api.interceptors.request.use(config => {
   const token = localStorage.getItem('session_token');
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
+  // Cada peticion lleva un id de correlacion que el backend registra en su linea HTTP.
+  // Si el clic del usuario genero un cid pendiente (<3 s), se consume aqui:
+  // asi clic -> peticion -> error quedan encadenados por el mismo cid.
+  const cid = consumeClickCorrelationId();
+  config.headers['x-correlation-id'] = cid;
+  config.metadata = { cid, start: Date.now() };
   return config;
 });
 
@@ -30,17 +41,48 @@ api.interceptors.response.use(
     // No redirigir si es el endpoint de sesión (para permitir SessionGuard funcionar)
     const isSessionEndpoint = error.config?.url?.includes('/sessions/');
     
-    if (error.response && (error.response.status === 401 || error.response.status === 403) && !isSessionEndpoint) {
-      // Si es un error de autenticación, cerrar sesión limpiamente
+    // FIX E19 (2026-09-20): solo 401 cierra la sesion. Un 403 es "sin permiso"
+    // con sesion valida (p.ej. vendedor -> endpoint admin); desloguear ahi
+    // expulsaba al usuario y lo redirigia a /. El 403 lo maneja quien llamo.
+    try {
+      const cfg = error.config || {};
+      const cid = cfg.metadata?.cid || cfg.headers?.['x-correlation-id'] || null;
+      const status = error.response?.status;
+      const serverMsg = error.response?.data?.error || error.response?.data?.message || null;
+      const lc = getLastClick();
+      logEvent(status >= 500 ? 'error' : 'warn', 'API_ERROR',
+        `${(cfg.method || 'GET').toUpperCase()} ${cfg.url || '?'} -> ${status || 'SIN_RED'}${serverMsg ? ': ' + String(serverMsg).slice(0, 200) : ''}`,
+        {
+          cid,
+          status: status || null,
+          method: cfg.method || null,
+          url: (cfg.baseURL || '') + (cfg.url || ''),
+          serverMsg: serverMsg ? String(serverMsg).slice(0, 500) : null,
+          responseData: error.response?.data ? JSON.stringify(error.response.data).slice(0, 2000) : null,
+          lastClick: lc ? (lc.desc + ' @' + lc.path) : null,
+          lastClickTs: lc ? lc.ts : null
+        });
+    } catch (_) {}
+    if (error.response && error.response.status === 401 && !isSessionEndpoint) {
+      // Si es un error de autenticación, cerrar sesión limpiamente.
+      // FIX 2026-09-27 (sesion zombie): antes solo se borraban 4 claves y quedaban
+      // mch_user_data + claves de rol; el AuthGuard veia mch_user_data y renderizaba
+      // la app como "logueada" con un token muerto -> cada fetch daba 401 en loop y
+      // la UI mostraba "No autenticado" con todo aparentemente iniciado.
+      // Ahora se borra TODA la identidad local y se va directo a /login.
       console.warn('Sesión expirada o inválida. Cerrando sesión...');
-      localStorage.removeItem('session_token');
-      localStorage.removeItem('isAuthenticated');
-      localStorage.removeItem('currentUser');
-      localStorage.removeItem('user_id');
+      [
+        'session_token', 'token', 'isAuthenticated', 'currentUser', 'user_id',
+        'mch_user_data', 'mch_user_email', 'mch_user_role', 'mch_current_role',
+        'mch_current_user_name',
+      ].forEach(k => localStorage.removeItem(k));
 
-      // Redirigir al inicio (que mostrará el Login)
-      if (window.location.pathname !== '/') {
-        window.location.href = '/';
+      // FIX 2026-09-21: no redirigir desde /login. El precache del AutoSyncEngine
+      // corre en cada arranque (incluso en /login sin sesion); redirigir ahi
+      // formaba un loop de recarga cada ~1s.
+      const _authPath = window.location.pathname;
+      if (_authPath !== '/login') {
+        window.location.href = '/login';
       }
     }
     return Promise.reject(error);
@@ -174,6 +216,22 @@ export const fetchProducts = async (search = '', inventoryId = '') => {
           await saveProductsLocal(delta.products);
           console.log(`[DeltaSync] Sincronización incremental completada: ${delta.products.length} productos actualizados.`);
         }
+        // RECONCILIACIÓN: borrar localmente los productos que ya NO existen en el server
+        // (evita "fantasmas" tipo tmp_qa_* del QA que quedan para siempre en la caché).
+        try {
+          const localIds = new Set(localCatalog.map(p => String(p.id)));
+          const fullRes = await api.get(`/products${inventoryId ? `?inventoryId=${encodeURIComponent(inventoryId)}` : ''}`, { timeout: 10000 });
+          if (Array.isArray(fullRes.data)) {
+            const serverIds = new Set(fullRes.data.map(p => String(p.id)));
+            const ghostIds = [...localIds].filter(id => !serverIds.has(id));
+            if (ghostIds.length > 0) {
+              await deleteProductsLocal(ghostIds);
+              console.log(`[DeltaSync] Reconciliación: ${ghostIds.length} productos eliminados de la caché local (ya no existen en el server).`);
+            }
+          }
+        } catch (reconErr) {
+          console.warn('[DeltaSync] Reconciliación fallida (no bloquea el flujo):', reconErr?.message);
+        }
         if (delta.server_time) {
           await setMetaLocal('last_catalog_sync', delta.server_time);
         }
@@ -189,9 +247,26 @@ export const fetchProducts = async (search = '', inventoryId = '') => {
     const res = await api.get(`/products${queryString}`, { timeout: 10000 });
     const products = res.data;
 
-    if (Array.isArray(products) && products.length > 0) {
-      saveProductsLocal(products).catch(() => {});
-      setMetaLocal('last_catalog_sync', new Date().toISOString()).catch(() => {});
+    if (Array.isArray(products)) {
+      // RECONCILIACIÓN en carga completa: purgar de la caché local cualquier producto
+      // que ya no exista en el server (fantasmas de QA o productos eliminados).
+      try {
+        const localCatalog2 = await getProductsLocal('', inventoryId);
+        if (localCatalog2 && localCatalog2.length > 0) {
+          const serverIds = new Set(products.map(p => String(p.id)));
+          const ghostIds = localCatalog2.map(p => String(p.id)).filter(id => !serverIds.has(id));
+          if (ghostIds.length > 0) {
+            await deleteProductsLocal(ghostIds);
+            console.log(`[CatalogSync] Reconciliación: ${ghostIds.length} productos fantasma eliminados de la caché local.`);
+          }
+        }
+      } catch (reconErr) {
+        console.warn('[CatalogSync] Reconciliación fallida (no bloquea):', reconErr?.message);
+      }
+      if (products.length > 0) {
+        saveProductsLocal(products).catch(() => {});
+        setMetaLocal('last_catalog_sync', new Date().toISOString()).catch(() => {});
+      }
     }
     return products;
   } catch (error) {
@@ -309,6 +384,17 @@ export const deleteProductsBulk = async (ids) => {
   return res.data;
 };
 
+// --- EXCEL-04: Etiquetas de productos ---
+export const fetchProductTags = async () => {
+  const res = await api.get('/product-tags');
+  return res.data;
+};
+
+export const createProductTag = async (name) => {
+  const res = await api.post('/product-tags', { name });
+  return res.data;
+};
+
 export const restoreBackup = async (backupData) => {
   const res = await api.post('/restore-json', backupData);
   return res.data;
@@ -350,11 +436,42 @@ export const unifyProducts = async (productIds, data) => {
 };
 
 // --- NEXUS ---
+// --- ENTRADAS HISTÓRICAS (entry docs) ---
+// company_id es opcional: el server filtra por empresa (e incluye siempre los
+// documentos legacy con company_id NULL). Sin parámetro mantiene el contrato viejo.
+export const fetchEntryDocs = async (params = {}) => {
+  const query = new URLSearchParams();
+  for (const key of ['company_id', 'inventory_id']) {
+    const value = params ? params[key] : undefined;
+    if (value !== undefined && value !== null && String(value).trim() !== '') query.set(key, String(value));
+  }
+  const qs = query.toString();
+  return (await api.get(`/entry-docs${qs ? `?${qs}` : ''}`)).data;
+};
+export const fetchEntryDoc = async (id) => (await api.get(`/entry-docs/${id}`)).data;
+export const createEntryDoc = async (payload) => (await api.post('/entry-docs', payload)).data;
+// Flujo de borradores avanzado. Mantiene compatibilidad con el POST histórico.
+export const createEntryDraft = async (payload) => (await api.post('/entry-docs/drafts', payload)).data;
+// El server expone la resolución como PATCH (no POST); antes apuntaba al verbo equivocado.
+export const resolveEntryDocItem = async (docId, itemId, payload) => (await api.patch(`/entry-docs/${docId}/items/${itemId}/resolve`, payload)).data;
+export const applyEntryDoc = async (id) => (await api.post(`/entry-docs/${id}/apply`)).data;
+// Acciones auditables: archivar un borrador nunca borra su evidencia; anular una
+// aplicada requiere motivo para que el backend haga la compensación registrada.
+export const archiveEntryDoc = async (id) => (await api.post(`/entry-docs/${id}/archive`)).data;
+export const voidEntryDoc = async (id, reason) => (await api.post(`/entry-docs/${id}/void`, { reason })).data;
+export const updateEntryDocHeader = async (id, patch) => (await api.patch(`/entry-docs/${id}`, patch)).data;
+export const updateEntryDocItems = async (id, payload) => (await api.put(`/entry-docs/${id}/items`, payload)).data;
+
 export const fetchNexusNodes = async (archived = false) => (await api.get(`/nexus/nodes?${archived ? 'archived=true' : 'active=true'}`)).data;
 export const createNexusNode = async node => (await api.post('/nexus/nodes', node)).data;
 export const updateNexusNode = async (id, patch) => (await api.patch(`/nexus/nodes/${id}`, patch)).data;
 export const archiveNexusNode = async id => (await api.post(`/nexus/nodes/${id}/archive`)).data;
 export const restoreNexusNode = async id => (await api.post(`/nexus/nodes/${id}/restore`)).data;
 export const deleteNexusNodePermanent = async id => (await api.delete(`/nexus/nodes/${id}`)).data;
+
+// QA tarea 12: mermas con evidencia
+export const fetchMermas = async (inventory = '', limit = 8) =>
+  (await api.get('/mermas', { params: { inventory: inventory || undefined, limit } })).data;
+export const createMerma = async (payload) => (await api.post('/mermas', payload)).data;
 
 export default api;

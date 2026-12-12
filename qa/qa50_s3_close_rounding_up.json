@@ -1,0 +1,58 @@
+{
+ "success": true,
+ "session_id": 9,
+ "wage": 30,
+ "wage_settlement": {
+  "requested": false,
+  "settled": 0,
+  "deferred": 0,
+  "wage_payment_id": null,
+  "cash_delivered": 660
+ },
+ "business_settlement": {
+  "business": "MCH",
+  "deliveries": [
+   {
+    "currency": "mn",
+    "amount": 660
+   }
+  ]
+ },
+ "rounding": {
+  "base_cash": 660,
+  "rounded_cash": 700,
+  "adjustment": 40
+ },
+ "accumulated": {
+  "current_session_wage": 30,
+  "previous_sessions_wage": 0,
+  "total_pending_wage": 30,
+  "pending_sessions_count": 1
+ },
+ "summary": {
+  "sales": {
+   "total": 800,
+   "cash": 800,
+   "transfer": 0
+  },
+  "cost": {
+   "total": 200
+  },
+  "expenses": {
+   "total": 0,
+   "cash": 0,
+   "transfer": 0
+  },
+  "injections": {
+   "total": 0
+  },
+  "session_fund": 1000,
+  "final": {
+   "cash": 660,
+   "transfer": 0,
+   "total": 660,
+   "leftover_cash": 0,
+   "cash_delivered": 660
+  }
+ }
+}

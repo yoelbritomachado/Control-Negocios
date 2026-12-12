@@ -69,10 +69,11 @@ const ProductTable = ({
   };
 
   const getStock = (product) => {
-    if (currentInventory && product.inventory && product.inventory[currentInventory] !== undefined) {
+    if (!currentInventory) return 0;
+    if (product.inventory && product.inventory[currentInventory] !== undefined) {
       return product.inventory[currentInventory];
     }
-    return product.quantity ?? product.total_quantity ?? 0;
+    return 0;
   };
 
   const handleDelete = async (productId) => {
@@ -152,6 +153,13 @@ const ProductTable = ({
                 {product.label_color && product.label_color !== 'none' && (
                   <div className="absolute top-5 left-5 bg-black/60 text-white rounded-full p-1.5 shadow-md pointer-events-none">
                     <FaTag className="text-xs" />
+                  </div>
+                )}
+
+                {/* EXCEL-04: badge de etiqueta */}
+                {product.tag_name && (
+                  <div className="absolute bottom-1 left-3 max-w-[calc(100%-1.5rem)] bg-black/60 text-white text-[10px] font-bold px-2 py-0.5 rounded-full shadow-md pointer-events-none truncate">
+                    {product.tag_name}
                   </div>
                 )}
               </div>

@@ -13,13 +13,19 @@ const getAuthHeaders = () => {
     return token ? { ...h, 'Authorization': `Bearer ${token}` } : h;
 };
 
-export async function apiGetInventories(companyId) {
+export async function apiGetInventories(companyId, { timeout = 10000 } = {}) {
+    // FIX 2026-09-21 (POS pantalla azul): fetch sin timeout colgaba para siempre
+    // en redes inestables -> InventoryAwarePOS renderizaba null eternamente.
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeout);
     let res;
     try {
         const qs = companyId ? `?company_id=${encodeURIComponent(companyId)}` : '';
-        res = await fetch(`${API_URL}/inventories${qs}`, { headers: getAuthHeaders() });
+        res = await fetch(`${API_URL}/inventories${qs}`, { headers: getAuthHeaders(), signal: ctl.signal });
     } catch (_) {
         throw new Error('No se pudo contactar al backend (¿sin conexión?).');
+    } finally {
+        clearTimeout(timer);
     }
     if (res.status === 404) {
         throw new Error('Backend sin soporte aún');

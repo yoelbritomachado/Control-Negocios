@@ -318,6 +318,18 @@ export default function UsersPage() {
       }
     }
 
+    // Carnet de identidad obligatorio: número y foto (regla del negocio)
+    if (!editingUser) {
+      if (!formData.dni_number || !formData.dni_number.trim()) {
+        alert('El número de carnet de identidad es obligatorio.');
+        return;
+      }
+      if (!formData.dni_front) {
+        alert('La foto del carnet de identidad es obligatoria. Usa la cámara o la galería.');
+        return;
+      }
+    }
+
     // Validación de Teléfono Móvil de Cuba (+53 5XXXXXXX o 5XXXXXXX)
     if (formData.phone && formData.phone.trim()) {
       const cleanPhone = formData.phone.replace(/[\s\-()]/g, '');

@@ -406,3 +406,16 @@
 .animate-burst-pop { animation: burst-pop 0.45s cubic-bezier(0.34, 1.56, 0.64, 1) both; }
 .animate-burst-ring { animation: burst-ring 0.7s ease-out both; }
 .animate-burst-particle { animation: burst-particle 0.6s cubic-bezier(0.16, 0.84, 0.44, 1) both; }
+
+/* EXCEL-12: celebración de bonus (partículas flotantes + pop del toast) */
+@keyframes bonus-float {
+  0% { transform: translateY(30px) scale(0.4); opacity: 0; }
+  15% { opacity: 1; }
+  100% { transform: translateY(-140px) translateX(var(--drift, 0px)) scale(1.1); opacity: 0; }
+}
+.animate-bonus-float { animation: bonus-float 2.6s ease-out both; }
+@keyframes bonus-pop {
+  0% { transform: scale(0.7) translateY(-8px); opacity: 0; }
+  60% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}

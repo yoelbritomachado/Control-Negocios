@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import { NODE_TYPES, VISUAL_CONFIG } from './nexus.types';
 
@@ -149,6 +149,10 @@ export const NexusMinimap = ({
 }) => {
   const scale = 0.12; // 20% más pequeño (antes 0.15)
   const padding = 8;
+  // FIX 2026-11-30: el minimapa tapaba el nodo ALMACÉN y sus conexiones.
+  // Ahora arranca COLAPSADO: una pastilla "Mapa" abajo a la izquierda que el
+  // usuario expande cuando lo necesita.
+  const [open, setOpen] = useState(false);
 
   const bounds = useMemo(() => {
     if (nodes.length === 0) return { minX: 0, minY: 0, maxX: 1000, maxY: 800 };
@@ -168,8 +172,16 @@ export const NexusMinimap = ({
   const height = (bounds.maxY - bounds.minY) * scale + padding * 2;
 
   return (
-    <div className={`absolute bottom-4 left-4 z-40 backdrop-blur-sm rounded-lg border p-1.5 shadow-2xl transition-colors duration-300 ${isDark ? 'bg-slate-900/90 border-slate-700' : 'bg-white/90 border-slate-200'}`}>
-      <div className={`text-[9px] mb-0.5 text-center font-medium transition-colors duration-300 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Vista General</div>
+    <div className={`absolute bottom-4 left-4 z-40 backdrop-blur-sm rounded-lg border shadow-2xl transition-colors duration-300 ${open ? 'p-1.5' : 'px-2 py-1'} ${isDark ? 'bg-slate-900/90 border-slate-700' : 'bg-white/90 border-slate-200'}`}>
+      <button
+        type="button"
+        onClick={() => setOpen(o => !o)}
+        className={`flex w-full items-center justify-center gap-1 text-[9px] font-medium transition-colors duration-300 ${isDark ? 'text-slate-400 hover:text-slate-200' : 'text-slate-500 hover:text-slate-700'}`}
+        title={open ? 'Ocultar minimapa' : 'Mostrar minimapa'}
+      >
+        {open ? '▾' : '▸'} Vista General
+      </button>
+      {open && (
       <svg 
         width={width} 
         height={height}
@@ -226,6 +238,7 @@ export const NexusMinimap = ({
           />
         )}
       </svg>
+      )}
     </div>
   );
 };

@@ -1,11 +1,11 @@
-import React, { useState, useCallback, useRef, useEffect } from 'react';
+import React, { useState, useCallback, useRef, useEffect, useLayoutEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { useCart } from '../components/CartProvider';
 import { 
   Plus, ZoomIn, ZoomOut, Maximize2, Minimize2, Grid3X3,
   Crown, Building2, Shield, Package, Store, Users,
-  Check, X, AlertCircle, Scan,
+  Check, X, AlertCircle, Scan, ShieldAlert,
   AlignVerticalJustifyCenter, AlignHorizontalJustifyCenter, GitBranch, Minus,
   Archive, RotateCcw, Trash2
 } from 'lucide-react';
@@ -473,6 +473,7 @@ export const NexusManager = () => {
     createNode,
     updateNode,
     deleteNode,
+    detachNode,
     restoreNode,
     deletePermanent,
     moveNode,
@@ -531,6 +532,9 @@ export const NexusManager = () => {
   const [disconnectingFrom, setDisconnectingFrom] = useState(null); // { node, parentId }
   const [tempLine, setTempLine] = useState(null);
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
+  // Yoe (11-sep): confirmación antes de desconectar — un toque accidental en la
+  // línea/bolita no debe cortar la conexión sin avisar qué consecuencias tiene.
+  const [pendingDisconnect, setPendingDisconnect] = useState(null); // { node, parentId }
   
   const containerRef = useRef(null);
   const panStart = useRef({ x: 0, y: 0 });
@@ -542,6 +546,7 @@ export const NexusManager = () => {
   // Usamos refs para medir la altura real de cada nodo en el DOM
   const nodeRefs = useRef({});
   const nodeHeights = useRef({});
+  const [, setNodeMeasurementsVersion] = useState(0);
 
   // Convertir coordenadas
   const screenToCanvas = (screenX, screenY) => ({
@@ -641,80 +646,90 @@ export const NexusManager = () => {
   }, [nodes.length, handleFitView]);
 
   // Auto-layout vertical: Eje central con Dueño -> Empresa -> Almacén -> Puntos de Venta -> Vendedores
+  // Yoe (11-sep): los hijos se alinean DEBAJO DE SU PADRE (sub-árbol), no en filas globales
+  // por tipo — antes todos los POS iban a una fila compartida y las líneas se cruzaban
+  // cuando el almacén MR quedaba a la izquierda y sus POS a la derecha.
   const handleAutoLayoutVertical = useCallback(() => {
     if (nodes.length === 0) return;
 
-    // Clasificar nodos por niveles jerárquicos
-    const levels = {
-      owner: [],      // Nivel 0: Dueño
-      company: [],    // Nivel 1: Empresa
-      admin: [],      // Nivel 2: Admin (lateral izquierdo de Almacén)
-      warehouse: [],  // Nivel 2: Almacén (eje central)
-      pos: [],        // Nivel 3: Puntos de Venta (MCH1, MCH2)
-      seller: [],     // Nivel 4: Vendedores
-      other: []       // Otros
-    };
-
-    nodes.forEach(node => {
-      const type = (node.type || '').toLowerCase().replace(/_/g, ' ').replace(/-/g, ' ').trim();
-      if (type === 'dueño' || type === 'dueno' || type === 'owner') levels.owner.push(node);
-      else if (type === 'empresa' || type === 'company') levels.company.push(node);
-      else if (type === 'administrador' || type === 'admin') levels.admin.push(node);
-      else if (type === 'almacén' || type === 'almacen' || type === 'warehouse') levels.warehouse.push(node);
-      else if (type === 'punto de venta' || type === 'puntodeventa' || type === 'pos' || type === 'kiosco') levels.pos.push(node);
-      else if (type === 'vendedor' || type === 'seller') levels.seller.push(node);
-      else levels.other.push(node);
-    });
-
     const HORIZONTAL_GAP = 320;
     const VERTICAL_GAP = 240;
-    const centerX = 600;
-    let currentY = 100;
 
-    const arrangeRow = (nodeList, y, cX = centerX) => {
-      if (nodeList.length === 0) return;
-      const totalWidth = (nodeList.length - 1) * HORIZONTAL_GAP;
-      const startX = cX - totalWidth / 2;
-      const posMap = {};
-      nodeList.forEach((n, idx) => {
-        const newPos = { x: Math.round(startX + idx * HORIZONTAL_GAP), y: Math.round(y) };
-        posMap[n.id] = newPos;
-        updateNode(n.id, {
-          position: newPos
-        });
-      });
-      saveMultipleNodePositionsLocal(posMap);
+    // --- Construir árbol real por parentIds/parentId ---
+    const childrenOf = {};
+    const parentOf = {};
+    nodes.forEach(n => {
+      const parents = n.parentIds?.length ? n.parentIds : (n.parentId ? [n.parentId] : []);
+      parentOf[n.id] = parents[0] || null;
+      (childrenOf[parents[0] || 'ROOT'] = childrenOf[parents[0] || 'ROOT'] || []).push(n.id);
+    });
+
+    // Raíces: nodos sin padre, pero con orden por tipo (Dueño primero, luego Empresa, etc.)
+    const typeRank = (t) => {
+      const type = (t || '').toLowerCase().replace(/_/g, ' ').replace(/-/g, ' ').trim();
+      if (type === 'dueño' || type === 'dueno' || type === 'owner') return 0;
+      if (type === 'empresa' || type === 'company') return 1;
+      if (type === 'almacén' || type === 'almacen' || type === 'warehouse') return 2;
+      if (type === 'administrador' || type === 'admin') return 2;
+      if (type === 'punto de venta' || type === 'puntodeventa' || type === 'pos' || type === 'kiosco') return 3;
+      if (type === 'vendedor' || type === 'seller') return 4;
+      return 5;
     };
+    const roots = (childrenOf['ROOT'] || []).slice().sort((a, b) => {
+      const na = nodes.find(n => n.id === a), nb = nodes.find(n => n.id === b);
+      return typeRank(na?.type) - typeRank(nb?.type);
+    });
 
-    // 1. Dueño (Nivel 0)
-    const ownerHeight = levels.owner.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 160);
-    arrangeRow(levels.owner, currentY);
-    if (levels.owner.length > 0) currentY += ownerHeight + 80;
+    // Sub-árboles colgantes (nodos cuyo padre no existe en el canvas): tratarlos como raíz
+    nodes.forEach(n => {
+      const p = parentOf[n.id];
+      if (p && !nodes.some(x => x.id === p)) {
+        roots.push(n.id);
+        childrenOf['ROOT'] = childrenOf['ROOT'] || [];
+        if (!childrenOf['ROOT'].includes(n.id)) childrenOf['ROOT'].push(n.id);
+      }
+    });
 
-    // 2. Empresa (Nivel 1)
-    const companyHeight = levels.company.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 160);
-    arrangeRow(levels.company, currentY);
-    if (levels.company.length > 0) currentY += companyHeight + 80;
+    // Medir ancho de cada sub-árbol (en "slots" de HORIZONTAL_GAP) y asignar X en orden DFS
+    const subtreeSlots = {};
+    const measure = (id) => {
+      const kids = childrenOf[id] || [];
+      if (kids.length === 0) { subtreeSlots[id] = 1; return 1; }
+      let slots = 0;
+      kids.forEach(k => { slots += measure(k); });
+      subtreeSlots[id] = Math.max(slots, 1);
+      return subtreeSlots[id];
+    };
+    roots.forEach(r => measure(r));
 
-    // 3. Admin & Almacén (Nivel 2)
-    const level2 = [...levels.admin, ...levels.warehouse];
-    const level2Height = level2.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 220);
-    arrangeRow(level2, currentY);
-    if (level2.length > 0) currentY += level2Height + 90;
+    const positions = {};
+    let slotCursor = 0;
+    let maxDepthY = 100;
+    // DFS asignando slots solo a hojas
+    const placeTree = (id, depth) => {
+      const node = nodes.find(n => n.id === id);
+      if (!node) return;
+      const kids = childrenOf[id] || [];
+      if (kids.length === 0) {
+        positions[id] = { x: Math.round(100 + slotCursor * HORIZONTAL_GAP), y: Math.round(100 + depth * VERTICAL_GAP) };
+        maxDepthY = Math.max(maxDepthY, positions[id].y);
+        slotCursor += 1;
+        return;
+      }
+      const mySlotStart = slotCursor;
+      const childDepth = depth + 1;
+      kids.forEach(k => placeTree(k, childDepth));
+      // Padre centrado sobre el rango de slots que ocupan sus hijos
+      const mySlotEnd = slotCursor - 1;
+      const midSlot = (mySlotStart + mySlotEnd) / 2;
+      positions[id] = { x: Math.round(100 + midSlot * HORIZONTAL_GAP), y: Math.round(100 + depth * VERTICAL_GAP) };
+      maxDepthY = Math.max(maxDepthY, positions[id].y);
+    };
+    roots.forEach(r => placeTree(r, 0));
 
-    // 4. Puntos de Venta (Nivel 3: MCH 1, MCH 2)
-    const posHeight = levels.pos.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 200);
-    arrangeRow(levels.pos, currentY);
-    if (levels.pos.length > 0) currentY += posHeight + 90;
-
-    // 5. Vendedores (Nivel 4: Hijos de POS, ubicados al fondo)
-    const sellerHeight = levels.seller.reduce((max, n) => Math.max(max, getNodeHeight(n.id)), 160);
-    arrangeRow(levels.seller, currentY);
-    if (levels.seller.length > 0) currentY += sellerHeight + 80;
-
-    // 6. Otros
-    arrangeRow(levels.other, currentY);
-
+    // Persistir todas las posiciones
+    Object.entries(positions).forEach(([id, pos]) => updateNode(id, { position: pos }));
+    saveMultipleNodePositionsLocal(positions);
     setTimeout(() => handleFitView(), 150);
   }, [nodes, updateNode, handleFitView]);
 
@@ -868,23 +883,27 @@ export const NexusManager = () => {
     const type = (node.type || '').toLowerCase();
     const nodeId = (node.id || '').toLowerCase();
 
-    // 1. Almacén Central -> Ir a Inventario de Almacén
-    if (type === 'almacén' || type === 'almacen' || nodeId.includes('inventory_alm')) {
-      setCurrentInventory('alm');
-      navigate('/inventario');
-      return;
-    }
+    // 1. Almacén -> Ir a Inventario de ese almacén (cualquier sede warehouse, no solo 'alm')
+        if (type === 'almacén' || type === 'almacen' || type === 'warehouse') {
+          const invId = node.id?.startsWith('nexus_inventory_') ? node.id.replace('nexus_inventory_', '') : '';
+          setCurrentInventory(invId || 'alm');
+          navigate('/inventario');
+          return;
+        }
 
-    // 2. Puntos de Venta (MCH1, MCH2, etc.) -> Ir a Inventario de esa sede
-    if (type === 'punto_de_venta' || type === 'pos' || nodeId.includes('inventory_mch')) {
-      if (nodeId.includes('mch1')) {
-        setCurrentInventory('mch1');
-      } else if (nodeId.includes('mch2')) {
-        setCurrentInventory('mch2');
-      }
-      navigate('/inventario');
-      return;
-    }
+        // 2. Puntos de Venta (MCH1, MCH2, etc.) -> Ir a Inventario de esa sede
+        if (type === 'punto_de_venta' || type === 'pos') {
+          if (nodeId.includes('mch1')) {
+            setCurrentInventory('mch1');
+          } else if (nodeId.includes('mch2')) {
+            setCurrentInventory('mch2');
+          } else {
+            const invId = node.id?.startsWith('nexus_inventory_') ? node.id.replace('nexus_inventory_', '') : '';
+            if (invId) setCurrentInventory(invId);
+          }
+          navigate('/inventario');
+          return;
+        }
 
     // 3. Dueño -> Ir a configurar usuario Dueño
     if (type === 'dueño' || type === 'dueno' || type === 'owner') {
@@ -1028,11 +1047,10 @@ export const NexusManager = () => {
 
       // Si no cayó sobre el mismo nodo padre ni el mismo hijo (soltó en el vacío o en otro)
       if (!targetNode || targetNode.id !== disconnectingFrom.node.id) {
-        disconnectNode(disconnectingFrom.node.id, disconnectingFrom.parentId);
-        if (targetNode && targetNode.id !== disconnectingFrom.parentId) {
-          // Si lo soltó directamente sobre otro nodo hijo válido, conectarlo a él
-          connectNodes(disconnectingFrom.parentId, targetNode.id);
-        }
+        // Yoe (11-sep): pedir confirmación en vez de desconectar al instante.
+        // Si soltó sobre otro nodo, eso es un RE-conexión (menos destructivo) — se confirma igual
+        // porque mueve la jerarquía, pero el mensaje aclara ambos efectos.
+        setPendingDisconnect({ node: disconnectingFrom.node, parentId: disconnectingFrom.parentId, reattachTo: targetNode?.id || null });
       }
     }
     
@@ -1129,29 +1147,41 @@ export const NexusManager = () => {
       setConnectingFrom(node);
     };
 
-  // Función para registrar la altura de un nodo
-  const registerNodeRef = (id, el) => {
+  // Registrar el contenedor de cada nodo. La medición se sincroniza en el
+  // layout effect para que las aristas no se tracen con el fallback inicial.
+  const registerNodeRef = useCallback((id, el) => {
     if (el) {
       nodeRefs.current[id] = el;
-      // Medir la altura real del elemento
-      const height = el.getBoundingClientRect().height / zoom; // Ajustar por zoom
-      nodeHeights.current[id] = height;
+    } else {
+      // El callback ref inline se desmonta y vuelve a montar en cada render.
+      // Conservamos la última altura para no volver al fallback entre ambos pasos.
+      delete nodeRefs.current[id];
     }
-  };
+  }, []);
 
   // Obtener la altura real de un nodo (con fallback a 160)
   const getNodeHeight = (nodeId) => {
     return nodeHeights.current[nodeId] || 160;
   };
 
-  // Re-medir alturas cuando cambia el zoom o los nodos
-  useEffect(() => {
+  // Medir antes de pintar y forzar una sola actualización cuando cambie alguna
+  // altura. Mutar nodeHeights.current no renderizaba de nuevo; por eso el SVG
+  // conservaba el startY calculado con 160px hasta el primer pan/zoom.
+  useLayoutEffect(() => {
+    let measurementsChanged = false;
+
     Object.entries(nodeRefs.current).forEach(([id, el]) => {
-      if (el) {
-        const height = el.getBoundingClientRect().height / zoom;
+      if (!el) return;
+      const height = el.getBoundingClientRect().height / zoom;
+      if (Math.abs((nodeHeights.current[id] || 0) - height) > 0.5) {
         nodeHeights.current[id] = height;
+        measurementsChanged = true;
       }
     });
+
+    if (measurementsChanged) {
+      setNodeMeasurementsVersion(version => version + 1);
+    }
   }, [zoom, nodes]);
 
   // Generar path según estilo de línea
@@ -1177,6 +1207,12 @@ export const NexusManager = () => {
       parentList.forEach(pId => {
         const parent = nodes.find(p => p.id === pId);
         if (!parent) return;
+        // Invariante de negocio: una empresa nunca conecta directamente con un POS.
+        // Filtrar también en el render evita líneas fantasma si parent_ids o la caché
+        // offline contienen relaciones antiguas/corruptas, aunque parent_id sea correcto.
+        const parentType = String(parent.type || '').toLowerCase();
+        const childType = String(n.type || '').toLowerCase();
+        if (parentType === 'empresa' && ['punto_de_venta', 'punto de venta', 'pos'].includes(childType)) return;
 
         // Usar alturas reales medidas del DOM
         const parentHeight = getNodeHeight(parent.id);
@@ -1336,6 +1372,7 @@ export const NexusManager = () => {
                 }
               }}
               onDelete={() => deleteNode(node.id)}
+              onDetach={() => detachNode(node.id)}
               onTouchStart={(e) => {
                 if (isConnectingMode) {
                   e.stopPropagation();
@@ -1461,6 +1498,72 @@ export const NexusManager = () => {
           Cancelar conexión
         </button>
       )}
+
+      {/* Yoe (11-sep): pop-up de confirmación de desconexión con resumen de consecuencias */}
+      {pendingDisconnect && (() => {
+        const child = pendingDisconnect.node;
+        const parent = nodes.find(n => n.id === pendingDisconnect.parentId);
+        const childType = (child.type || '').toLowerCase();
+        const isUserNode = ['vendedor', 'administrador', 'dueño', 'dueno', 'seller', 'admin', 'owner'].includes(childType);
+        const childName = child.name || child.id;
+        const parentName = nodes.find(n => n.id === pendingDisconnect.parentId)?.name || 'el nodo padre';
+        const reattachName = pendingDisconnect.reattachTo ? (nodes.find(n => n.id === pendingDisconnect.reattachTo)?.name || pendingDisconnect.reattachTo) : null;
+        const willUnlink = isUserNode && (child.parentIds?.length || (child.parentId ? 1 : 0)) <= 1;
+
+        const consequences = isUserNode
+          ? (willUnlink
+              ? `⚠️ Este usuario QUEDARÁ SIN AUTORIZACIÓN PARA TRABAJAR (no podrá iniciar sesión hasta que lo reconectes).`
+              : `El usuario mantiene otras conexiones — seguirá autorizado.`)
+          : (childType.includes('almac') || childType === 'warehouse'
+              ? `El almacén sigue operando normalmente — esto solo cambia su posición en el árbol de Nexus (efecto visual/jerárquico).`
+              : `El inventario sigue operando normalmente — esto solo cambia su posición en el árbol de Nexus.`);
+
+        return (
+          <div className="absolute inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm" onMouseDown={(e) => e.stopPropagation()}>
+            <div className={`w-[92%] max-w-md rounded-2xl border shadow-2xl p-5 ${isDark ? 'bg-slate-900 border-slate-700' : 'bg-white border-slate-200'}`}>
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/15 flex items-center justify-center flex-shrink-0">
+                  <ShieldAlert className="w-5 h-5 text-amber-400" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className={`text-base font-bold ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                    {reattachName ? '¿Mover conexión?' : '¿Desconectar nodo?'}
+                  </h3>
+                  <p className={`text-sm mt-1 ${isDark ? 'text-slate-300' : 'text-slate-600'}`}>
+                    {reattachName
+                      ? <>Se desconectará <b>{childName}</b> de <b>{parentName}</b> y se conectará a <b>{reattachName}</b>.</>
+                      : <>Se cortará la conexión entre <b>{childName}</b> y <b>{parentName}</b>.</>}
+                  </p>
+                  <div className={`mt-2 text-xs rounded-lg p-2.5 border ${isDark ? 'bg-slate-800/60 border-slate-700 text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-600'}`}>
+                    <div className="font-semibold mb-0.5">Qué pasa si lo desconectás:</div>
+                    {consequences}
+                    {!isUserNode && <div className="mt-1 opacity-80">Es reversible: podés volver a arrastrar la bolita de conexión para reconectarlo.</div>}
+                  </div>
+                </div>
+              </div>
+              <div className="flex gap-2 justify-end mt-4">
+                <button
+                  onClick={() => setPendingDisconnect(null)}
+                  className={`px-4 py-2 rounded-xl text-sm font-medium border transition-colors ${isDark ? 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-600' : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'}`}
+                >
+                  Cancelar
+                </button>
+                <button
+                  onClick={() => {
+                    const { node, parentId, reattachTo } = pendingDisconnect;
+                    disconnectNode(node.id, parentId);
+                    if (reattachTo && reattachTo !== parentId) connectNodes(parentId, reattachTo);
+                    setPendingDisconnect(null);
+                  }}
+                  className="px-4 py-2 rounded-xl text-sm font-semibold bg-red-600 hover:bg-red-500 text-white shadow-lg transition-colors"
+                >
+                  {reattachName ? 'Sí, mover' : 'Sí, desconectar'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -3,7 +3,7 @@
  * Defensivo: 404 → "Backend sin soporte aún", sin crash.
  * Contrato: GET /api/companies → [{id,name,logo,is_default,inventories_count}]
  *           POST /api/companies {name, logo?}
- *           PUT  /api/companies/:id {name?, logo?}  (logo base64)
+ *           PUT  /api/companies/:id {name?, logo?}
  * Regla de negocio (Yoe): NO existe eliminar empresa desde este selector.
  */
 const API_URL = import.meta.env.VITE_API_URL || '/api';
@@ -31,11 +31,18 @@ export async function apiGetCompanies() {
     return Array.isArray(data) ? data : (Array.isArray(data?.companies) ? data.companies : []);
 }
 
+// Avisar a las demás vistas montadas en esta pestaña que cambió la lista.
+// El evento storage no se dispara en la misma pestaña.
+export function notifyCompaniesChanged(company) {
+    if (typeof window === 'undefined') return;
+    window.dispatchEvent(new CustomEvent('mch_companies_changed', { detail: company || null }));
+}
+
 export async function apiCreateCompany(name, logo) {
     let res;
     try {
         const body = { name: String(name || '').trim() };
-        if (logo) body.logo = logo; // dataURL base64 (opcional)
+        if (logo) body.logo = logo;
         res = await fetch(`${API_URL}/companies`, {
             method: 'POST',
             headers: getAuthHeaders(),
@@ -55,11 +62,11 @@ export async function apiCreateCompany(name, logo) {
         } catch (_) { /* cuerpo no JSON */ }
         throw new Error(msg);
     }
-    return res.json();
+    const created = await res.json();
+    notifyCompaniesChanged(created);
+    return created;
 }
 
-// TODO multi-empresa-nexus: edición de nombre/logo para "Limpieza / Reset selectivo"
-// futuro en Configuración (espec §3). Por ahora no se usa desde el selector.
 export async function apiUpdateCompany(id, { name, logo } = {}) {
     let res;
     try {
@@ -77,5 +84,7 @@ export async function apiUpdateCompany(id, { name, logo } = {}) {
     if (!res.ok) {
         throw new Error(`Error al actualizar la empresa (HTTP ${res.status})`);
     }
-    return res.json();
+    const updated = await res.json();
+    notifyCompaniesChanged(updated);
+    return updated;
 }

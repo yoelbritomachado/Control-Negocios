@@ -78,6 +78,7 @@ function AnimatedNumber({
             return new Intl.NumberFormat('es-CU', {
                 minimumFractionDigits: decimals,
                 maximumFractionDigits: decimals,
+                useGrouping: false, // sin comas de miles (decisión Yoe: 595250.00, no 595,250.00)
             }).format(num);
         }
         return num.toFixed(decimals);

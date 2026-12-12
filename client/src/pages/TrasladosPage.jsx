@@ -26,10 +26,13 @@ import { getProductsLocal, savePendingTransfer, applyLocalTransferStock } from '
 
 const API_URL = import.meta.env.VITE_API_URL || '/api';
 
+// FIX QA-11 (2026-12-01): el fallback usaba ids inexistentes ('alm','mch1',
+// 'mch2'). Si /api/inventories fallaba, la UI permitia crear traslados hacia
+// inventarios fantasma. Ahora apunta a los ids reales de la tabla inventories.
 const DEFAULT_INVENTORIES = [
-    { id: 'alm', label: 'Almacén', type: 'alm' },
-    { id: 'mch1', label: 'MCH 1', type: 'pv' },
-    { id: 'mch2', label: 'MCH 2', type: 'pv' },
+    { id: 'almacen', label: 'Almacén', type: 'alm' },
+    { id: 'mis_ch_1', label: 'MCH 1', type: 'pv' },
+    { id: 'mis_ch_2', label: 'MCH 2', type: 'pv' },
 ];
 
 export default function TrasladosPage() {
@@ -71,6 +74,19 @@ export default function TrasladosPage() {
             }
         };
         loadInventories();
+    }, []);
+
+    // FIX 2026-09-26: el origen del traslado seguia al inventario activo global solo
+    // al montar. Al cambiar de empresa (CAMBIAR) el inventario se limpia y esta pagina
+    // quedaba mostrando productos del inventario viejo. Ahora se sincroniza con el
+    // evento que emite CartProvider en cada cambio de inventario activo.
+    useEffect(() => {
+        const onInventoryChange = (e) => {
+            const inv = (e && e.detail) || '';
+            setSourceInventory(inv || 'alm');
+        };
+        window.addEventListener('mch_inventory_changed', onInventoryChange);
+        return () => window.removeEventListener('mch_inventory_changed', onInventoryChange);
     }, []);
 
     const [submitting, setSubmitting] = useState(false);

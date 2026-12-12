@@ -5,6 +5,7 @@ dist/
 build/
 client/dist/
 client/dev-dist/
+client/dist[._]*/
 
 # Env & secrets
 .env
@@ -26,6 +27,7 @@ ngrok.exe
 _trash/
 _backups/
 backups/
+server/backups_qa/
 temp_extract/
 *.log
 *.txt
@@ -37,8 +39,10 @@ server/logs/
 server/error_log.txt
 server/server_output.log
 server/error.log
+.qa-loop/
+tablet_state.json
 
-# Databases & User Data
+# Databases & User Data (NUNCA subir datos reales del negocio)
 *.db
 *.db-journal
 *.sqlite
@@ -50,6 +54,21 @@ server/mch_control.db*
 database.sqlite
 server/database.sqlite
 server/uploads/
+uploads/
+client/public/uploads/
+
+# Imágenes y binarios pesados (se piden aparte si hacen falta)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.mp4
+*.pdf
+
+# Entregas de auditoría: son .txt y SÍ deben subirse
+!docs/auditoria_gemini/*.txt
+!docs/auditoria_gemini/**/*.txt
 
 # Agent metadata
 .agent/
@@ -59,3 +78,6 @@ CLAW_PROJECT_MANIFEST.md
 MEMORIA_*.md
 RAILWAY_DEPLOY.md
 Procfile
+
+# Sandbox de pruebas de caja (nunca se versiona)
+.qa_sandbox/

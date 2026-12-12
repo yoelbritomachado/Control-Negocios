@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CRM Michulerías — Hub de Documentación</title>
+<link rel="stylesheet" href="css/hub.css">
+</head><body>
+<div class="layout">
+<div id="hub-sidebar"></div>
+<main id="hub-main">
+<div class="hero">
+  <h1>CRM Michulerías — Hub de Documentación</h1>
+  <p>Web <b>oficial</b> y única de documentación. Multipágina, visual y navegable 100% offline (file://, sin red).</p>
+  <p>Actualizada al <b>16/09/2026</b> — incluye la fase 14-16 sep (commits <code>80b260a</code> y <code>fc34d41</code>).</p>
+  <div class="chips">
+    <span class="chip">Backend <b>server/index.js</b> ~11.5k líneas + 6 módulos</span>
+    <span class="chip">SQLite <b>server/inventory.db</b></span>
+    <span class="chip">Frontend <b>25 páginas</b> React + Vite</span>
+    <span class="chip">Offline <b>IndexedDB + PWA + QR</b></span>
+    <span class="chip">421 commits</span>
+  </div>
+</div>
+
+<h2 id="resumen">Qué hay en este hub</h2>
+<div class="cards">
+  <a class="card" href="history.html"><div class="icon">📅</div><h3>Cronología</h3><p>Historia completa desde el initial commit (24/12/2025) hasta fc34d41 (16/09/2026): 10 fases + hitos con fecha y fuente.</p></a>
+  <a class="card" href="state.html"><div class="icon">🧩</div><h3>Estado actual verificado</h3><p>Módulos con endpoints, tablas SQLite (con filas actuales), stores offline y páginas — todo trazable a las matrices _mat_*.md.</p></a>
+  <a class="card" href="rules.html"><div class="icon">📏</div><h3>Reglas de negocio</h3><p>Lista canónica vigente: sesión = 1 día, caja calculada, 5% vendedor, redondeo a centenas, divisas global… con línea de código.</p></a>
+  <a class="card" href="pending.html"><div class="icon">⏳</div><h3>Pendientes</h3><p>Clasificados HECHO / PENDIENTE / PAUSADO / BLOQUEADO con filtros por módulo, estado y prioridad. Cruce 1 a 1 contra _mat_pendientes_no_hechos.md.</p></a>
+  <a class="card" href="visuals.html"><div class="icon">📊</div><h3>Visuales & QA</h3><p>Gráficos SVG offline con datos verificables, galería de screenshots, Antes/Ahora, arquitectura técnica y problemas resueltos con evidencia.</p></a>
+  <a class="card" href="legacy.html"><div class="icon">🗄️</div><h3>Legado</h3><p>Los 3 HTML antiguos, conservados intactos y alcanzables con badge LEGADO.</p></a>
+</div>
+
+<h2 id="correcciones">Correcciones aplicadas (contra documentos desactualizados)</h2>
+<p>El hub corrige contradicciones detectadas en la documentación previa, verificando contra MASTER_TASKLIST.md y git log:</p>
+<ul>
+  <li><b>EXCEL-01..12</b>: HECHOS y verificados el 13/09 (commits <code>3184f0d</code>..<code>d6c4db1</code>, merges a main). El historial recuperado los listaba como pendientes por desactualización. <b>EXCEL-13/14 siguen PENDIENTES.</b></li>
+  <li><b>admin periods EXCEL-07/08/09</b>: HECHOS (commit <code>ae2ea9e</code>, 13/09) — no pendientes "🔥" como decía el resumen antiguo.</li>
+  <li><b>Dashboard/almacén</b>: hecho — inventario valorizado Fase B (<code>e95ccd6</code>); historial de ventas del almacén corregido el 17/08.</li>
+  <li><b>Fase empresas</b>: <code>fc34d41</code> (16/09) es la fase 14-sep/16-sep con el puente bidireccional Nexus ↔ empresas; <code>80b260a</code> (14/09) creó la empresa "Leo" (id=2, negocio LEO) — por eso <code>companies</code> ya no tiene 1 fila sino 2.</li>
+</ul>
+
+<footer id="hub-footer"></footer>
+</main>
+</div>
+<script>
+window.HUB_PAGE_SOURCES = [
+  "openspec/changes/crm-documentation-hub/proposal.md",
+  "docs/HISTORIAL_EVOLUCION_CRM.md",
+  "MASTER_TASKLIST.md",
+  "mch_crm_historial_recuperado.md"
+];
+</script>
+<script src="js/data/history.js"></script>
+<script src="js/data/state.js"></script>
+<script src="js/data/rules.js"></script>
+<script src="js/data/pending.js"></script>
+<script src="js/data/qa.js"></script>
+<script src="js/data/visuals.js"></script>
+<script src="js/search-index.js"></script>
+<script src="js/charts.js"></script>
+<script src="js/search.js"></script>
+<script src="js/page-render.js"></script>
+<script src="js/app.js"></script>
+</body></html>

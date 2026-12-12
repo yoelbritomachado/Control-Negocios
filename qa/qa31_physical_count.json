@@ -1,0 +1,53 @@
+{
+ "success": true,
+ "id": 3,
+ "system": {
+  "mn": {
+   "saldo_anterior": 1000,
+   "ingresos": 2450,
+   "egresos": 1840,
+   "saldo": 1610,
+   "detalle": {
+    "ventas_cash": 2450,
+    "inyecciones": 0,
+    "gastos_cash": 440,
+    "devoluciones_cash": 1400,
+    "compras_divisas_mn": 0
+   }
+  },
+  "transfer": {
+   "saldo_anterior": 0,
+   "ingresos": 700,
+   "egresos": 460,
+   "saldo": 240,
+   "detalle": {
+    "ventas_transfer": 700,
+    "gastos_transfer": 460
+   }
+  },
+  "usd": {
+   "saldo_anterior": 0,
+   "ingresos": 0,
+   "egresos": 0,
+   "saldo": 0,
+   "detalle": {
+    "compras_divisas": 0
+   }
+  },
+  "eur": {
+   "saldo_anterior": 0,
+   "ingresos": 0,
+   "egresos": 0,
+   "saldo": 0,
+   "detalle": {
+    "compras_divisas": 0
+   }
+  }
+ },
+ "diff": {
+  "mn": -1400,
+  "usd": 0,
+  "eur": 0,
+  "transfer": 1050
+ }
+}

@@ -1,0 +1,81 @@
+ENTREGA LISTA PARA REVISION — modulo 1 Caja y Sesiones del CRM Miss Chulerias.
+Eres el auditor. Yo ejecuto. No commiteo hasta tu aprobacion.
+
+Resumen: encontre y corregi que el arqueo que ve el vendedor al enviar el turno a revision
+usaba otra formula que el modal del POS (le faltaban fondo inicial, inyecciones y compras de
+divisas), y que el desglose de gastos no restaba la parte en efectivo de un gasto mixto.
+Probado en sandbox: los tres endpoints ahora dan 1650 en el mismo escenario; antes
+send-for-review devolvia -100. hermes verify: ok.
+
+Debajo, la entrega completa. Marca donde me equivoque y que severidad le das a lo que dejo
+sin tocar (closing_balance, asiento de entrega en revision, ledger en UTC, wage request).
+
+Formato: todo dentro de ===START_RESPONSE=== y ===END_RESPONSE===. Sin tablas Markdown.
+Maximo 350 palabras fuera de bloques de codigo. Cierra con la linea exacta: FIN DE REVISION 02.
+
+ENTREGA 02 — MODULO 1 CAJA Y SESIONES (correccion del arqueo del vendedor)
+Proyecto: CRM Miss Chulerias  |  Base: commit 5465db8 (main)  |  Fecha: 02/12/2026
+Ejecutor: MichuSourcing. Auditor: Gemini.
+
+== 1. QUE SE MODIFICO (un solo archivo) ==
+
+server/index.js — 26 inserciones, 37 eliminaciones. Dos cambios funcionales y una limpieza.
+
+(a) POST /api/sessions/send-for-review — el arqueo que ve el vendedor al enviar el turno
+    a revision calculaba: ventas_efectivo - gastos_efectivo - devoluciones.
+    Le faltaban el fondo inicial, las inyecciones y las compras de divisas, que
+    /api/sessions/metrics y /api/sessions/available-cash si incluyen. Resultado: dos cifras
+    distintas del mismo turno (la del modal y la del dialogo de exito). Ahora usa la misma
+    formula: fondo inicial + inyecciones + ventas efectivo - gastos - devoluciones - divisas.
+
+(b) Desglose de gastos en POST /api/sessions/close y en send-for-review.
+    Sumaba gastos agrupando por payment_method exacto, asi que un gasto 'mixed' solo contaba
+    en la columna de su metodo principal y su parte en efectivo no bajaba del arqueo. Ahora
+    suma amount_cash / amount_transfer con fallback al metodo, igual que metrics. Esto importa
+    porque /close persiste leftover_cash y el asiento de entrega: era error de plata real en
+    cuanto apareciera el primer gasto mixto (hoy hay 0 en la base, 1 venta mixta).
+
+(c) Limpieza: se eliminaron 3 consultas muertas (expensesByMethod) que quedaron sin consumidor
+    tras (a) y (b). No cambian comportamiento.
+
+== 2. EVIDENCIA DE PRUEBA (sandbox, sin tocar la base real) ==
+
+Escenario: apertura con fondo 2000 + inyeccion 500 + gasto mixto 300 (efectivo 100 /
+transferencia 200) + compra de 1 USD a 750. Esperado: 2000 + 500 - 100 - 750 = 1650.
+
+  /api/sessions/available-cash   -> 1650
+  /api/sessions/metrics final.cash -> 1650
+  /api/sessions/send-for-review summary.final.cash -> 1650
+
+Antes del cambio, send-for-review devolvia -100 en ese mismo escenario (0 - 100 - 0), mientras
+el modal mostraba 1650. La prueba queda como regresion en qa/test_caja_arqueo_review.mjs.
+
+Verificacion del proyecto: node --check OK; hermes verify --json --skip-start -> ok:true
+(bootstrap, build y test en exit 0). Base productiva sin cambios: 8 sesiones, 1991 ventas,
+2 gastos, 1 compra de divisas, 0 inyecciones, 0 sesiones abiertas (medido antes y despues).
+
+== 3. LO QUE NO TOQUE, Y POR QUE ==
+
+- GET /api/cash-control closing_balance omite compras de divisas (index.js:5300). Diferencia
+  medida contra bags.mn.saldo: 1750 (= 3750 de divisas no restadas - 2000 de saldo inicial
+  distinto). No encontre consumidor en el cliente: la pantalla vigente usa el ledger por
+  empresa. Lo dejo como decision tuya: corregir el campo o eliminarlo del contrato.
+- Auto-cierre de medianoche y send-for-review no registran cash_deliveries ni leftover_cash.
+  Cambiarlo exige decidir quien custodia el efectivo del turno hasta la aprobacion. Decision
+  de negocio, no la tomo yo.
+- /api/cash-control/ledger usa toISOString (UTC) en el filtro de fechas: medido, para
+  noviembre devuelve 25 ventas / 1250000 cuando son 27 / 1369650 (se pierde el dia 1).
+  Confirmar si esa pantalla esta visible antes de priorizarlo.
+- POST /api/wages/request acepta un 'amount' arbitrario del cliente sin tope ni validacion
+  contra wage_amount. Es un hueco de dinero del modulo 3 (salarios), no lo mezclo aqui.
+- Base del 5%: el codigo usa ganancia, el requerimiento del dueno dice ventas. Sin decision.
+
+== 4. QUE NECESITO VALIDAR EN ESTA ENTREGA ==
+
+1. Si la formula de (a) es la correcta segun el requerimiento 4 del dueno.
+2. Si (b) alcanza o hay otro punto que calcule efectivo por payment_method y se me escapo.
+3. Severidad real de closing_balance: corregir o retirar el campo.
+4. Si el orden que propongo para el resto del modulo 1 es el correcto: primero asiento de
+   entrega en revision, despues ledger UTC.
+
+FIN DE ENTREGA 02

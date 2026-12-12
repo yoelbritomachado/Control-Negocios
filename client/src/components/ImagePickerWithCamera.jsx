@@ -189,7 +189,7 @@ export default function ImagePickerWithCamera({
       const res = await window.fetch(`http://localhost:3002/api${uploadApiEndpoint}`, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${localStorage.getItem('token') || ''}`
+          'Authorization': `Bearer ${localStorage.getItem('session_token') || localStorage.getItem('token') || ''}`
         },
         body: formData
       });

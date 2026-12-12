@@ -1,0 +1,607 @@
+CONTEXTO — Revisión de Caja / PR #1 (Miss Chulerías CRM). No fusionar nada.
+
+Estado que verifiqué hoy con evidencia directa, no de memoria:
+
+1) PR #1: repo yoelbritomachado/miss-chulerias-crm, rama entrega/01-caja-p0 -> main.
+   HEAD remoto = f328db0da06a41b408136d5c0d85ac76b17170d1. El clon local está exactamente
+   en ese commit (git rev-list --left-right --count HEAD...origin/entrega/01-caja-p0 = 0 0),
+   git fetch no trajo nada nuevo y el PR no tiene actividad desde 2026-12-02T17:28Z.
+   Es decir: la corrección no está publicada; el PR sigue como lo auditó la revisión 4.
+
+2) Árbol local (sin commitear, no publicado): 5 archivos + .gitignore, 242 inserciones /
+   51 borrados. Contiene la ronda de correcciones de tu auditoría:
+   - QA-CAJA-06: intervalo semiabierto del mes en el ledger (adiós al tope "<= 23:59:59").
+   - QA-CAJA-07: saldo inicial solo con sesiones anteriores al período.
+   - QA-CAJA-08: pagos de salario filtrados por sede (no restar caja de otra empresa).
+   - QA-CAJA-09: opening_anchor + closing_is_estimate en la respuesta del ledger
+     (esto es el "caso 9": el cierre solo es auditable si el saldo inicial está anclado).
+   - QA-CAJA-10: /api/cash-control usa computeSessionCash() en vez de la copia manual del arqueo.
+   - QA-CAJA-11: auto-cierre de medianoche usa el arqueo canónico.
+   - QA-CAJA-12: /api/health declara sandbox, db_path y run_id cuando corre en QA.
+   - QA-CAJA-13/14/15/16 y QA-SAL-01/02: baseline de producción comparada
+     automáticamente, copia consistente con db.backup(), sin ruta absoluta de Node en el
+     runner, identidad del sandbox en el health, monto de salario calculado en el servidor
+     sin redondeo inventado, y deuda salarial diferida que no se puede reclamar dos veces.
+   - Caso 11 de la batería: atomicidad REAL (trigger sobre cash_deliveries -> 500, sesión
+     abierta, cero wage_payments, cero asientos; luego cierre normal liquidando una vez).
+   - Caso 12: deuda diferida 100 + 50 = 150, cada sesión ligada a su propio pago pendiente,
+     segundo reclamo HTTP 400.
+
+3) Evidencia de las tres suites: .qa_sandbox/run2.log (3 dic 01:33), suites
+   test_caja_arqueo_review, test_caja_p0_cierre y test_caja_ledger_periodo; cero
+   AssertionError; comparación de producción con diffs: [] y la línea final
+   "OK: batería de caja completada".
+
+4) Aviso de honestidad metodológica: la corrida se hizo en D:\mch_crm_full (copia de trabajo
+   con la misma base de producción), no en el clon de entrega. Comparé línea por línea todas
+   las líneas agregadas del parche: coinciden 100% en los 5 archivos salvo UNA línea del runner
+   qa/run_sandbox_tests.sh, donde la copia probada es más estricta (valida db_path exacto en
+   lugar de solo el nombre del archivo). Es decir, el clon de entrega está un pelo más débil en
+   ese chequeo, no más fuerte. Las dos copias tienen el mismo inventario de marcas QA.
+
+Lo que necesito de ti, como auditor externo:
+A) ¿El ajuste del caso 9 (opening_anchor / closing_is_estimate) es correcto y suficiente para
+   cerrar tu hallazgo, o le falta algo? Sé concreto sobre qué campo o caso borde falta.
+B) ¿Algo de esta ronda introduce un riesgo nuevo que no estaba en f328db0? Enumera por archivo.
+C) Antes de publicar (commit + push a entrega/01-caja-p0): ¿qué debe quedar dicho en el mensaje
+   de commit y qué NO debemos afirmar? Tened en cuenta que el veredicto REQUEST_CHANGES de la
+   revisión 4 sigue siendo el último conocido para f328db0.
+D) Riesgo residual por la diferencia de base entre D:\mch_crm_full (repo Control-Negocios) y el
+   clon de entrega (miss-chulerias-crm): ¿basta comparar líneas agregadas o exiges re-correr las
+   tres suites sobre el clon de entrega antes de publicar?
+
+Diff completo del árbol local contra f328db0:
+
+diff --git a/.gitignore b/.gitignore
+index f7c9c65..71f3265 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -77,3 +77,6 @@ CLAW_PROJECT_MANIFEST.md
+ MEMORIA_*.md
+ RAILWAY_DEPLOY.md
+ Procfile
++
++# Sandbox de pruebas de caja (nunca se versiona)
++.qa_sandbox/
+diff --git a/qa/run_sandbox_tests.sh b/qa/run_sandbox_tests.sh
+index d179516..4852f23 100644
+--- a/qa/run_sandbox_tests.sh
++++ b/qa/run_sandbox_tests.sh
+@@ -9,10 +9,15 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
+ # En git-bash REPO sale como /d/... y better-sqlite3 lo interpreta como D:\d\... (base vacía).
+ # cygpath -m lo convierte a D:/... que es lo que esperan los programas nativos de Windows.
+ if command -v cygpath >/dev/null 2>&1; then REPO="$(cygpath -m "$REPO")"; fi
+-NODE="${NODE_BIN:-C:/Users/Yoe_Laptop/AppData/Local/nvm/v24.16.0/node.exe}"
++NODE="${NODE_BIN:-node}"
++# QA-CAJA-15 (auditoría ChatGPT): nada de rutas absolutas de Node en el script. Se usa el
++# binario del PATH o NODE_BIN si el entorno lo exige.
++command -v "$NODE" >/dev/null 2>&1 || { echo "No se encontró node (defina NODE_BIN)"; exit 1; }
+ PORT="${MCH_QA_PORT:-3102}"
+ SANDBOX="$REPO/.qa_sandbox"
++RUN_ID="qa-$(date +%Y%m%d-%H%M%S)-$$"
+ export MCH_QA_SANDBOX=1
++export MCH_QA_RUN_ID="$RUN_ID"
+ export MCH_QA_BASE="http://127.0.0.1:$PORT"
+ export MCH_QA_DB="$SANDBOX/inventory.db"
+ 
+@@ -24,23 +29,38 @@ echo "$BOOT"
+ PRODUCT_ID="$(echo "$BOOT" | grep -o '"product_id": [0-9]*' | grep -o '[0-9]*')"
+ export MCH_QA_PRODUCT="$PRODUCT_ID"
+ 
+-echo "== Servidor sandbox en :$PORT =="
++# El puerto debe estar libre: si algo responde antes de arrancar, es un servidor ajeno.
++if curl -s --max-time 2 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
++  echo "El puerto $PORT ya está ocupado por otro proceso. Libéralo o use MCH_QA_PORT."
++  exit 1
++fi
++
++echo "== Servidor sandbox en :$PORT (run $RUN_ID) =="
+ ( cd "$REPO/server" && exec env PORT="$PORT" \
+   DB_PATH="$SANDBOX/inventory.db" \
+   UPLOAD_DIR="$SANDBOX/uploads" \
+   BACKUP_DIR="$SANDBOX/backups" \
+   LOGS_DIR="$SANDBOX/logs" \
+   MCH_QA_SANDBOX=1 \
++  MCH_QA_RUN_ID="$RUN_ID" \
+   "$NODE" index.js > "$SANDBOX/server.log" 2>&1 ) &
+ SRV=$!
+ cleanup() { kill "$SRV" 2>/dev/null || true; }
+ trap cleanup EXIT
+ 
++HEALTH=""
+ for i in $(seq 1 40); do
+-  if curl -s "http://127.0.0.1:$PORT/api/health" | grep -q '"status":"ok"'; then break; fi
++  HEALTH="$(curl -s --max-time 2 "http://127.0.0.1:$PORT/api/health" || true)"
++  if echo "$HEALTH" | grep -q '"status":"ok"'; then break; fi
+   sleep 1
+ done
+-curl -s "http://127.0.0.1:$PORT/api/health" | grep -q '"status":"ok"' || { echo "El servidor sandbox no arrancó"; tail -30 "$SANDBOX/server.log"; exit 1; }
++echo "$HEALTH" | grep -q '"status":"ok"' || { echo "El servidor sandbox no arrancó"; tail -30 "$SANDBOX/server.log"; exit 1; }
++
++# QA-CAJA-16 (auditoría ChatGPT): el health debe probar que el servidor es ESTE sandbox
++# (marca sandbox + ruta de base + run_id), no un servidor viejo que quedó escuchando.
++echo "$HEALTH" | grep -q '"sandbox":true' || { echo "El servidor en :$PORT no declara modo sandbox: $HEALTH"; exit 1; }
++echo "$HEALTH" | grep -q "\"run_id\":\"$RUN_ID\"" || { echo "El run_id del servidor no coincide ($RUN_ID): $HEALTH"; exit 1; }
++echo "$HEALTH" | grep -qi 'inventory.db' || { echo "El health no declara la base del sandbox: $HEALTH"; exit 1; }
+ 
+ echo "== Tests =="
+ "$NODE" qa/test_caja_arqueo_review.mjs
+diff --git a/qa/sandbox_bootstrap.mjs b/qa/sandbox_bootstrap.mjs
+index 622a3e2..c825011 100644
+--- a/qa/sandbox_bootstrap.mjs
++++ b/qa/sandbox_bootstrap.mjs
+@@ -35,10 +35,19 @@ const prodCounts = () => {
+ };
+ 
+ const before = prodCounts();
++const BASELINE = path.join(DIR, 'prod_baseline.json');
+ 
+ if (process.argv?.includes('--check-only') || process.argv?.includes('-c')) {
+-  console.log(JSON.stringify({ ok: true, check_only: true, produccion: before }, null, 2));
+-  process.exit(0);
++  // QA-CAJA-13 (auditoría ChatGPT): el chequeo compara contra la línea base guardada en el
++  // bootstrap; antes solo imprimía los conteos y la comparación quedaba a ojo.
++  let baseline = null;
++  if (fs.existsSync(BASELINE)) baseline = JSON.parse(fs.readFileSync(BASELINE, 'utf8'));
++  const diffs = baseline
++    ? Object.keys(before).filter(k => baseline[k] !== before[k]).map(k => ({ tabla: k, baseline: baseline[k], ahora: before[k] }))
++    : [];
++  const ok = baseline ? diffs.length === 0 : true;
++  console.log(JSON.stringify({ ok, check_only: true, baseline_presente: !!baseline, produccion: before, diffs }, null, 2));
++  process.exit(ok ? 0 : 1);
+ }
+ 
+ fs.mkdirSync(DIR, { recursive: true });
+@@ -46,7 +55,14 @@ for (const f of ['inventory.db', 'inventory.db-wal', 'inventory.db-shm']) {
+   const p = path.join(DIR, f);
+   if (fs.existsSync(p)) fs.rmSync(p);
+ }
+-fs.copyFileSync(SRC, DST);
++// QA-CAJA-14 (auditoría ChatGPT): copiar el archivo con copyFileSync sobre una base en WAL
++// puede perder transacciones ya confirmadas que aún viven en el -wal. Se usa la API de backup
++// de better-sqlite3, que abre una conexión readonly y produce una copia consistente.
++{
++  const srcDb = new Database(SRC, { readonly: true, fileMustExist: true });
++  await srcDb.backup(DST);
++  srcDb.close();
++}
+ 
+ const db = new Database(DST);
+ db.pragma('journal_mode = WAL');
+@@ -89,6 +105,9 @@ db.close();
+ const after = prodCounts();
+ assert.deepEqual(after, before, `La base de PRODUCCIÓN cambió durante el bootstrap: ${JSON.stringify({ before, after })}`);
+ 
++// Línea base de producción para que --check-only compare automáticamente al final de la corrida.
++fs.writeFileSync(BASELINE, JSON.stringify(before, null, 2));
++
+ console.log(JSON.stringify({
+   ok: true,
+   sandbox_db: DST,
+diff --git a/qa/test_caja_p0_cierre.mjs b/qa/test_caja_p0_cierre.mjs
+index a24ae87..bdde620 100644
+--- a/qa/test_caja_p0_cierre.mjs
++++ b/qa/test_caja_p0_cierre.mjs
+@@ -193,10 +193,95 @@ out.salario_arbitrario = { status: arbitrary.status, data: arbitrary.data };
+ assert.equal(arbitrary.status, 400, 'un monto mayor al salario debe rechazarse');
+ const legit = await call('POST', '/api/wages/request', { session_id: open10.data?.sessionId });
+ assert.equal(legit.status, 200, JSON.stringify(legit.data));
+-assert.equal(legit.data?.amount, 100, 'el monto lo calcula el servidor (redondeado a centenas)');
++assert.equal(legit.data?.amount, 100, 'el monto lo calcula el servidor (salario pendiente exacto)');
+ const pagos10 = pagosDeSesion(open10.data?.sessionId);
+ assert.equal(pagos10[0]?.amount, 100);
+ assert.equal(pagos10[0]?.status, 'pending');
+ 
++// --- Caso 11: atomicidad REAL — si la transacción falla, no queda ningún pago suelto ---
++// El auditor pidió probar el rollback, no solo afirmarlo. Se fuerza el fallo con un trigger
++// sobre cash_deliveries (que se inserta DESPUÉS de los pagos de salario dentro de la misma
++// transacción): si el cierre no fuera atómico, el salario quedaría pagado sin cierre.
++const rwDb = new Database(DB_PATH);
++const open11 = await call('POST', '/api/sessions/open', { initial_cash: 0 });
++assert.equal(open11.status, 200, JSON.stringify(open11.data));
++const sale11 = await call('POST', '/api/sales', {
++  items: [{ product_id: PRODUCT_ID, quantity: 2, price: 2500 }],
++  total: 5000, paymentMethod: 'cash', cashAmount: 5000, amountReceived: 5000, change: 0,
++});
++assert.equal(sale11.status, 200, JSON.stringify(sale11.data));
++rwDb.exec("CREATE TRIGGER qa_forced_rollback BEFORE INSERT ON cash_deliveries BEGIN SELECT RAISE(ABORT, 'QA forced rollback'); END");
++let rollbackStatus = 0;
++let rollbackError = null;
++try {
++  const failed = await call('POST', '/api/sessions/close', { wage_withdrawal: true, cash_delivered: 5000 });
++  rollbackStatus = failed.status;
++  rollbackError = failed.data?.error || null;
++} finally {
++  rwDb.exec('DROP TRIGGER IF EXISTS qa_forced_rollback');
++}
++const estadoTrasFallo = readDb.prepare("SELECT status, wage_settled, cash_delivered, wage_payment_id FROM sales_sessions WHERE id = ?").get(open11.data?.sessionId);
++const pagosTrasFallo = pagosDeSesion(open11.data?.sessionId);
++const asientosTrasFallo = asientosDb(open11.data?.sessionId);
++out.rollback = { status: rollbackStatus, error: rollbackError, sesion: estadoTrasFallo, pagos: pagosTrasFallo, asientos: asientosTrasFallo };
++assert.ok(rollbackStatus >= 400, `el cierre debía fallar con el trigger activo (status ${rollbackStatus})`);
++assert.equal(estadoTrasFallo.status, 'open', 'la sesión debe seguir abierta tras el fallo');
++assert.equal(estadoTrasFallo.wage_settled || 0, 0, 'no puede quedar salario liquidado tras el rollback');
++assert.equal(pagosTrasFallo.length, 0, 'no puede quedar ningún wage_payment tras el rollback');
++assert.equal(asientosTrasFallo.length, 0, 'no puede quedar asiento de entrega tras el rollback');
++// Retirado el trigger, el mismo cierre funciona y liquida el salario una sola vez.
++const close11 = await call('POST', '/api/sessions/close', { wage_withdrawal: true, cash_delivered: 5000 });
++assert.equal(close11.status, 200, JSON.stringify(close11.data));
++const sesion11 = sesion(open11.data?.sessionId);
++assert.equal(sesion11.wage_settled, 100);
++assert.equal(pagosDeSesion(open11.data?.sessionId).length, 1);
++
++// --- Caso 12: la deuda salarial diferida NO se puede reclamar dos veces ---
++// Escenario del auditor: una sesión previa queda impaga y una sesión nueva no alcanza a
++// cubrirla. Antes el diferido se creaba como un pago atado a la sesión nueva mientras la
++// vieja seguía sin vínculo: la misma deuda aparecía dos veces.
++const openA = await call('POST', '/api/sessions/open', { initial_cash: 0 });
++assert.equal(openA.status, 200, JSON.stringify(openA.data));
++const saleA = await call('POST', '/api/sales', {
++  items: [{ product_id: PRODUCT_ID, quantity: 2, price: 2500 }],
++  total: 5000, paymentMethod: 'cash', cashAmount: 5000, amountReceived: 5000, change: 0,
++});
++assert.equal(saleA.status, 200, JSON.stringify(saleA.data));
++const closeA = await call('POST', '/api/sessions/close', { cash_delivered: 5000 });
++assert.equal(closeA.status, 200, JSON.stringify(closeA.data));
++assert.equal(sesion(openA.data?.sessionId).wage_payment_id, null, 'sesión A queda impaga');
++
++const openB = await call('POST', '/api/sessions/open', { initial_cash: 0 });
++assert.equal(openB.status, 200, JSON.stringify(openB.data));
++const saleB = await call('POST', '/api/sales', {
++  items: [{ product_id: PRODUCT_ID, quantity: 1, price: 2500 }],
++  total: 2500, paymentMethod: 'cash', cashAmount: 2500, amountReceived: 2500, change: 0,
++});
++assert.equal(saleB.status, 200, JSON.stringify(saleB.data));
++// Se vacía la caja con un gasto: no alcanza para liquidar ni la deuda previa ni la propia.
++const expB = await call('POST', '/api/expenses', { type: 'other', amount: 2500, description: 'QA diferido', payment_method: 'cash' });
++assert.equal(expB.status, 200, JSON.stringify(expB.data));
++const closeB = await call('POST', '/api/sessions/close', { wage_withdrawal: true, cash_delivered: 0 });
++assert.equal(closeB.status, 200, JSON.stringify(closeB.data));
++const pagosA = pagosDeSesion(openA.data?.sessionId);
++const pagosB = pagosDeSesion(openB.data?.sessionId);
++const pendientes = readDb.prepare("SELECT id, session_id, amount, status FROM wage_payments WHERE session_id IN (?, ?) ORDER BY id")
++  .all(openA.data?.sessionId, openB.data?.sessionId);
++out.diferido = { arqueo: closeB.data?.arqueo, pagosA, pagosB, pendientes };
++assert.equal(pagosA.length, 1, 'la sesión A debe tener UN pago (diferido), no cero');
++assert.equal(pagosA[0].amount, 100, 'el diferido conserva el salario de su sesión de origen');
++assert.equal(pagosA[0].status, 'pending');
++assert.equal(sesion(openA.data?.sessionId).wage_payment_id, pagosA[0].id, 'la sesión A queda ligada a su deuda');
++assert.equal(pagosB.length, 1, 'la sesión B tiene su propio diferido');
++assert.equal(pagosB[0].amount, 50, 'salario de B = 5% de 1.000');
++assert.equal(closeB.data?.arqueo?.wage_deferred, 150, 'diferido total = 100 + 50');
++const totalPendiente = pendientes.reduce((a, p) => a + p.amount, 0);
++assert.equal(totalPendiente, 150, `la deuda no puede duplicarse (suma ${totalPendiente})`);
++// Y la sesión A ya no se puede volver a solicitar.
++const doble = await call('POST', '/api/wages/request', { session_id: openA.data?.sessionId });
++out.doble_reclamo = { status: doble.status, data: doble.data };
++assert.equal(doble.status, 400, 'la deuda diferida no se puede reclamar dos veces');
++
++rwDb.close();
+ readDb.close();
+ console.log(JSON.stringify({ ok: true, resultados: out }, null, 2));
+diff --git a/server/index.js b/server/index.js
+index e451747..c45a968 100644
+--- a/server/index.js
++++ b/server/index.js
+@@ -2848,6 +2848,7 @@ app.post('/api/sessions/close', async (req, res) => {
+         let wagePaymentId = null;
+         let settledPrev = [];
+         let currentSettled = 0;
++        let prevUnpaid = [];
+         if (wantWageWithdrawal && withdrawableWage > 0) {
+             // Nunca liquidar más que el efectivo disponible en caja
+             const availableForWage = Math.max(0, finalCash);
+@@ -2858,7 +2859,7 @@ app.post('/api/sessions/close', async (req, res) => {
+             // sesiones previas quedaban con wage_payment_id NULL, asi que su salario seguia
+             // contando como "pendiente" para siempre (riesgo de pago doble y arqueo inflado).
+             // Ahora se salda sesion por sesion, de la mas vieja a la mas nueva.
+-            const prevUnpaid = db.prepare(`
++            prevUnpaid = db.prepare(`
+                 SELECT id, wage_amount FROM sales_sessions
+                 WHERE user_id = ? AND id != ? AND status = 'closed'
+                   AND wage_payment_id IS NULL AND wage_amount > 0
+@@ -2960,15 +2961,30 @@ app.post('/api/sessions/close', async (req, res) => {
+                     markPaid.run(insW.lastInsertRowid);
+                     wagePaymentId = insW.lastInsertRowid;
+                 }
+-                if (wageDeferred > 0) {
+-                    // Diferido a caja central: queda pendiente de pago como hoy
+-                    const insD = db.prepare(`
+-                        INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status, source)
+-                        VALUES (?, ?, ?, 'cash', 'pending', 'session_close')
+-                    `).run(userId, session.id, wageDeferred);
+-                    wagePaymentId = wagePaymentId || insD.lastInsertRowid;
++                // QA-SAL-02 (auditoría ChatGPT): la deuda diferida conserva SIEMPRE su sesión de
++                // origen. Antes se creaba un único pago pendiente atado a la sesión que cierra
++                // mientras las sesiones anteriores seguían sin vincular: su salario se podía
++                // reclamar otra vez (duplicación). Ahora cada sesión impaga recibe su propio
++                // pago pendiente y queda ligada a él, así que /api/wages/request la rechaza.
++                const insPending = db.prepare(`
++                    INSERT INTO wage_payments (user_id, session_id, amount, payment_method, status, source)
++                    VALUES (?, ?, ?, 'cash', 'pending', 'session_close')
++                `);
++                for (const ps of prevUnpaid) {
++                    if (settledPrev.some(s => s.id === ps.id)) continue;
++                    const amount = r2(ps.wage_amount || 0);
++                    if (amount <= 0) continue;
++                    const insD = insPending.run(userId, ps.id, amount);
++                    linkSession.run(insD.lastInsertRowid, ps.id);
++                }
++                const deferredCurrent = r2(Math.max(0, wage - currentSettled));
++                if (deferredCurrent > 0) {
++                    const insC = insPending.run(userId, session.id, deferredCurrent);
++                    if (!wagePaymentId) {
++                        wagePaymentId = insC.lastInsertRowid;
++                        linkSession.run(wagePaymentId, session.id);
++                    }
+                 }
+-                if (wagePaymentId) linkSession.run(wagePaymentId, session.id);
+ 
+                 const adminsW = db.prepare("SELECT id FROM users WHERE role = 'admin' OR role = 'owner'").all();
+                 const insNotif = db.prepare(`
+@@ -3057,6 +3073,7 @@ app.post('/api/sessions/close', async (req, res) => {
+                 calculated_cash: finalCash,
+                 difference: declaredCash != null ? r2(declaredCash - finalCash) : null,
+                 wage_settled: wageSettled,
++                wage_deferred: wageDeferred,
+                 cash_delivered: roundedCash,
+                 leftover_cash: leftoverFinal,
+                 deficit
+@@ -3357,13 +3374,12 @@ app.post('/api/wages/request', (req, res) => {
+             return res.status(400).json({ error: "El salario de esta sesión ya fue solicitado." });
+         }
+ 
+-        // QA-SAL-01 (auditoría ChatGPT): el monto NO lo decide el cliente. Se calcula del
+-        // salario persistido de la sesión, redondeado a centenas, y nunca puede superarlo.
++        // QA-SAL-01 (auditoría ChatGPT): el monto NO lo decide el cliente. Se usa el salario
++        // persistido de la sesión (importe pendiente exacto). El redondeo a centenas del salario
++        // es una política que se resuelve en el módulo 3, no en este parche de seguridad.
+         const requestedAmount = parseMoney(amount, 'amount');
+         const maxWage = r2(session.wage_amount || 0);
+-        let payableAmount = roundToHundreds(maxWage);
+-        if (payableAmount > maxWage) payableAmount = maxWage;
+-        if (payableAmount <= 0) payableAmount = maxWage;
++        const payableAmount = maxWage;
+         if (requestedAmount != null && requestedAmount > maxWage + 0.005) {
+             return res.status(400).json({
+                 error: `El monto solicitado ($${requestedAmount.toFixed(2)}) supera el salario pendiente ($${maxWage.toFixed(2)}).`,
+@@ -3371,6 +3387,11 @@ app.post('/api/wages/request', (req, res) => {
+                 payable_amount: payableAmount
+             });
+         }
++        // QA-SAL-02: una sesión no puede tener dos solicitudes (aunque el vínculo se haya perdido).
++        const pendingDup = db.prepare("SELECT id FROM wage_payments WHERE session_id = ? AND status = 'pending'").get(session_id);
++        if (pendingDup) {
++            return res.status(400).json({ error: "El salario de esta sesión ya tiene una solicitud pendiente.", wage_payment_id: pendingDup.id });
++        }
+         const method = payment_method === 'transfer' ? 'transfer' : 'cash';
+ 
+         // Create payment request + link, atomically.
+@@ -5281,18 +5302,17 @@ app.get('/api/cash-control', authenticate, requireAdmin, (req, res) => {
+             ? openSessions.filter(s => inCashScope(s.inventory_id))
+             : openSessions;
+         const circulating = bizCirculating.map(s => {
+-            const inj = db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_injections WHERE session_id = ?").get(s.id).t || 0;
+-            // QA-05: incluye la parte en efectivo de las ventas mixtas (antes se omitia).
+-            const cashSales = db.prepare("SELECT COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE COALESCE(cash_amount, 0) END),0) AS t FROM sales WHERE session_id = ? AND payment_method IN ('cash','mixed')").get(s.id).t || 0;
+-            const exp = db.prepare("SELECT COALESCE(SUM(COALESCE(amount_cash, CASE WHEN payment_method = 'cash' THEN amount ELSE 0 END)),0) AS t FROM expenses WHERE session_id = ? AND payment_method IN ('cash','mixed')").get(s.id).t || 0;
+-            const ret = db.prepare("SELECT COALESCE(SUM(amount_returned),0) AS t FROM returns WHERE session_id = ? AND payment_method = 'cash' AND status = 'approved'").get(s.id).t || 0;
+-            const cp = db.prepare("SELECT COALESCE(SUM(amount_mn),0) AS t FROM currency_purchases WHERE session_id = ?").get(s.id).t || 0;
++            // QA-CAJA-10 (auditoría ChatGPT): esta copia manual del arqueo era la última que
++            // quedaba fuera de computeSessionCash(). Ahora el efectivo circulante sale de la
++            // MISMA función canónica que el cierre, la compra de divisas y el envío a revisión.
++            const full = db.prepare("SELECT * FROM sales_sessions WHERE id = ?").get(s.id);
++            const c = computeSessionCash(full);
+             return {
+                 session_id: s.id,
+                 user_id: s.user_id,
+                 inventory_id: s.inventory_id,
+                 start_time: s.start_time,
+-                circulating_cash: (s.initial_cash || 0) + inj + cashSales - exp - ret - cp
++                circulating_cash: r2(c.available)
+             };
+         });
+ 
+@@ -10651,6 +10671,11 @@ function autoCloseMidnightSessions() {
+             const totalProfit = r2(salesData.total_sales - salesData.total_cost);
+             const wage = totalProfit > 0 ? r2(totalProfit * 0.05) : 0;
+ 
++            // QA-CAJA-11 (auditoría ChatGPT): el auto-cierre también usa el arqueo canónico.
++            // Antes era el único camino que no llamaba a computeSessionCash(); ahora el efectivo
++            // calculado queda registrado en el arqueo y en la notificación al admin.
++            const sessionCash = computeSessionCash(session);
++
+             const seller = db.prepare("SELECT username FROM users WHERE id = ?").get(session.user_id);
+             const closeTx = db.transaction(() => {
+                 // seller se resuelve antes de la transaccion (fix ReferenceError)
+@@ -10679,6 +10704,9 @@ function autoCloseMidnightSessions() {
+                     seller_name: seller?.username || 'Vendedor',
+                     total_sales: salesData.total_sales,
+                     wage: wage,
++                    calculated_cash: r2(sessionCash.available),
++                    cash_sales: r2(sessionCash.cash_sales),
++                    transfer_sales: r2(sessionCash.transfer_sales),
+                     auto_closed: true
+                 });
+                 const insertNotification = db.prepare(`
+@@ -13529,8 +13557,18 @@ app.post('/api/factory-reset', authenticate, requireAdmin, async (req, res) => {
+ });
+ 
+ // Health check endpoint
++// QA-CAJA-12 (auditoría ChatGPT): cuando corre en sandbox el health declara QUÉ base está
++// sirviendo. Sin esto, un servidor viejo en el mismo puerto pasaba el chequeo y las pruebas
++// corrían contra otra cosa. En producción la respuesta no cambia.
+ app.get('/api/health', (req, res) => {
+-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
++    const payload = { status: 'ok', timestamp: new Date().toISOString() };
++    if (process.env.MCH_QA_SANDBOX === '1') {
++        payload.sandbox = true;
++        payload.db_path = dbPath;
++        payload.pid = process.pid;
++        payload.run_id = process.env.MCH_QA_RUN_ID || null;
++    }
++    res.json(payload);
+ });
+ 
+ // Serve static frontend in both Production and Local Network mode
+diff --git a/server/routes_cash_ledger.js b/server/routes_cash_ledger.js
+index 6189756..13a1371 100644
+--- a/server/routes_cash_ledger.js
++++ b/server/routes_cash_ledger.js
+@@ -41,9 +41,13 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+             // el día 1 quedaba fuera (el espacio ordena antes que la 'T') y colaba filas del mes
+             // siguiente. Medido en noviembre 2026: 26 ventas/1.256.000 en vez de 27/1.369.650.
+             const pad2 = (n) => String(n).padStart(2, '0');
+-            const lastDay = new Date(year, month, 0).getDate();
+             const startIso = `${year}-${pad2(month)}-01 00:00:00`;
+-            const endIso = `${year}-${pad2(month)}-${pad2(lastDay)} 23:59:59`;
++            // QA-CAJA-06 (auditoría ChatGPT): intervalo SEMIABIERTO [inicio, inicio del mes
++            // siguiente). Un tope inclusivo "23:59:59" descartaba las fechas ISO del último día
++            // ("2026-11-30T23:59:59.000Z"), porque 'T' ordena después del espacio.
++            const nextY = month === 12 ? year + 1 : year;
++            const nextM = month === 12 ? 1 : month + 1;
++            const endExclusive = `${nextY}-${pad2(nextM)}-01 00:00:00`;
+ 
+             // Sedes del negocio (mismo criterio que /api/cash-control: legacy '1.0' → MCH)
+             let invIds = null;
+@@ -68,8 +72,10 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+             const beforeCond = "date < ?";
+             const salesB = db.prepare(`
+                 SELECT
+-                    COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE 0 END), 0) AS cash,
+-                    COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total ELSE 0 END), 0) AS transfer
++                    COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total
++                                      WHEN payment_method = 'mixed' THEN COALESCE(cash_amount, 0) ELSE 0 END), 0) AS cash,
++                    COALESCE(SUM(CASE WHEN payment_method = 'transfer' THEN total
++                                      WHEN payment_method = 'mixed' THEN COALESCE(transfer_amount, 0) ELSE 0 END), 0) AS transfer
+                 FROM sales s WHERE ${beforeCond}${invF('s')}
+             `).get(startIso, ...invP) || {};
+             const injB = db.prepare(`
+@@ -93,7 +99,7 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                 FROM returns r
+                 LEFT JOIN sales_sessions ss ON ss.id = r.session_id
+                 LEFT JOIN users u ON u.id = r.user_id
+-                WHERE r.payment_method = 'cash' AND ${beforeCond}${originF}
++                WHERE r.payment_method = 'cash' AND r.status = 'approved' AND ${beforeCond}${originF}
+             `).get(startIso, ...invP) || {};
+             const cpB = db.prepare(`
+                 SELECT cp.currency,
+@@ -109,10 +115,14 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+             const cpEurB = cpB.find(r => r.currency === 'EUR') || { mn: 0, divisas: 0 };
+ 
+             let opening = 0;
++            // QA-CAJA-07: el saldo inicial solo puede apoyarse en sesiones ANTERIORES al período.
++            // Antes tomaba la primera sesión de toda la historia sin filtrar la fecha, así que un
++            // período previo al arranque del negocio heredaba un fondo inicial del futuro.
++            let firstSession = null;
+             if (bag === 'mn') {
+-                const firstSession = hasInv
+-                    ? db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE inventory_id IN (${invPh}) ORDER BY start_time ASC LIMIT 1`).get(...invP)
+-                    : db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions ORDER BY start_time ASC LIMIT 1`).get();
++                firstSession = hasInv
++                    ? db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE start_time < ? AND inventory_id IN (${invPh}) ORDER BY start_time ASC LIMIT 1`).get(startIso, ...invP)
++                    : db.prepare(`SELECT COALESCE(initial_cash, 0) AS ic FROM sales_sessions WHERE start_time < ? ORDER BY start_time ASC LIMIT 1`).get(startIso);
+                 opening = r2((firstSession?.ic || 0) + (salesB.cash || 0) + (injB.total || 0) - (expB.cash || 0) - (retB.total || 0) - (cpUsdB.mn || 0) - (cpEurB.mn || 0));
+             } else if (bag === 'transfer') {
+                 opening = r2((salesB.transfer || 0) - (expB.transfer || 0));
+@@ -158,9 +168,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                     : `SUM(CASE WHEN s.payment_method = 'transfer' THEN s.total WHEN s.payment_method = 'mixed' THEN COALESCE(s.transfer_amount, 0) ELSE 0 END)`;
+                 const rows = db.prepare(`
+                     SELECT date(s.date) AS d, ${sumExpr} AS t, COUNT(*) AS n
+-                    FROM sales s WHERE s.date >= ? AND s.date <= ?${invF('s')}
++                    FROM sales s WHERE s.date >= ? AND s.date < ?${invF('s')}
+                     GROUP BY d HAVING t != 0 ORDER BY d ASC
+-                `).all(startIso, endIso, ...invP);
++                `).all(startIso, endExclusive, ...invP);
+                 rows.forEach(r => push(r.d + 'T23:59:59.000Z', 'venta', r.t, `${r.n} venta(s) en el día`));
+             }
+ 
+@@ -169,9 +179,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                 const rows = db.prepare(`
+                     SELECT ci.amount, ci.created_at, ci.concept, ss.inventory_id, ci.user_id
+                     FROM cash_injections ci JOIN sales_sessions ss ON ss.id = ci.session_id
+-                    WHERE ci.created_at >= ? AND ci.created_at <= ?${invF('ss')}
++                    WHERE ci.created_at >= ? AND ci.created_at < ?${invF('ss')}
+                     ORDER BY ci.created_at ASC
+-                `).all(startIso, endIso, ...invP);
++                `).all(startIso, endExclusive, ...invP);
+                 rows.forEach(r => push(r.created_at, 'inyeccion', r.amount,
+                     `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.concept || 'Inyección'}`));
+             }
+@@ -186,9 +196,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                     FROM expenses e
+                     LEFT JOIN sales_sessions ss ON ss.id = e.session_id
+                     LEFT JOIN users u ON u.id = e.user_id
+-                    WHERE e.date >= ? AND e.date <= ? AND (${expr}) != 0${originF}
++                    WHERE e.date >= ? AND e.date < ? AND (${expr}) != 0${originF}
+                     ORDER BY e.date ASC
+-                `).all(startIso, endIso, ...invP);
++                `).all(startIso, endExclusive, ...invP);
+                 rows.forEach(r => push(r.date, 'gasto', -Math.abs(r.part),
+                     `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.type}${r.description ? ' · ' + r.description : ''}`));
+             }
+@@ -201,9 +211,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                     LEFT JOIN sales_sessions ss ON ss.id = r.session_id
+                     LEFT JOIN users u ON u.id = r.user_id
+                     WHERE r.payment_method = 'cash' AND r.status = 'approved'
+-                      AND r.date >= ? AND r.date <= ?${originF}
++                      AND r.date >= ? AND r.date < ?${originF}
+                     ORDER BY r.date ASC
+-                `).all(startIso, endIso, ...invP);
++                `).all(startIso, endExclusive, ...invP);
+                 rows.forEach(r => push(r.date, 'devolucion', -Math.abs(r.amount_returned),
+                     `${userName(r.user_id) || '—'} · ${invRef(r.inventory_id) || '—'} · ${r.type || 'Devolución'}`));
+             }
+@@ -215,9 +225,9 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                     FROM currency_purchases cp
+                     LEFT JOIN sales_sessions ss ON ss.id = cp.session_id
+                     LEFT JOIN users u ON u.id = cp.user_id
+-                    WHERE cp.date >= ? AND cp.date <= ?${originF}
++                    WHERE cp.date >= ? AND cp.date < ?${originF}
+                     ORDER BY cp.date ASC
+-                `).all(startIso, endIso, ...invP);
++                `).all(startIso, endExclusive, ...invP);
+                 rows.forEach(r => {
+                     const amt = bag === 'mn' ? -Math.abs(r.amount_mn || 0)
+                         : (String(r.currency).toUpperCase() === bag.toUpperCase() ? (r.amount_divisas || 0) : 0);
+@@ -228,14 +238,21 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+             }
+ 
+             // 7) Pagos de salario pagados (mn / usd según moneda del pago)
++            // QA-CAJA-08 (auditoría ChatGPT): sin filtro de empresa el pago de un vendedor de
++            // M&R restaba caja de MCH. Se atribuye por sede del usuario (mismo criterio que el
++            // resto del ledger) y por la sede de la sesión cuando existe.
+             if (bag === 'mn' || bag === 'usd') {
++                const userF = hasInv ? ` AND COALESCE(u.inventory_id, '') IN (${invPh})` : '';
+                 const rows = db.prepare(`
+                     SELECT wp.amount, wp.currency, wp.source, wp.paid_at, wp.requested_at, u.username
+-                    FROM wage_payments wp JOIN users u ON u.id = wp.user_id
++                    FROM wage_payments wp
++                    JOIN users u ON u.id = wp.user_id
++                    LEFT JOIN sales_sessions ss ON ss.id = wp.session_id
+                     WHERE wp.status = 'paid' AND COALESCE(wp.currency, 'mn') = ?
+-                      AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) <= ?
++                      AND COALESCE(wp.paid_at, wp.requested_at) >= ? AND COALESCE(wp.paid_at, wp.requested_at) < ?
++                      ${userF}
+                     ORDER BY COALESCE(wp.paid_at, wp.requested_at) ASC
+-                `).all(bag, startIso, endIso);
++                `).all(bag, startIso, endExclusive, ...invP);
+                 rows.forEach(r => push(r.paid_at || r.requested_at, 'pago_salario', -Math.abs(r.amount),
+                     `${r.username || '—'}${r.source ? ' · ' + r.source : ''}`));
+             }
+@@ -256,6 +273,15 @@ module.exports = function routesCashLedger({ db, app, logError, authenticate })
+                 total_income: r2(lines.filter(l => l.amount > 0).reduce((a, l) => a + l.amount, 0)),
+                 total_expense: r2(lines.filter(l => l.amount < 0).reduce((a, l) => a + l.amount, 0)),
+                 count: lines.length,
++                // QA-CAJA-09 (auditoría ChatGPT): el cierre solo es auditable si el saldo inicial
++                // está anclado. Se declara de dónde sale y se marca como estimado cuando no hay
++                // ancla explícita del dueño, para no presentar como "cerrado" un saldo heredado.
++                opening_anchor: {
++                    source: bag !== 'mn' ? 'derived' : (openingDelta !== 0 ? 'override' : (firstSession ? 'first_session' : 'none')),
++                    initial_cash: bag === 'mn' ? r2(firstSession?.ic || 0) : 0,
++                    has_override: openingDelta !== 0
++                },
++                closing_is_estimate: bag === 'mn' ? !(openingDelta !== 0 || firstSession) : false,
+                 lines
+             });
+         } catch (e) {

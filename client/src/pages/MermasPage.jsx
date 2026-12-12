@@ -17,9 +17,8 @@ import {
 import { cn } from '../lib/utils';
 import { useCart } from '../components/CartProvider';
 import { SafeImage } from '../components/SafeImage';
-import { fetchProducts as fetchProductsApi } from '../api';
+import { fetchProducts as fetchProductsApi, fetchMermas, createMerma } from '../api';
 
-const API_URL = import.meta.env.VITE_API_URL || '/api';
 
 // Tipos de merma según SYSTEM_LOGIC_RULES.md
 const MERMA_TYPES = [
@@ -61,11 +60,25 @@ export default function MermasPage() {
     const [reason, setReason] = useState('');
     const [evidence, setEvidence] = useState(null);
     const [previewImage, setPreviewImage] = useState(null);
+    // FIX QA 2026-12-01 (tarea 12): últimas mermas con su evidencia para poder
+    // verificar desde la pantalla que la foto quedó realmente adjunta.
+    const [recentMermas, setRecentMermas] = useState([]);
 
     // Load products
     useEffect(() => {
         fetchProducts();
+        loadRecentMermas();
     }, [currentInventory]);
+
+    const loadRecentMermas = async () => {
+        try {
+            const data = await fetchMermas(currentInventory, 8);
+            setRecentMermas(Array.isArray(data) ? data : []);
+        } catch (err) {
+            console.error('Error al cargar mermas recientes:', err);
+            setRecentMermas([]);
+        }
+    };
 
     const fetchProducts = async () => {
         try {
@@ -117,26 +130,33 @@ export default function MermasPage() {
             return;
         }
 
-        const formData = new FormData();
-        formData.append('type', selectedType);
-        formData.append('product_id', selectedProduct.id);
-        formData.append('quantity', quantity);
-        formData.append('reason', reason);
-        formData.append('inventory', currentInventory);
-        if (evidence) formData.append('evidence', evidence);
+        // FIX QA: sin evidencia enviar JSON (el server POST /api/mermas no parsea
+        // multipart sin multer → req.body vacío → 400). Con evidencia se usa FormData.
+        const hasEvidence = !!evidence;
+        const payload = hasEvidence ? new FormData() : JSON.stringify({
+            type: selectedType, product_id: selectedProduct.id,
+            quantity, reason, inventory: currentInventory
+        });
+        if (hasEvidence) {
+            payload.append('type', selectedType);
+            payload.append('product_id', selectedProduct.id);
+            payload.append('quantity', quantity);
+            payload.append('reason', reason);
+            payload.append('inventory', currentInventory);
+            payload.append('evidence', evidence);
+        }
 
         try {
-            const response = await fetch(`${API_URL}/mermas`, {
-                method: 'POST',
-                body: formData
-            });
-
-            if (!response.ok) throw new Error('Error al registrar merma');
+            // FIX QA 2026-12-01 (tarea 12): antes se usaba fetch() crudo SIN el header
+            // Authorization -> el backend respondía 401 y la merma nunca se guardaba.
+            // Ahora va por el cliente axios, que inyecta el session_token.
+            await createMerma(payload);
 
             alert('Merma registrada correctamente');
             resetForm();
+            loadRecentMermas();
         } catch (err) {
-            alert('Error: ' + err.message);
+            alert('Error: ' + (err.response?.data?.error || err.message));
         }
     };
 
@@ -485,6 +505,54 @@ export default function MermasPage() {
                     </div>
                 </motion.div>
             </div>
+
+            {/* FIX QA 2026-12-01 (tarea 12): historial corto con evidencia visible */}
+            <motion.div
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.5 }}
+                className="glass rounded-2xl p-6"
+            >
+                <div className="flex items-center gap-3 mb-4">
+                    <div className="p-2 rounded-xl bg-gradient-to-br from-slate-500 to-slate-700">
+                        <Package className="w-5 h-5 text-white" />
+                    </div>
+                    <div>
+                        <h2 className="text-lg font-semibold">Últimas mermas registradas</h2>
+                        <p className="text-sm text-muted-foreground">Con su evidencia fotográfica</p>
+                    </div>
+                </div>
+
+                {recentMermas.length === 0 ? (
+                    <p className="text-sm text-muted-foreground">Sin mermas registradas en este inventario.</p>
+                ) : (
+                    <div className="space-y-2">
+                        {recentMermas.map((m) => (
+                            <div key={m.id} className="flex items-center gap-3 p-3 rounded-xl bg-secondary/40 border border-border/30">
+                                {m.evidence ? (
+                                    <a href={m.evidence} target="_blank" rel="noreferrer" title="Ver evidencia">
+                                        <SafeImage src={m.evidence} alt={`Evidencia merma ${m.id}`} className="w-12 h-12 rounded-lg object-cover border border-border" />
+                                    </a>
+                                ) : (
+                                    <div className="w-12 h-12 rounded-lg bg-secondary flex items-center justify-center text-[10px] text-muted-foreground text-center leading-tight">
+                                        sin foto
+                                    </div>
+                                )}
+                                <div className="flex-1 min-w-0">
+                                    <p className="font-medium truncate">{m.product_name || `Producto #${m.product_id}`}</p>
+                                    <p className="text-xs text-muted-foreground truncate">
+                                        {MERMA_TYPES.find(t => t.id === m.type)?.label || m.type} · {m.reason || 'Sin motivo'}
+                                    </p>
+                                </div>
+                                <div className="text-right">
+                                    <p className="font-semibold">{m.quantity} u</p>
+                                    <p className="text-xs text-muted-foreground">{String(m.date || '').slice(0, 16)}</p>
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </motion.div>
         </div>
     );
 }
