@@ -81,3 +81,6 @@ Procfile
 
 # Sandbox de pruebas de caja (nunca se versiona)
 .qa_sandbox/
+
+# Config local de Engram (resolucion de proyecto por maquina)
+.engram/
