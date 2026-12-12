@@ -258,3 +258,41 @@ PUNTOS CLAVE EXTRAÍDOS POR MUSE (no son dictado, son interpretación para la im
 | Edición manual del saldo de banca solo Dueño | Banca | **Hecho 2026-12-12** (verificado) |
 | Venta conjunta MCH1+MR1 con origen visible en la línea | POS / Inventario | Por implementar |
 | Contabilidad separada por negocio (productos, dinero, salario) | Reportes / caja | Parcial (bloques por negocio ya existen) |
+
+
+## 25. Resolución de un fondo no recibido — ratificado por Yoe (2026-12-12, 2.ª parte)
+
+Ratificación literal del dueño:
+- "No se puede parar la venta. Ella puede vender, lo que pasa es que no va a tener el fondo porque ella dijo que no lo recibió."
+- Al declarar que no recibió el fondo, la vendedora **sigue vendiendo**, pero **no puede disponer del fondo anterior**. La administradora recibe notificación inmediata: "hay un problema con el fondo: la vendedora X dice que no le llegó".
+- A la administradora le sale un **menú de decisión** que puede **cancelar sin aplicar nada**: la decisión solo se ejecuta cuando ella pulsa confirmar.
+
+### 25.1 Opciones de la administradora (menú)
+
+1. **El efectivo no le llegó, lo tengo yo (la administradora).** → El fondo se le habilita a la vendedora **en ese mismo momento**, dentro de su sesin de venta en curso.
+2. **El efectivo sí le llegó (a la vendedora).** → Se ratifica a la vendedora como responsable; ella dispone del fondo.
+3. **Es responsabilidad de la otra vendedora** (la que lo dejó). → La responsabilidad queda en la vendedora anterior; ella no dispone del fondo.
+4. **El fondo se perdió.** → Se genera una **notificación al DUEÑO**, que es el único que puede aceptar la pérdida y **decidir quién la paga**:
+   - **la paga la administradora**, o
+   - **la paga una vendedora** (el dueño elige de la lista de vendedoras).
+
+Yoe: "hay alguno que se le puede escapar, no lo sé" — el catálogo anterior es el mínimo; se pueden añadir salidas sin romper las existentes.
+
+### 25.2 Efecto contable de una pérdida aceptada por el dueño
+
+- "Siempre se va a restar del efectivo del negocio porque ese dinero, si se perdió, se perdió." → La pérdida **sale del efectivo del negocio el día en que se declara y se acepta**, no se deja flotando.
+- Quien la paga la **reembolsa con su salario**: "en el próximo salario de la administradora, ese dinero se descuenta de su salario y se suma al efectivo". El día de pago, el importe descontado **entra al efectivo del negocio**.
+- El recibo de pago de esa persona debe mostrar el concepto: "descontado X por fondo perdido".
+- Es un asiento doble, nunca una sobrescritura: **egreso de pérdida** al declararla y **ingreso de reposición** al descontarla del salario.
+
+### 25.3 Confirmación de la entrega ordinaria del fondo a caja (ratificado)
+
+Punto 2 ratificado: **la administradora también tiene que confirmar que recibió el dinero.** Cuando la vendedora cierra su sesión, a la administradora le llega automáticamente la notificación de entrega de fondo para que confirme la recepción.
+
+## 26. Operación offline — pendiente en el tintero (Yoe, 2026-12-12)
+
+- "Recuerda que tenemos que estar preparados para trabajar offline." Las confirmaciones (fondo, entrega a caja, notificaciones de venta y cierre) tienen que poder ocurrir sin conexión.
+- Mecanismo acordado: la vendedora, estando offline, **genera un código QR**; la administradora lo **escanea desde su tableta o su dispositivo** y así recibe la información (ventas, cierres, entrega de fondo) que la vendedora no pudo enviar al servidor.
+- Cuando los dispositivos vuelven a estar online, **todo se sincroniza al servidor**.
+- La administradora es quien se desplaza físicamente a los puntos, por eso ella es la que escanea.
+- Requisitos técnicos derivados: QR con payload firmado e idempotente (un mismo QR no puede aplicarse dos veces), orden de aplicación por marca de tiempo, y resolución de conflictos cuando ambos dispositivos tuvieron la misma sesión.
